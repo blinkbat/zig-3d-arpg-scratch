@@ -6,7 +6,15 @@
     "size": 172,
     "red": 159,
     "green": 155,
-    "blue": 185
+    "blue": 185,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "coat": {
     "pattern": "moss",
@@ -15,7 +23,15 @@
     "size": 168,
     "red": 155,
     "green": 155,
-    "blue": 189
+    "blue": 189,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "cape": {
     "pattern": "ash",
@@ -24,7 +40,15 @@
     "size": 0,
     "red": 156,
     "green": 186,
-    "blue": 135
+    "blue": 135,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "tunic": {
     "pattern": "ash",
@@ -33,7 +57,15 @@
     "size": 128,
     "red": 153,
     "green": 62,
-    "blue": 54
+    "blue": 54,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "helm": {
     "pattern": "ash",
@@ -42,7 +74,15 @@
     "size": 128,
     "red": 121,
     "green": 120,
-    "blue": 117
+    "blue": 117,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "boots": {
     "pattern": "ash",
@@ -51,7 +91,15 @@
     "size": 128,
     "red": 57,
     "green": 59,
-    "blue": 57
+    "blue": 57,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "bark": {
     "pattern": "peat",
@@ -61,6 +109,10 @@
     "red": 82,
     "green": 60,
     "blue": 77,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
     "hue_low": 125,
     "hue_high": 131,
     "value_low": 118,
@@ -74,8 +126,12 @@
     "red": 74,
     "green": 111,
     "blue": 70,
-    "hue_low": 124,
-    "hue_high": 132,
+    "hue": 128,
+    "saturation": 102,
+    "contrast": 174,
+    "brightness": 128,
+    "hue_low": 88,
+    "hue_high": 164,
     "value_low": 115,
     "value_high": 141
   },
@@ -87,6 +143,10 @@
     "red": 77,
     "green": 67,
     "blue": 61,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
     "hue_low": 126,
     "hue_high": 130,
     "value_low": 116,
@@ -100,6 +160,10 @@
     "red": 96,
     "green": 115,
     "blue": 77,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
     "hue_low": 124,
     "hue_high": 132,
     "value_low": 111,
@@ -112,7 +176,15 @@
     "size": 128,
     "red": 139,
     "green": 146,
-    "blue": 134
+    "blue": 134,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "bowl": {
     "pattern": "ash",
@@ -121,7 +193,15 @@
     "size": 128,
     "red": 80,
     "green": 87,
-    "blue": 83
+    "blue": 83,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "moss": {
     "pattern": "ash",
@@ -130,7 +210,15 @@
     "size": 0,
     "red": 60,
     "green": 72,
-    "blue": 59
+    "blue": 59,
+    "hue": 128,
+    "saturation": 128,
+    "contrast": 128,
+    "brightness": 128,
+    "hue_low": 128,
+    "hue_high": 128,
+    "value_low": 128,
+    "value_high": 128
   },
   "generators": {
     "tree": {
@@ -148,7 +236,7 @@
       "limbs": "jagged",
       "crown": "split",
       "roots": "natural",
-      "seed_variation": 0
+      "seed_variation": 18
     },
     "grass": {
       "tuft": "mixed",
