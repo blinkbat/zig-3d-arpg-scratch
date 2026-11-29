@@ -112,9 +112,9 @@
     "smoothness": 0,
     "variance": 18,
     "size": 0,
-    "red": 71,
-    "green": 96,
-    "blue": 73
+    "red": 60,
+    "green": 72,
+    "blue": 59
   },
   "generators": {
     "tree": {

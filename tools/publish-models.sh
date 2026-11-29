@@ -1,5 +1,6 @@
 #!/bin/sh
 # Runs from the checkout root through Git's shell, including on Windows.
+exec </dev/null >/dev/null 2>&1
 export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
 asset=src/assets/looks.json
 git ls-files --error-unmatch -- "$asset" >/dev/null || exit 2
