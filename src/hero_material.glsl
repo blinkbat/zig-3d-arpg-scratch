@@ -11,6 +11,8 @@ int bandPart(int band) {
 
 uniform vec4 materialSettings[partCount];
 uniform vec3 materialDyes[partCount];
+uniform vec4 variationRanges[partCount];
+uniform vec4 gradeRows[3 * partCount];
 
 uint patchHash(ivec2 patch) {
     uvec2 q = uvec2(patch) * uvec2(1597334677u, 3812015801u);
@@ -45,7 +47,16 @@ vec2 materialCoords(int part, int band, vec2 uv, vec3 position, vec3 n) {
     return face.y > 0.9 ? position.xz : (face.x > face.z ? position.zy : position.xy);
 }
 
-vec3 dyedMaterial(vec3 base, vec2 coords, int part) {
+vec3 plantDye(int part, vec2 sampleUV) {
+    vec4 range = variationRanges[part];
+    vec3 hsv = materialDyes[part];
+    float hue = hsv.x / 360.0 + mix(range.x, range.y, sampleUV.x);
+    float value = hsv.z * (1.0 + mix(range.z, range.w, sampleUV.y));
+    vec3 wheel = clamp(abs(fract(hue + vec3(0, 2.0/3.0, 1.0/3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    return value * mix(vec3(1), wheel, hsv.y);
+}
+
+vec3 dyedMaterial(vec3 base, vec2 coords, int part, vec2 sampleUV) {
     vec4 settings = materialSettings[part];
     int pattern = int(settings.x);
     vec2 pos = coords * (patternDensity[part] * exp2(-2.0 * settings.w));
@@ -58,7 +69,10 @@ vec3 dyedMaterial(vec3 base, vec2 coords, int part) {
     }
     vec3 ink = mix(vec3(inkNeutral), stain, inkVariance * settings.z);
     if (part >= heroParts) ink /= inkNeutral;
-    return max(vec3(0), base * (255.0 / baseDye[part]) * materialDyes[part] * ink);
+    vec3 dye = (part >= firstPlant && part <= lastPlant) ? plantDye(part, sampleUV) : materialDyes[part];
+    vec4 dyed = vec4(base * (255.0 / baseDye[part]) * dye * ink, 1.0);
+    int row = 3 * part;
+    return max(vec3(0), vec3(dot(gradeRows[row], dyed), dot(gradeRows[row+1], dyed), dot(gradeRows[row+2], dyed)));
 }
 
 vec3 polishedSteel(vec3 tint, vec2 uv, vec3 n, vec3 viewDir, vec3 lightDir,
@@ -88,5 +102,5 @@ vec3 courtMoss(vec2 world) {
     float shade = mix(mix(mossTone(patch), mossTone(patch + ivec2(1,0)), t.x),
                       mix(mossTone(patch + ivec2(0,1)), mossTone(patch + ivec2(1,1)), t.x), t.y);
     vec3 moss = mix(vec3(0.267,0.284,0.217), vec3(0.291,0.308,0.237), shade);
-    return dyedMaterial(moss, world, mossPart);
+    return dyedMaterial(moss, world, mossPart, vec2(0));
 }

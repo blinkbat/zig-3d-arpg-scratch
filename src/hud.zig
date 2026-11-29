@@ -58,6 +58,12 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
     const scale = view.scale;
     bar(25, 27, 194, 10, @as(f32, @floatFromInt(g.hp)) / @as(f32, sim.max_hp), col(179, 72, 66, 255));
     bar(25, 44, 150, 7, g.stamina / sim.max_stamina, col(124, 152, 104, 255));
+    if (g.stamina_flash > 0) {
+        const fade = std.math.clamp(g.stamina_flash / sim.stamina_flash_time, 0, 1);
+        const amber = col(246, 179, 92, @intFromFloat(235 * fade));
+        rl.drawRectangleLinesEx(.{ .x = 24, .y = 43, .width = 152, .height = 9 }, 2, amber);
+        rect(25, 44, 150, 7, col(234, 146, 74, @intFromFloat(80 * fade)));
+    }
     var buf: [64]u8 = undefined;
     const objective = std.fmt.bufPrintZ(&buf, "Wardens   {d} / {d}", .{ g.defeatedCount(), g.foes.len }) catch unreachable;
     right(font, objective, w - 25, 24, 21, 0.2, ivory);

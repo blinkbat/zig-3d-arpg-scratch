@@ -71,6 +71,10 @@ pub const Part = enum {
         };
     }
 
+    pub fn procedural(p: Part) bool {
+        return switch (p) { .bark, .leaves, .wood, .blades => true, else => false };
+    }
+
     pub fn pigment(p: Part) u24 {
         return switch (p) {
             .hat => 0xb09ab8, .coat => 0x9a82a3, .cape => 0x91a273,
@@ -165,6 +169,7 @@ pub const shader_material_data = blk: {
         source = source ++ fmt("{d:.1}", .{part.density()}) ++ (if (i + 1 == part_count) ");\n" else ",");
     }
     source = source ++ fmt("const int stonePart = {d}, mossPart = {d};\n", .{ @intFromEnum(Part.stone), @intFromEnum(Part.moss) });
+    source = source ++ fmt("const int firstPlant = {d}, lastPlant = {d};\n", .{ @intFromEnum(Part.bark), @intFromEnum(Part.blades) });
     const patterns = std.enums.values(Pattern);
     const rows = patterns.len * tile_side;
     source = source ++ fmt("const int clothRows[{d}] = int[{d}](", .{ rows, rows });
@@ -179,17 +184,32 @@ pub const shader_material_data = blk: {
 };
 
 pub const Slider = enum {
-    smoothness, variance, size, red, green, blue,
+    hue, saturation, contrast, brightness, red, green, blue, smoothness, variance, size, hue_low, hue_high, value_low, value_high,
 
     pub fn name(s: Slider) [:0]const u8 {
         return switch (s) {
             .smoothness => "Smoothness", .variance => "Shade variance", .size => "Pixel size",
+            .hue => "Hue shift", .saturation => "Saturation", .contrast => "Contrast", .brightness => "Brightness",
+            .hue_low => "Minimum hue shift", .hue_high => "Maximum hue shift",
+            .value_low => "Minimum brightness", .value_high => "Maximum brightness",
             .red => "Red", .green => "Green", .blue => "Blue",
         };
     }
 
-    pub fn isColor(s: Slider) bool {
-        return @intFromEnum(s) >= @intFromEnum(Slider.red);
+    pub fn isRgb(s: Slider) bool {
+        return s == .red or s == .green or s == .blue;
+    }
+
+    pub fn valueText(s: Slider, value: u8, buf: []u8) [:0]const u8 {
+        if (s.isRgb()) return std.fmt.bufPrintZ(buf, "{d}", .{value}) catch unreachable;
+        const amount = signedUnit(value);
+        const n: i32 = @intFromFloat(@round(switch (s) {
+            .hue, .hue_low, .hue_high => amount * 180,
+            .saturation, .contrast => (1 + amount) * 100,
+            .brightness, .value_low, .value_high => amount * 100,
+            else => unit(value) * 100,
+        }));
+        return std.fmt.bufPrintZ(buf, "{d}{s}", .{ n, if (s == .hue or s == .hue_low or s == .hue_high) " deg" else "%" }) catch unreachable;
     }
 };
 
@@ -201,19 +221,88 @@ pub const Material = struct {
     red: u8,
     green: u8,
     blue: u8,
+    hue: u8 = 128,
+    saturation: u8 = 128,
+    contrast: u8 = 128,
+    brightness: u8 = 128,
+    hue_low: u8 = 128,
+    hue_high: u8 = 128,
+    value_low: u8 = 128,
+    value_high: u8 = 128,
 
     fn fromPigment(c: u24) Material {
         return .{ .red = @truncate(c >> 16), .green = @truncate(c >> 8), .blue = @truncate(c) };
     }
 
-    pub fn swatch(m: Material, level: u8) rl.Color {
-        const base = [_]u8{ m.red, m.green, m.blue };
+    // Rotate around the RGB gray axis, then apply saturation, contrast and brightness.
+    // The shaders use these same three affine rows for every painted texel.
+    fn grade(m: Material) [3]rl.Vector4 {
+        const angle = signedUnit(m.hue) * std.math.pi;
+        const c = @cos(angle);
+        const t = (1 - c) / 3;
+        const s = @sin(angle) / @sqrt(@as(f32, 3));
+        const sat = 1 + signedUnit(m.saturation);
+        const gain = 1 + signedUnit(m.contrast);
+        const bias = (1 - gain) * 0.5 + signedUnit(m.brightness);
+        const rot = [3][3]f32{ .{ t+c,t-s,t+s }, .{ t+s,t+c,t-s }, .{ t-s,t+s,t+c } };
+        var rows: [3]rl.Vector4 = undefined;
+        for (rot, &rows) |row, *out| {
+            out.* = .{
+                .x = gain * std.math.lerp(@as(f32, 0.2126), row[0], sat),
+                .y = gain * std.math.lerp(@as(f32, 0.7152), row[1], sat),
+                .z = gain * std.math.lerp(@as(f32, 0.0722), row[2], sat),
+                .w = bias,
+            };
+        }
+        return rows;
+    }
+
+    fn hsv(m: Material) rl.Vector3 {
+        return rl.colorToHSV(rl.Color.init(m.red, m.green, m.blue, 255));
+    }
+
+    fn variationRange(m: Material) rl.Vector4 {
+        return .init(0.5*signedUnit(m.hue_low), 0.5*signedUnit(m.hue_high), signedUnit(m.value_low), signedUnit(m.value_high));
+    }
+
+    pub fn variantChip(m: Material, hue_sample: f32, value_sample: f32) rl.Color {
+        const base = m.hsv();
+        const range = m.variationRange();
+        const angle = @mod(base.x + 360 * std.math.lerp(range.x, range.y, hue_sample), 360);
+        const c = rl.colorFromHSV(angle, base.y, 1);
+        const value = base.z * (1 + std.math.lerp(range.z, range.w, value_sample));
+        return m.adjusted(.{ unit(c.r)*value, unit(c.g)*value, unit(c.b)*value });
+    }
+
+    pub fn setChannel(m: *Material, slider: Slider, value: u8) void {
+        m.channel(slider).* = switch (slider) {
+            .hue_low => @min(value, m.hue_high), .hue_high => @max(value, m.hue_low),
+            .value_low => @min(value, m.value_high), .value_high => @max(value, m.value_low),
+            else => value,
+        };
+    }
+
+    pub fn colorChip(m: Material) rl.Color {
+        return m.adjusted(.{ unit(m.red), unit(m.green), unit(m.blue) });
+    }
+
+    fn adjusted(m: Material, rgb: [3]f32) rl.Color {
         var color: [3]u8 = undefined;
-        for (base, stains[level], &color) |channel_value, stain, *out| {
-            const factor = std.math.lerp(ink_neutral, stain, ink_variance * unit(m.variance));
-            out.* = @intFromFloat(@min(255, @as(f32, @floatFromInt(channel_value)) * factor));
+        for (m.grade(), &color) |row, *out| {
+            const channel_value = row.x * rgb[0] + row.y * rgb[1] + row.z * rgb[2] + row.w;
+            out.* = @intFromFloat(@round(255 * std.math.clamp(channel_value, 0, 1)));
         }
         return rl.Color.init(color[0], color[1], color[2], 255);
+    }
+
+    pub fn swatch(m: Material, part: Part, level: u8) rl.Color {
+        const base = [_]u8{ m.red, m.green, m.blue };
+        var color: [3]f32 = undefined;
+        for (base, stains[level], &color) |channel_value, stain, *out| {
+            const factor = std.math.lerp(ink_neutral, stain, ink_variance * unit(m.variance));
+            out.* = unit(channel_value) * factor / (if (part.onHero()) @as(f32, 1) else ink_neutral);
+        }
+        return m.adjusted(color);
     }
 
     pub fn channel(m: *Material, s: Slider) *u8 {
@@ -251,26 +340,38 @@ pub fn materialOf(looks: Looks, part: Part) Material {
 pub const Uniforms = struct {
     settings: i32,
     dyes: i32,
+    grades: i32,
+    ranges: i32,
 
     pub fn init(shader: rl.Shader) Uniforms {
-        return .{ .settings = rl.getShaderLocation(shader, "materialSettings[0]"), .dyes = rl.getShaderLocation(shader, "materialDyes[0]") };
+        return .{ .settings = rl.getShaderLocation(shader, "materialSettings[0]"), .dyes = rl.getShaderLocation(shader, "materialDyes[0]"), .grades = rl.getShaderLocation(shader, "gradeRows[0]"), .ranges = rl.getShaderLocation(shader, "variationRanges[0]") };
     }
 
     pub fn apply(u: Uniforms, shader: rl.Shader, looks: Looks) void {
         var settings: [part_count]rl.Vector4 = undefined;
         var dyes: [part_count]rl.Vector3 = undefined;
-        for (std.enums.values(Part), &settings, &dyes) |part, *s, *d| {
+        var grades: [part_count][3]rl.Vector4 = undefined;
+        var ranges: [part_count]rl.Vector4 = undefined;
+        for (std.enums.values(Part), &settings, &dyes, &grades, &ranges) |part, *s, *d, *g, *range| {
             const m = materialOf(looks, part);
             s.* = rl.Vector4.init(@floatFromInt(@intFromEnum(m.pattern)), unit(m.smoothness), unit(m.variance), unit(m.size));
-            d.* = rl.Vector3.init(unit(m.red), unit(m.green), unit(m.blue));
+            d.* = if (part.procedural()) m.hsv() else rl.Vector3.init(unit(m.red), unit(m.green), unit(m.blue));
+            range.* = m.variationRange();
+            g.* = m.grade();
         }
         rl.setShaderValueV(shader, u.settings, &settings, .vec4, settings.len);
         rl.setShaderValueV(shader, u.dyes, &dyes, .vec3, dyes.len);
+        rl.setShaderValueV(shader, u.ranges, &ranges, .vec4, part_count);
+        rl.setShaderValueV(shader, u.grades, &grades, .vec4, part_count * 3);
     }
 };
 
 pub fn unit(n: u8) f32 {
     return @as(f32, @floatFromInt(n)) / 255;
+}
+
+fn signedUnit(n: u8) f32 {
+    return (@as(f32, @floatFromInt(n)) - 128) / (if (n >= 128) @as(f32, 127) else 128);
 }
 
 const file_name = "looks.json";
@@ -467,4 +568,40 @@ test "shader band decoding maps tagged UVs back to each part" {
         try std.testing.expectEqual(@as(?Part, p), decode(p.texCoord()));
     }
     try std.testing.expect(decode(0) == null and decode(steel_band * band_stride) == null);
+}
+
+test "color adjustments preserve neutral defaults and have independent ranges" {
+    var m = Material.fromPigment(0xff0000);
+    try std.testing.expectEqual(rl.Color.init(255, 0, 0, 255), m.colorChip());
+    m.hue = 213; // approximately +120 degrees
+    const green = m.colorChip();
+    try std.testing.expect(green.g >= 254 and green.r <= 3 and green.b <= 3);
+    m.hue = 128;
+    m.saturation = 0;
+    const gray = m.colorChip();
+    try std.testing.expect(gray.r == gray.g and gray.g == gray.b);
+    m.contrast = 0;
+    try std.testing.expectEqual(rl.Color.init(128, 128, 128, 255), m.colorChip());
+    m.brightness = 255;
+    try std.testing.expectEqual(rl.Color.white, m.colorChip());
+    m.brightness = 0;
+    try std.testing.expectEqual(rl.Color.black, m.colorChip());
+}
+
+test "a fixed dye varies only inside the authored plant ranges" {
+    var leaves = Material.fromPigment(0x4a6f46);
+    try std.testing.expectEqual(leaves.variantChip(0, 0), leaves.variantChip(1, 1));
+    leaves.setChannel(.hue_low, 124);
+    leaves.setChannel(.hue_high, 132);
+    leaves.setChannel(.value_low, 115);
+    leaves.setChannel(.value_high, 141);
+    for (0..32) |h| for (0..32) |v| {
+        const c = leaves.variantChip(@as(f32, @floatFromInt(h))/31, @as(f32, @floatFromInt(v))/31);
+        try std.testing.expect(c.g > c.r and c.g > c.b);
+    };
+    try std.testing.expect(leaves.variantChip(0, 0).g < leaves.variantChip(1, 1).g);
+    leaves.setChannel(.hue_low, 255);
+    leaves.setChannel(.value_high, 0);
+    try std.testing.expectEqual(leaves.hue_low, leaves.hue_high);
+    try std.testing.expectEqual(leaves.value_low, leaves.value_high);
 }

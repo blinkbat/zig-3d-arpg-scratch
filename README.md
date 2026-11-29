@@ -2,7 +2,7 @@
 
 A silent, top-down 3D action RPG encounter in Zig 0.14.1 and raylib. Defeat three wardens in a dark olive moss court dotted with stone ruins. Each kill awards 30 souls. The hero wears a lavender wraparound overshirt over a brown undershirt and carries a wooden buckler. A brass-trimmed lantern hangs from the sword-side hip, swings with the stride, and lights the court from inside its amber panes. Chunky, worn pixel patterns cover the hero's hat, coat, and cape. A polished steel blade catches the light as it turns. The green cape is pinned at the shoulders and responds to movement, turns, and rolls.
 
-The court has a 28-meter radius. Seeded trees grow around the central combat area, with occasional autumn canopies, twelve hand-placed snags, and patches of green and dry grass. Trunks block movement and low sword strikes. Canopies cast shadows and fade in a small window when they hide the hero.
+The court has a 28-meter radius. Seeded trees grow around the central combat area, alongside twelve hand-placed snags and patches of grass. Foliage starts green, with small seeded variations inside the ranges set in the editor. Trunks block movement and low sword strikes. Canopies cast shadows and fade in a small window when they hide the hero. Trees, snags, and grass follow the visible fog boundary on the ground behind them.
 
 ## Play
 
@@ -10,13 +10,17 @@ Open `zig-out/bin/cinder-court.exe`, or run `.\run.cmd` to build and play. The e
 
 Choose **Play** on the title screen. Press **Esc** or the controller's **Menu** button during play to pause. Use left or right on the filter row to preview a preset, or open it to adjust individual effects. Drag a slider with the mouse or select it and press left or right on the keyboard or D-pad. A tap adjusts an effect by 1%. Shift or LB changes the step to 10%. Holding a direction glides after a short delay. The five preset rows, **Reset to Default**, and **All Off** apply immediately. The game keeps your settings for the session.
 
-Open **Model Editor** from the title or pause menu. Use the model arrows or press **M / RT** to cycle through the hero, warden, tree, snag, grass, ruins, brazier, and floor tile. Click a part tab or press **Tab / RB**, then click a pattern swatch or press **E / X**. Drag the texture and RGB dye sliders, or press **G / LB** to adjust them with the arrows or D-pad. Raise shade variance to bring out a pattern on a part that starts with flat shading.
+Open **Model Editor** from the title or pause menu. Pick a model and part from the left sidebar, then edit its material on the right. **Color** has hue shift, saturation, contrast, brightness, and RGB dye sliders. The gradient on each adjustment shows how it affects the current dye. **Reset adjustments** restores neutral color grading for that part and keeps its base dye. **Texture** contains the pattern swatches, smoothness, shade variance, and pixel size.
+
+For bark, leaves, deadwood, and grass blades, **Variation** sets the minimum and maximum hue shift and brightness per tree, snag, or tuft. The color grid shows the combinations. Set both ends of each range to zero for a uniform dye.
+
+Click a panel, or switch with **C / R3**. Drag a slider or press **G / LB** and use the arrows or D-pad. **M / RT** cycles models, **Tab / RB** cycles parts and the generator, and **E / X** cycles patterns. Increase shade variance to reveal the pattern on a flat-shaded part.
 
 Drag the preview or use the arrows, D-pad, or left stick to orbit. On the hero, click the animation name or press **Enter / A** to cycle through twelve gameplay poses and actions. Switch models freely while editing. **Save** (**F / Y**) applies all pending edits to the encounter. Back discards changes since the last save. In a checkout, Save writes [src/assets/looks.json](src/assets/looks.json), commits that file, and pushes the current branch to its upstream. The editor reports the result under Save. If a push fails, Save again to retry. Builds embed these models as their defaults. A standalone copy keeps personal edits in the Cinder Court app-data folder and can read older `hero.json` outfits.
 
 ### Procedural models
 
-Select **Tree**, **Snag**, or **Grass**, then open **Generator** beside the part tabs. Tab / RB cycles through those tabs. Each row shows the active rule. Click the left or right half of a row to change it, or use up/down to select a rule and left/right to change its value. Drag to orbit. G / LB switches directional input between orbit and rule editing.
+Select **Tree**, **Snag**, or **Grass**, then choose **Generator** below the parts. Tab / RB cycles through those tabs. Each row shows the active rule. Click the left or right half of a row to change it, or use up/down to select a rule and left/right to change its value. Drag to orbit. G / LB switches directional input between orbit and rule editing.
 
 | Model | Editable generation rules |
 | --- | --- |
@@ -47,7 +51,7 @@ Three optional sliders change the scene lighting and focus. **Depth Blur** keeps
 | Advance time by six hours | T | D-pad up |
 | Retry after victory or death | R | A |
 
-Sight reaches 9.5 meters by day and 5.5 meters by lantern at night. Braziers reveal nearby ground if the hero has a clear view. Each warden and its shadows fade together at the edge of sight, and explored terrain fades to dim blue until the encounter resets. Gateposts block sight. Lock-on selects the nearest visible living warden in range. Flick the right stick toward another visible warden to switch. Running at full speed spends 14 stamina per second. Movement strafes while attacks and guard face the selected foe. A moving dodge follows your movement direction.
+Sight reaches 9.5 meters by day and 5.5 meters by lantern at night. Braziers reveal nearby ground if the hero has a clear view. Each warden and its shadows fade together at the edge of sight, and explored terrain fades to dim blue until the encounter resets. Gateposts block sight. Lock-on selects the nearest visible living warden in range. Flick the right stick toward another visible warden to switch. The camera stays centered on the hero, including during lock-on. Running at full speed spends 14 stamina per second. An unaffordable action flashes the stamina bar amber and gives a short controller rumble. Movement strafes while attacks and guard face the selected foe. A moving dodge follows your movement direction.
 
 Movement sets your facing when you have no independent aim. Watch a warden's sword. A raised blade signals a committed attack. Raise your shield just before impact, then land a heavy strike during the stagger to riposte. An early guard spends stamina to block frontal hits. An empty guard breaks. Light and heavy attacks step forward 0.29 and 0.74 meters respectively. A short swoosh follows the sword tip during the cut. Pressing B launches a dodge immediately. Keep B held to run out of the landing. The dodge carries for roughly 3.3 meters on a released stick, and blends into the direction held on landing. Its opening grants invulnerability, and its recovery leaves you exposed. Two flasks each restore up to 55 HP.
 

@@ -9,18 +9,28 @@ const retro = @import("retro.zig");
 const Viewer = @import("hero_view.zig").Viewer;
 const capture_image = @import("capture.zig");
 
-const Looks = @import("wardrobe.zig").Looks;
+const wardrobe_module = @import("wardrobe.zig");
+const Looks = wardrobe_module.Looks;
 
 const cycle_seconds = 20 * 60;
-fn follow(p: f32) f32 {
-    return p - 0.2 * std.math.clamp(p, -12, 12);
-}
 fn cameraFor(g: *const sim.Game) rl.Camera3D {
     const aspect = @as(f32, @floatFromInt(rl.getScreenWidth())) / @as(f32, @floatFromInt(@max(1, rl.getScreenHeight())));
-    const x = follow(g.pos.x) + g.camera_bias.x + 0.14 * g.shake * @sin(g.time * 93);
-    const z = -0.70 + follow(g.pos.z) + g.camera_bias.z + 0.11 * g.shake * @cos(g.time * 121);
-    // LTTP's ground-plane axes and raised camera keep north at the top of the screen.
-    return .{ .position = sim.v(x, 17.55, z + 15.35), .target = sim.v(x, 0.5, z), .up = sim.v(0, 1, 0), .projection = .orthographic, .fovy = @max(10.2, 11.6 / aspect) };
+    return heroCamera(g, aspect);
+}
+
+fn heroCamera(g: *const sim.Game, aspect: f32) rl.Camera3D {
+    const target = sim.v(g.pos.x, g.pos.y + 0.9, g.pos.z);
+    return .{ .position = rl.math.vector3Add(target, sim.v(0, 17.05, 15.35)), .target = target, .up = sim.v(0, 1, 0),
+        .projection = .orthographic, .fovy = @max(11.2, 12.76 / aspect) + 0.12 * g.shake };
+}
+
+test "the camera centers the hero at the rim, under lock-on and during impacts" {
+    var g = sim.Game{ .target = 0, .shake = 1 };
+    for ([_]sim.V{ sim.v(-26,0,1), sim.v(0,0,0), sim.v(20,0,15) }) |pos| {
+        g.pos = pos;
+        const camera = heroCamera(&g, 16.0/9.0);
+        try std.testing.expectEqual(sim.v(pos.x, pos.y + 0.9, pos.z), camera.target);
+    }
 }
 
 const Driver = struct {
@@ -109,7 +119,7 @@ pub fn main() !void {
     const looks = try store.load();
     if (shots) {
         try captures(&renderer, font, looks);
-        try captureEditors(&viewer, font, looks);
+        try captureEditors(&viewer, font, looks, &store);
         try captureGenerators(&viewer, font, looks);
         try viewer.captureSheet(font, looks);
         return viewer.captureMotion(font, looks);
@@ -204,7 +214,7 @@ fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phas
     try capture_image.saveScreen(name);
 }
 
-fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
+fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe_module.Store) !void {
     const wardrobe = @import("wardrobe.zig");
     const models = std.enums.values(wardrobe.Model);
     const w = rl.getScreenWidth();
@@ -213,7 +223,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     const height: f32 = @floatFromInt(h);
     var sheet = rl.genImageColor(w, @divTrunc(h, 2) * @as(i32, @intCast((models.len + 1) / 2)), .blank);
     defer rl.unloadImage(sheet);
-    var editor = menu.State{ .screen = .model, .looks = looks, .draft_looks = looks };
+    var editor = menu.State{ .store = store, .screen = .model, .looks = looks, .draft_looks = looks };
     for (models, 0..) |model, i| {
         editor.selectModel(model);
         rl.beginDrawing();
@@ -227,6 +237,23 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
         const x = @as(f32, @floatFromInt(i % 2)) * width / 2;
         const y = @as(f32, @floatFromInt(i / 2)) * height / 2;
         rl.imageDraw(&sheet, frame, rl.Rectangle.init(0, 0, width, height), rl.Rectangle.init(x, y, width / 2, height / 2), .white);
+        if (model == .tree) {
+            editor.slot = .leaves;
+            editor.selectPanel(.texture);
+            try viewer.draw(model, editor.orbit, looks, false);
+            editor.draw(font, false, 0);
+            try capture_image.saveScreen("shots/material-texture.png");
+            editor.selectPanel(.variation);
+            try viewer.draw(model, editor.orbit, looks, false);
+            editor.draw(font, false, 0);
+            try capture_image.saveScreen("shots/material-variation.png");
+            var varied = looks;
+            varied.leaves.hue_low = 224;
+            varied.leaves.hue_high = 224;
+            try viewer.draw(model, editor.orbit, varied, false);
+            if (normal == try screenHash()) return error.InactiveLeafVariation;
+            editor.selectPanel(.color);
+        }
         for (model.parts()) |part| {
             var changed = editor.draft_looks;
             wardrobe.material(&changed, part).red ^= 255;
@@ -318,6 +345,50 @@ fn checkCourtMaterials(renderer: *lighting.Renderer) !void {
             }
         }
     }
+}
+
+// Change only the leaf dye across a known horizontal fog boundary. Visible leaf
+// pixels must stop at the projected floor edge, even high above the trunk.
+fn checkCanopyFog(renderer: *lighting.Renderer) !void {
+    const vision = @import("vision.zig");
+    const arena = @import("arena.zig");
+    const tree = arena.trees[0];
+    var g = sim.Game{ .pos = sim.v(tree.x, 0, tree.z + 2) };
+    const camera = cameraFor(&g);
+    const edge_z = tree.z - 2;
+    for (0..vision.side) |row| {
+        const z = (@as(f32, @floatFromInt(row)) + 0.5) * vision.cell_size - vision.span / 2;
+        const level: u8 = if (z < edge_z) 255 else 0;
+        @memset(g.vision.pixels[row * vision.side..][0..vision.side], rl.Color.init(level, level, 0, 0));
+    }
+    const edge = rl.getWorldToScreen(sim.v(tree.x, arena.floor_y, edge_z), camera).y;
+    var frames: [2]rl.Image = undefined;
+    var count: usize = 0;
+    defer for (frames[0..count]) |frame| rl.unloadImage(frame);
+    for (&frames, 0..) |*frame, i| {
+        var looks = Looks{};
+        looks.leaves.red = if (i == 0) 0 else 255;
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        rl.clearBackground(.black);
+        try renderer.draw(&g, camera, 0.25, &.{}, 0, looks);
+        frame.* = try capture_image.readScreen();
+        count += 1;
+    }
+    var revealed: usize = 0;
+    var y: i32 = 0;
+    while (y < frames[0].height) : (y += 2) {
+        var x: i32 = 0;
+        while (x < frames[0].width) : (x += 2) {
+            const before = rl.getImageColor(frames[0], x, y);
+            const after = rl.getImageColor(frames[1], x, y);
+            if (before.r == after.r) continue;
+            // Bilinear filtering feathers one fog texel on either side.
+            if (@as(f32, @floatFromInt(y)) > edge + 8) return error.CanopyOutsideFloorFog;
+            revealed += 1;
+        }
+    }
+    if (revealed < 50) return error.CanopyMissingInsideFloorFog;
 }
 
 // An isolated model render cannot detect a primitive-mode change after court geometry.
@@ -422,10 +493,15 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     const play = menu.State{ .screen = .playing, .looks = looks };
     try checkHeroBatch(renderer, &g);
     try checkCourtMaterials(renderer);
+    try checkCanopyFog(renderer);
     try lighting.checkWardenLayers(renderer);
     try checkFrozenFrame(renderer, font, &g);
     try checkLensEffects();
     try checkSlashExposure(renderer, font);
+    var tired = g;
+    tired.stamina = 0;
+    tired.update(.{ .attack = true });
+    try capture(renderer, font, &tired, 0.18, play, "shots/stamina-denied.png");
     var locked = g;
     locked.update(.{ .toggle_lock = true });
     for (0..45) |_| locked.update(.{ .move = sim.v(-1, 0, 0) });
@@ -448,6 +524,10 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     var grove = sim.Game{ .pos = sim.v(-11.0, 0, 9.4) };
     for (&grove.foes) |*foe| foe.hp = 0;
     try capture(renderer, font, &grove, 0.18, play, "shots/grove.png");
+    var approach = g;
+    try capture(renderer, font, &approach, 0.18, play, "shots/tree-fog-edge.png");
+    for (0..78) |_| approach.update(.{ .move = sim.v(-0.9, 0, 0.42) });
+    try capture(renderer, font, &approach, 0.18, play, "shots/tree-fog-reveal.png");
     var edited = play;
     edited.looks.generators = .{
         .tree = .{ .branching = .opposite_pairs, .leaf_shape = .lobed, .arrangement = .opposite, .crown = .spreading },

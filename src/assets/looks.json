@@ -60,7 +60,11 @@
     "size": 128,
     "red": 82,
     "green": 60,
-    "blue": 77
+    "blue": 77,
+    "hue_low": 125,
+    "hue_high": 131,
+    "value_low": 118,
+    "value_high": 138
   },
   "leaves": {
     "pattern": "moss",
@@ -69,7 +73,11 @@
     "size": 0,
     "red": 74,
     "green": 111,
-    "blue": 70
+    "blue": 70,
+    "hue_low": 124,
+    "hue_high": 132,
+    "value_low": 115,
+    "value_high": 141
   },
   "wood": {
     "pattern": "ash",
@@ -78,7 +86,11 @@
     "size": 45,
     "red": 77,
     "green": 67,
-    "blue": 61
+    "blue": 61,
+    "hue_low": 126,
+    "hue_high": 130,
+    "value_low": 116,
+    "value_high": 140
   },
   "blades": {
     "pattern": "ash",
@@ -87,7 +99,11 @@
     "size": 0,
     "red": 96,
     "green": 115,
-    "blue": 77
+    "blue": 77,
+    "hue_low": 124,
+    "hue_high": 132,
+    "value_low": 111,
+    "value_high": 145
   },
   "stone": {
     "pattern": "brick",

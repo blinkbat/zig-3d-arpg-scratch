@@ -12,7 +12,7 @@ const vec = rl.math;
 const gen = @import("generation.zig");
 const wardrobe = @import("wardrobe.zig");
 const Part = wardrobe.Part;
-const Vertex = struct { p: V, c: Color, band: u8 };
+const Vertex = struct { p: V, c: Color, band: u8, sample: [2]u8 };
 const Item = struct { center: V, radius: f32, first: u32, count: u32 };
 pub const patch_size: f32 = 4;
 
@@ -113,10 +113,13 @@ pub const Mesh = struct {
 fn emit(vertices: []const Vertex) void {
     rl.gl.rlBegin(rl.gl.rl_triangles);
     var current: u8 = 0;
+    var sample: [2]u8 = .{0, 0};
     for (vertices) |vertex| {
-        if (current != vertex.band) {
+        if (current != vertex.band or !std.mem.eql(u8, &sample, &vertex.sample)) {
+            sample = vertex.sample;
             current = vertex.band;
-            rl.gl.rlTexCoord2f(@floatFromInt(@as(u16, current) * wardrobe.band_stride), 0);
+            const band: f32 = @floatFromInt(@as(u16, current) * wardrobe.band_stride);
+            rl.gl.rlTexCoord2f(band + wardrobe.unit(sample[0]), wardrobe.unit(sample[1]));
         }
         rl.gl.rlColor4ub(vertex.c.r, vertex.c.g, vertex.c.b, vertex.c.a);
         rl.gl.rlVertex3f(vertex.p.x, vertex.p.y, vertex.p.z);
@@ -146,8 +149,10 @@ pub const Specimen = struct {
             },
             .grass => {
                 var prng = Random.DefaultPrng.init(42);
-                for ([_]V{ v(-0.32, 0, 0.08), v(0.12, 0, -0.19), v(0.31, 0, 0.12), v(-0.02, 0, 0.23) }) |p|
-                    try tuft(&b, &prng, p, grass_light);
+                for ([_]V{ v(-0.32, 0, 0.08), v(0.12, 0, -0.19), v(0.31, 0, 0.12), v(-0.02, 0, 0.23) }, 0..) |p, i| {
+                    b.sample = .{ @intCast(i * 85), @intCast((3 - i) * 85) };
+                    try tuft(&b, &prng, p, rgb(Part.blades.pigment()));
+                }
             },
             else => unreachable,
         }
@@ -171,6 +176,8 @@ const Builder = struct {
     part: Part = .bark,
     recipes: gen.Recipes = .{},
     shoot_seed: u64 = 0,
+    sample: [2]u8 = .{128,128},
+    leaf_sample: [2]u8 = .{128,128},
     detail: ?Item = null,
     list: std.ArrayListUnmanaged(Vertex) = .{},
 
@@ -185,7 +192,8 @@ const Builder = struct {
     }
 
     fn tri(b: *Builder, p: V, q: V, r: V, c: Color) !void {
-        try b.list.appendSlice(std.heap.page_allocator, &.{ .{ .p = p, .c = c, .band = b.part.band() }, .{ .p = q, .c = c, .band = b.part.band() }, .{ .p = r, .c = c, .band = b.part.band() } });
+        const sample = if (b.part == .leaves) b.leaf_sample else b.sample;
+        try b.list.appendSlice(std.heap.page_allocator, &.{ .{ .p = p, .c = c, .band = b.part.band(), .sample = sample }, .{ .p = q, .c = c, .band = b.part.band(), .sample = sample }, .{ .p = r, .c = c, .band = b.part.band(), .sample = sample } });
     }
 
     fn quad(b: *Builder, p: V, q: V, r: V, s: V, c: Color) !void {
@@ -304,8 +312,9 @@ fn grow(r: Random, from: V, start: V, length: f32, segments: usize, r0: f32, r1:
     return limb;
 }
 
-const leaf_palette = [_]u24{ 0x6ab86f, 0x7fb860, 0x58a46e, 0x6a9a4c, 0x8cbc6a };
-const autumn_palette = [_]u24{ 0xc98a3c, 0xb8643a, 0xd0a048 };
+fn sampleByte(value: f32) u8 {
+    return @intFromFloat(@round(255 * value));
+}
 
 fn lump(b: *Builder, r: Random, center: V, radius: f32, height: f32, color: Color) !void {
     const sides = 6;
@@ -339,7 +348,8 @@ fn pad(b: *Builder, r: Random, at: V, size: f32, leaves: Color) !void {
         const offset = if (i == 0) 0 else size * between(r, 0.3, 0.55);
         const radius = size * between(r, 0.55, 0.82);
         const height = radius * between(r, 0.38, 0.52);
-        const center = v(at.x + @cos(angle) * offset, at.y - 0.18 * height + between(r, -0.08, 0.1), at.z + @sin(angle) * offset);
+        const jitter = between(r, -0.08, 0.1);
+        const center = v(at.x + @cos(angle) * offset, at.y - 0.18 * height + (if (i == 0) 0 else jitter), at.z + @sin(angle) * offset);
         try lump(b, r, center, radius, height, shade(leaves, between(r, 0.9, 1.07)));
     }
 }
@@ -465,9 +475,10 @@ fn crownLimb(limb: *Limb, style: gen.Tree) void {
 
 fn leafy(b: *Builder, t: arena.Tree, r: Random) !void {
     const s = t.scale;
-    const bark = mix(rgb(0x45283c), rgb(0x4a3326), r.float(f32));
-    const palette: []const u24 = if (r.float(f32) < 0.12) &autumn_palette else &leaf_palette;
-    const leaves = rgb(palette[r.uintLessThan(usize, palette.len)]);
+    b.sample = .{ sampleByte(r.float(f32)), @truncate(b.shoot_seed >> 8) };
+    b.leaf_sample = .{ sampleByte(r.float(f32)), r.int(u8) };
+    const bark = rgb(Part.bark.pigment());
+    const leaves = rgb(Part.leaves.pigment());
     const lean = r.float(f32) * tau;
     const base = v(t.x, arena.floor_y - 0.06, t.z);
     var trunk = Limb{};
@@ -501,7 +512,7 @@ fn leafy(b: *Builder, t: arena.Tree, r: Random) !void {
         }
     }
     try tube(b, &trunk, 6, bark, false);
-    try foliage(b, r, vec.vector3Add(trunk.tip(), v(0, 0.08, 0)), trunk.direction(trunk.len - 1), between(r, 0.72, 0.88) * s, leaves);
+    try foliage(b, r, trunk.tip(), trunk.direction(trunk.len - 1), between(r, 0.72, 0.88) * s, leaves);
     var spin = r.float(f32) * tau;
     for (2..segments) |i| {
         const forks: usize = switch (style.branching) {
@@ -532,7 +543,8 @@ fn leafy(b: *Builder, t: arena.Tree, r: Random) !void {
 
 fn snag(b: *Builder, t: arena.Tree, r: Random) !void {
     const s = t.scale;
-    const wood = mix(rgb(0x5d5450), rgb(0x6e625a), r.float(f32));
+    b.sample = .{ sampleByte(r.float(f32)), @truncate(b.shoot_seed >> 8) };
+    const wood = rgb(Part.wood.pigment());
     const base = v(t.x, arena.floor_y - 0.06, t.z);
     var trunk = Limb{};
     trunk.add(base, t.radius * 1.45);
@@ -650,10 +662,6 @@ fn tuftClear(p: V) bool {
     return true;
 }
 
-const grass_light = rgb(0xa6bd88);
-const grass_dark = rgb(0x8aa874);
-const grass_dry = rgb(0xb4ae78);
-
 fn meadow(b: *Builder, cx: i32, cz: i32) !void {
     const sub = 4;
     var prng = Random.DefaultPrng.init(@as(u64, @as(u32, @bitCast(cx))) << 32 | @as(u32, @bitCast(cz)));
@@ -667,8 +675,8 @@ fn meadow(b: *Builder, cx: i32, cz: i32) !void {
         const at = v(x, arena.floor_y, z);
         if (!tuftClear(at)) continue;
         const dry = std.math.clamp((noise(x / 9, z / 9, 0x51ed) - 0.55) / 0.3, 0, 1);
-        const color = mix(mix(grass_dark, grass_light, r.float(f32)), grass_dry, dry * 0.8);
-        try tuft(b, &prng, at, color);
+        b.sample = .{ sampleByte(r.float(f32)), sampleByte(dry) };
+        try tuft(b, &prng, at, rgb(Part.blades.pigment()));
     };
 }
 

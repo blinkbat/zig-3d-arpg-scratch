@@ -23,6 +23,7 @@ pub const soul_value = 30;
 pub const foe_hp = 5;
 pub const max_hp = 100;
 pub const max_stamina = 100;
+pub const stamina_flash_time: f32 = 0.24;
 
 pub const distXZ = arena.distXZ;
 
@@ -157,9 +158,11 @@ pub const Game = struct {
     foes: @TypeOf(wardens) = wardens,
     target: ?usize = null,
     vision: @import("vision.zig").Vision = .{},
-    camera_bias: V = zero,
     hp: u8 = max_hp,
     stamina: f32 = max_stamina,
+    stamina_flash: f32 = 0,
+    queue_warned: bool = false,
+    sprint_denied: bool = false,
     sprint_exhausted: bool = false,
     flasks: u8 = 2,
     souls: u16 = 0,
@@ -270,10 +273,10 @@ pub const Game = struct {
         }
     }
 
-    fn followTarget(g: *Game) void {
-        g.refreshTarget();
-        const bias = if (g.target) |i| rl.math.vector3Scale(rl.math.vector3Subtract(g.foes[i].pos, g.pos), 0.42) else zero;
-        g.camera_bias = rl.math.vector3Lerp(g.camera_bias, bias, 0.065);
+    fn warnStamina(g: *Game) void {
+        g.stamina_flash = stamina_flash_time;
+        g.motor_low = @max(g.motor_low, 0.17);
+        g.motor_high = @max(g.motor_high, 0.19);
     }
 
     pub fn fallProgress(g: *const Game) f32 {
@@ -303,7 +306,7 @@ pub const Game = struct {
                 roots[0] = g.pos;
             }
         }
-        defer g.followTarget();
+        defer g.refreshTarget();
         defer if (record_exploration) g.vision.reveal(g.pos);
         const before = g.pos;
         const heading = g.face;
@@ -312,6 +315,7 @@ pub const Game = struct {
         g.time += tick;
         g.fx.update(tick);
         g.flash = @max(0, g.flash - tick);
+        g.stamina_flash = @max(0, g.stamina_flash - tick);
         g.shake = @max(0, g.shake - 4.2 * tick);
         g.motor_low = @max(0, g.motor_low - 3.2 * tick);
         g.motor_high = @max(0, g.motor_high - 5.2 * tick);
@@ -347,6 +351,7 @@ pub const Game = struct {
         const request = input.requestedAction();
         if (request != .idle) {
             g.queued = request;
+            g.queue_warned = false;
             g.queue_time = 0.15;
             const free_direction = if (input.combat_press) |press| press.direction else input.combatDirection();
             const directional_roll = if (input.combat_press) |press| press.moving_roll else input.movingRoll();
@@ -361,8 +366,15 @@ pub const Game = struct {
         g.guard_held_last = input.guard;
         if (g.stamina <= 0) g.sprint_exhausted = true;
         if (g.stamina >= 16) g.sprint_exhausted = false;
+        const denied_run = g.action == .idle and input.run and !g.guard and g.sprint_exhausted and distXZ(zero, input.move) > 0.001;
+        if (denied_run and !g.sprint_denied) g.warnStamina();
+        g.sprint_denied = denied_run;
         if (g.action == .idle) {
             g.face = directionOrFacing(aim, g.face);
+            if (g.queued != .idle and g.stamina < cost(g.queued) and !g.queue_warned) {
+                g.warnStamina();
+                g.queue_warned = true;
+            }
             if (g.queued != .idle and g.stamina >= cost(g.queued)) {
                 const attack_direction = if (g.queued == .roll) g.queue_direction else locked_aim orelse g.queue_direction;
                 g.face = directionOrFacing(attack_direction, g.face);
@@ -562,7 +574,10 @@ pub const Game = struct {
             g.motion.reaction_age = 0;
             g.impact(.block);
         } else {
-            if (front) g.stamina = 0;
+            if (front) {
+                g.stamina = 0;
+                g.warnStamina();
+            }
             g.hp -|= 24;
             g.flash = 0.45;
             g.queued = .idle;
@@ -1023,4 +1038,25 @@ test "roll launches on input and lands at the requested walking velocity" {
         g.update(.{ .move = exit });
         try std.testing.expect(distXZ(rl.math.vector3Subtract(g.pos, landing), last) < 0.0001);
     }
+}
+
+test "insufficient stamina pulses once per action press or exhausted sprint attempt" {
+    for ([_]Input{ .{ .attack = true }, .{ .heavy = true }, .{ .roll = true } }) |press| {
+        var g = Game{ .stamina = 0, .rest = 1 };
+        g.updatePreview(press);
+        try std.testing.expectEqual(Action.idle, g.action);
+        try std.testing.expectEqual(stamina_flash_time, g.stamina_flash);
+        try std.testing.expect(g.motor_low > 0 and g.motor_low < 0.25);
+        g.updatePreview(.{});
+        try std.testing.expect(g.stamina_flash < stamina_flash_time);
+    }
+    var g = Game{ .stamina = 0, .rest = 1 };
+    const run = Input{ .move = v(1,0,0), .run = true };
+    g.updatePreview(run);
+    try std.testing.expectEqual(stamina_flash_time, g.stamina_flash);
+    for (0..32) |_| g.updatePreview(run);
+    try std.testing.expectEqual(@as(f32, 0), g.stamina_flash);
+    g.updatePreview(.{});
+    g.updatePreview(run);
+    try std.testing.expectEqual(stamina_flash_time, g.stamina_flash);
 }

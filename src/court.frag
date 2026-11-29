@@ -176,7 +176,15 @@ void main() {
     vec2 grain = (band >= propBandStart ? vec2(0.0) : paperUV) * paperScale;
     vec2 grainDx = dFdx(grain), grainDy = dFdy(grain);
     bool stone = terrainPass && paperUV.x < 0.0;
-    vec2 mapUV = stone ? vec2(1.0 + paperUV.x, paperUV.y) : position.xz / visionSpan + 0.5;
+    int taggedPart = bandPart(band);
+    bool plant = terrainPass && taggedPart >= firstPlant && taggedPart <= lastPlant;
+    vec2 fogAt = position.xz;
+    if (plant) {
+        // A raised canopy covers a different floor point in the tilted camera.
+        vec3 towardEye = viewSource.xyz - position * viewSource.w;
+        fogAt -= towardEye.xz * ((position.y - floorY) / max(towardEye.y, 0.0001));
+    }
+    vec2 mapUV = stone ? vec2(1.0 + paperUV.x, paperUV.y) : fogAt / visionSpan + 0.5;
     vec4 coverage = texture(visionMask, mapUV);
     if (!solidWarden && (any(lessThan(mapUV, vec2(0))) || any(greaterThan(mapUV, vec2(1))))) discard;
     bool ground = terrainPass && n.y > 0.99 && abs(position.y - floorY) < 0.001;
@@ -189,15 +197,16 @@ void main() {
         float dither = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
         if (along > 0.35 && edge < dither) discard;
     }
-    vec2 filtered = solidWarden ? vec2(1.0) : (ground ? coverage.rg : coverage.ba);
-    if (ground && filtered.g > 0.0 && filtered.g < 1.0) {
-        float live = floorSight(position.xz);
+    bool floorFog = ground || plant;
+    vec2 filtered = solidWarden ? vec2(1.0) : (floorFog ? coverage.rg : coverage.ba);
+    if (floorFog && filtered.g > 0.0 && filtered.g < 1.0) {
+        float live = floorSight(fogAt);
         // Where exploration and current sight coincide, both follow the exact edge.
         filtered = vec2(filtered.r == filtered.g ? live : max(live, filtered.r), live);
     }
     if ((!ground && filtered.r <= 0.001) || (!terrainPass && filtered.g <= 0.001)) discard;
     // Unexplored floor carries only the local fog color. Marks and objects require sight or memory.
-    float range = distance(position.xz, sightCircle.xy) / sightCircle.z;
+    float range = distance(fogAt, sightCircle.xy) / sightCircle.z;
     vec3 murk = ambientColor * vec3(0.35, 0.32, 0.22) * (1.0 - smoothstep(0.75, 1.22, range));
     if (ground && filtered.r <= 0.001) {
         finalColor = vec4(murk, 1.0);
@@ -206,8 +215,8 @@ void main() {
     float known = smoothstep(0.0, 0.85, filtered.r);
     float sight = filtered.g;
     vec3 base = ground ? courtMoss(position.xz) : pigment.rgb;
-    int part = stone ? stonePart : (ground ? -1 : bandPart(band));
-    if (part >= 0) base = dyedMaterial(base, materialCoords(part, band, paperUV, position, n), part);
+    int part = stone ? stonePart : (ground ? -1 : taggedPart);
+    if (part >= 0) base = dyedMaterial(base, materialCoords(part, band, paperUV, position, n), part, paperUV - vec2(float(band * bandStride), 0));
     vec3 memory = murk + base * (vec3(43,47,78) / 255.0) * (0.77 + 0.23 * n.y);
     if (sight == 0.0) {
         finalColor = vec4(mix(murk, memory, known), pigment.a);

@@ -11,6 +11,7 @@ const Button = enum(u16) {
     @"D-pad left" = 0x0004,
     @"D-pad right" = 0x0008,
     Menu = 0x0010,
+    L3 = 0x0040,
     R3 = 0x0080,
     LB = 0x0100,
     RB = 0x0200,
@@ -30,6 +31,7 @@ const Button = enum(u16) {
             .@"D-pad left" => .left_face_left,
             .@"D-pad right" => .left_face_right,
             .Menu => .middle_right,
+            .L3 => .left_thumb,
             .R3 => .right_thumb,
             .LB => .left_trigger_1,
             .RB => .right_trigger_1,
@@ -61,6 +63,8 @@ pub const bindings = struct {
     pub const pause = Binding{ .name = "Pause", .key = .escape, .keys = "Esc", .button = .Menu };
     pub const restart = Binding{ .name = "Fight again", .key = .r, .keys = "R", .button = .A };
     pub const model = Binding{ .name = "Model", .key = .m, .keys = "M", .button = .RT };
+    pub const panel = Binding{ .name = "Color / texture", .key = .c, .keys = "C", .button = .R3 };
+    pub const reset_color = Binding{ .name = "Reset adjustments", .key = .r, .keys = "R", .button = .L3 };
     pub const part = Binding{ .name = "Part", .key = .tab, .keys = "Tab", .button = .RB };
     pub const pattern = Binding{ .name = "Pattern", .key = .e, .keys = "E", .button = .X };
     pub const tune = Binding{ .name = "Adjust sliders", .key = .g, .keys = "G", .button = .LB };
@@ -69,6 +73,8 @@ pub const bindings = struct {
 
 pub const MenuInput = struct {
     model: bool = false,
+    panel: bool = false,
+    reset_color: bool = false,
     part: bool = false,
     pattern: bool = false,
     tune: bool = false,
@@ -153,6 +159,8 @@ pub const Controls = struct {
                 .down_held = rl.isKeyDown(.down) or rl.isKeyDown(.s),
                 .left_held = rl.isKeyDown(.left) or rl.isKeyDown(.a),
                 .right_held = rl.isKeyDown(.right) or rl.isKeyDown(.d),
+                .panel = rl.isKeyPressed(bindings.panel.key),
+                .reset_color = rl.isKeyPressed(bindings.reset_color.key),
                 .model = rl.isKeyPressed(bindings.model.key),
                 .part = rl.isKeyPressed(bindings.part.key),
                 .pattern = rl.isKeyPressed(bindings.pattern.key),
@@ -336,6 +344,8 @@ fn padButtons(move: sim.V, aim: sim.V, buttons: anytype) Frame {
             .down_held = buttons.down(.@"D-pad down"),
             .left_held = buttons.down(.@"D-pad left"),
             .right_held = buttons.down(.@"D-pad right"),
+            .panel = buttons.pressed(bindings.panel.button),
+            .reset_color = buttons.pressed(bindings.reset_color.button),
             .model = buttons.pressed(bindings.model.button),
             .part = buttons.pressed(bindings.part.button),
             .pattern = buttons.pressed(bindings.pattern.button),
