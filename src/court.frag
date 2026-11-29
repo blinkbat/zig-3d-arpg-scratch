@@ -75,8 +75,8 @@ float sunlightVisibility(float cosine, vec3 p, vec3 dx, vec3 dy) {
     float occlusion = 0.0;
     // Close blockers cast a tight contact shadow. Distant blockers spread their
     // coverage over a wider tent. Both kernels track the fractional texel center.
-    for (int y = -3; y <= 4; y++) {
-        for (int x = -3; x <= 4; x++) {
+    for (int y = -1; y <= 2; y++) {
+        for (int x = -1; x <= 2; x++) {
             ivec2 offset = ivec2(x,y);
             ivec2 tap = clamp(base + offset, ivec2(0), size-1);
             vec2 delta = (vec2(tap)+0.5)/vec2(size) - p.xy;
@@ -84,8 +84,8 @@ float sunlightVisibility(float cosine, vec3 p, vec3 dx, vec3 dy) {
             float gap = receiver - bias - texelFetch(sunlightDepth, tap, 0).r;
             if (gap > 0.0) {
                 vec2 d = abs(vec2(offset) - fraction);
-                vec2 contact = max(vec2(3.0) - d, vec2(0.0)) / 9.0;
-                vec2 soft = (4.0 - d) / 16.0;
+                vec2 contact = max(vec2(1.0) - d, vec2(0.0));
+                vec2 soft = (2.0 - d) / 4.0;
                 occlusion += mix(contact.x * contact.y, soft.x * soft.y,
                                  smoothstep(0.025, 0.85, gap * sunDepthSpan));
             }
@@ -138,7 +138,7 @@ float lanternVisibility(vec3 direction, vec3 normal, float cosine) {
     vec3 bitangent = cross(normal, tangent);
     float radius = 0.013 + 0.016 * length(direction);
     float bias = mix(0.011, 0.0035, cosine);
-    const int count = 24;
+    const int count = 10;
     // Golden-angle disk on the receiving plane. Outer taps contribute less at the edge.
     const mat2 turn = mat2(-0.7373689, 0.6754903, -0.6754903, -0.7373689);
     vec2 spoke = vec2(1,0);

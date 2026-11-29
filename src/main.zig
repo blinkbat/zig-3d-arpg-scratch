@@ -486,6 +486,26 @@ fn checkSlashExposure(renderer: *lighting.Renderer, font: rl.Font) !void {
     }
 }
 
+// Exercise successive shadow submissions without the per-frame readback of a capture.
+fn checkMovingShadows(renderer: *lighting.Renderer, looks: Looks) !void {
+    const filters = retro.Settings.fromPreset(.default);
+    var g = sim.Game{ .pos = sim.v(-11, 0, 9.4) };
+    for (0..360) |frame| {
+        const t = @as(f32, @floatFromInt(frame)) / 60;
+        const input = sim.Input{ .move = sim.v(@cos(t), 0, @sin(t)), .run = true, .roll = frame % 120 == 0 };
+        g.update(input);
+        g.update(.{ .move = input.move, .run = true });
+        const phase = 0.2 + t * 0.1;
+        g.vision.setPhase(phase, 1.0/60.0);
+        g.vision.reveal(g.pos);
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        try renderer.draw(&g, cameraFor(&g), phase, &filters, t, looks);
+    }
+    const last = try capture_image.readScreen();
+    defer rl.unloadImage(last);
+}
+
 fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     try std.fs.cwd().makePath("shots");
     var g = sim.Game{};
@@ -498,6 +518,7 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     try checkFrozenFrame(renderer, font, &g);
     try checkLensEffects();
     try checkSlashExposure(renderer, font);
+    try checkMovingShadows(renderer, looks);
     var tired = g;
     tired.stamina = 0;
     tired.update(.{ .attack = true });
