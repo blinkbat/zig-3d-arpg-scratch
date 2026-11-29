@@ -854,9 +854,9 @@ test "Cinder startup and reset restore the selected filter mix" {
     try std.testing.expectEqual(expected, startup);
     for (effects) |effect| {
         const percent: f32 = switch (effect) {
-            .scanlines => 30, .pixelate, .chroma => 20, .dither => 15,
+            .bloom => 50, .scanlines, .vignette => 30, .pixelate, .chroma, .depth_blur => 20, .dither => 15,
             .cga, .palette, .curve => 5, .sepia => 3, .gameboy => 2,
-            .posterize, .mono, .amber, .edges, .vhs, .grain, .depth_blur, .bloom, .vignette => 0,
+            .posterize, .mono, .amber, .edges, .vhs, .grain => 0,
         };
         try std.testing.expectApproxEqAbs(percent, startup.value(effect) * 100, 0.001);
     }

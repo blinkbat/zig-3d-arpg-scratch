@@ -92,6 +92,9 @@ pub const Settings = struct {
                 s.set(.pixelate, 0.20);
                 s.set(.chroma, 0.20);
                 s.set(.dither, 0.15);
+                s.set(.depth_blur, 0.20);
+                s.set(.bloom, 0.50);
+                s.set(.vignette, 0.30);
                 s.set(.gameboy, 0.02);
                 s.set(.cga, 0.05);
                 s.set(.palette, 0.05);

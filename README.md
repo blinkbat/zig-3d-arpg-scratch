@@ -30,9 +30,9 @@ Select **Tree**, **Snag**, or **Grass**, then choose **Generator** below the par
 
 On a tree, choose **Inspect leaf spray** (Enter / A) to isolate one branch from the preview tree. Try lobed leaves in opposite pairs, lance-shaped leaves on alternating nodes, or fan leaves in whorls. Switch back to see the same branch in the crown. Saving a recipe rebuilds that model across the court at its existing sites. Seed variation changes the specimens within a recipe.
 
-**Cinder** is the startup preset. It uses 30% scanlines, 20% each of pixelation and chroma fringe, 15% dither, 5% each of CGA, Palette 16 and CRT curve, 3% sepia, and 2% Game Boy. The other effects start off. **Original** turns all effects off, **Pixel** reduces scene resolution, and **CRT** adds scanlines. The LTTP and Soulslike siblings supplied the recipes for PS1 dithering, VHS color bleed and tape noise, and the four green Game Boy shades. The menus and HUD stay sharp across all presets.
+**Cinder** is the startup preset. It uses 50% bloom, 30% each of scanlines and vignette, 20% each of depth blur, pixelation and chroma fringe, 15% dither, 5% each of CGA, Palette 16 and CRT curve, 3% sepia, and 2% Game Boy. The other effects start off. **Original** turns all effects off, **Pixel** reduces scene resolution, and **CRT** adds scanlines. The LTTP and Soulslike siblings supplied the recipes for PS1 dithering, VHS color bleed and tape noise, and the four green Game Boy shades. The menus and HUD stay sharp across all presets.
 
-Three optional sliders change the scene lighting and focus. **Depth Blur** keeps the hero's depth in focus and softens objects farther in front or behind. **Bloom** adds a halo around bright surfaces and flames. **Vignette** darkens the corners. All three start at zero in every preset.
+Three optional sliders change the scene lighting and focus. **Depth Blur** keeps the hero's depth in focus and softens objects farther in front or behind. **Bloom** adds a halo around bright surfaces and flames. **Vignette** darkens the corners.
 
 | Action | Keyboard and mouse | Controller |
 | --- | --- | --- |
