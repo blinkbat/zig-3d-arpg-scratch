@@ -1,0 +1,112 @@
+const std = @import("std");
+const V = @import("raylib").Vector3;
+pub const walk_speed: f32 = 3.0;
+pub const sprint_speed: f32 = 5.6;
+pub const reaction_time: f32 = 0.32;
+
+const Spring = struct {
+    value: f32 = 0,
+    speed: f32 = 0,
+
+    fn step(s: *Spring, target: f32, stiffness: f32, dt: f32) void {
+        const h = dt * 0.5;
+        for (0..2) |_| {
+            s.speed += (stiffness * (target - s.value) - 1.35 * @sqrt(stiffness) * s.speed) * h;
+            s.value += h * s.speed;
+        }
+    }
+};
+
+pub const Folds = [2][4]V;
+const Node = struct { side: Spring = .{}, trail: Spring = .{} };
+pub const Motion = struct {
+    nodes: [2][4]Node = @splat(@splat(.{})),
+    speed: f32 = 0,
+    guard: f32 = 0,
+    reaction: enum { none, block, parry } = .none,
+    reaction_age: f32 = 0,
+    breath: f32 = 0,
+    lamp_side: Spring = .{ .value = 0.12 },
+    lamp_fore: Spring = .{ .value = 0.20 },
+    gait: f32 = 0,
+    moving: f32 = 0,
+    forward: f32 = 1,
+    lateral: f32 = 0,
+
+    pub const thigh_length: f32 = 0.345;
+    pub const shin_length: f32 = 0.339;
+    pub const leg_length = thigh_length + shin_length;
+    pub const strafe_reach = leg_length * @sin(std.math.degreesToRadians(@as(f32, 22)));
+    pub const stance: f32 = 0.52;
+
+    pub fn run(m: *const Motion) f32 {
+        return std.math.clamp((m.speed - (walk_speed - 0.25)) / (sprint_speed - (walk_speed - 0.25)), 0, 1) * @max(0, m.forward);
+    }
+
+    pub fn armSwing(m: *const Motion) f32 {
+        return @cos(m.gait * std.math.tau) * m.moving * m.forward;
+    }
+
+    pub fn bob(m: *const Motion) f32 {
+        const phase = 2 * std.math.tau * m.gait;
+        const walk = -0.022 * @cos(phase);
+        const bounce = 0.045 * (1 - @cos(phase - 0.4 * std.math.tau));
+        const run_mix = m.run();
+        return m.moving * (@abs(m.forward) * std.math.lerp(walk, bounce, run_mix) - 0.108 * run_mix - 0.052 * @abs(m.lateral)) - 0.04 * m.guard;
+    }
+
+    pub fn step(m: *Motion, delta: V, face: V, old_face: V, walk: bool, guarding: bool, tumble: f32, clock: f32, dt: f32) void {
+        if (m.reaction != .none) {
+            m.reaction_age += dt;
+            if (m.reaction_age >= reaction_time) m.reaction = .none;
+        }
+        m.breath = @sin(clock * 2.35);
+        m.guard = std.math.lerp(m.guard, @as(f32, @floatFromInt(@intFromBool(guarding))), @min(1, dt * 21));
+        const dx = -(delta.x * face.z - delta.z * face.x);
+        const dz = delta.x * face.x + delta.z * face.z;
+        const distance = @sqrt(dx * dx + dz * dz);
+        const vx = std.math.clamp(dx / dt, -10, 10);
+        const vz = std.math.clamp(dz / dt, -10, 10);
+        const turn = std.math.clamp(std.math.atan2(old_face.x * face.z - old_face.z * face.x, old_face.x * face.x + old_face.z * face.z) / dt, -16, 16);
+        const stepping = walk and distance > dt * 0.05;
+        const speed = if (stepping) distance / dt else 0;
+        m.speed += std.math.clamp(speed - m.speed, -80 * dt, 80 * dt);
+        const target: f32 = if (stepping) 1 else 0;
+        m.moving += std.math.clamp(target - m.moving, -10 * dt, 10 * dt);
+        m.forward += std.math.clamp((if (stepping) dz / distance else 1) - m.forward, -22 * dt, 22 * dt);
+        m.lateral += std.math.clamp((if (stepping) dx / distance else 0) - m.lateral, -22 * dt, 22 * dt);
+        if (stepping) {
+            const sagittal = 1.56 * std.math.clamp(0.55 + 0.45 * distance / (dt * 2.15), 0.8, 2.0) * (1 - 0.15 * @max(0, -m.forward));
+            const stride = std.math.lerp(sagittal, 2 * strafe_reach / stance, @abs(m.lateral));
+            m.gait = @mod(m.gait + distance / stride, 1);
+        }
+        const step_sway = @sin(m.gait * std.math.tau) * m.moving;
+        m.lamp_side.step(std.math.clamp(0.12 - 0.045 * vx + 0.018 * turn + 0.28 * step_sway, -0.25, 0.64), 120, dt);
+        m.lamp_fore.step(std.math.clamp(0.20 - 0.025 * vz + 0.11 * step_sway + 0.67 * tumble, 0.04, 0.92), 96, dt);
+        // Shoulder pins carry the inner fold, which in turn pulls the freer hem.
+        for (0..2) |row| for (0..4) |col| {
+            const j: f32 = @floatFromInt(col);
+            const weight: f32 = if (row == 0) 0.35 else 1;
+            const parent = if (row == 0) Node{} else m.nodes[0][col];
+            const sail = 0.012 * @sin(clock * 2.7 + j * 0.62) + 0.009 * @sin(clock * 4.2 - j * 0.48);
+            const side = weight * (-vx * 0.050 + turn * 0.024 + sail) + 0.55 * parent.side.value;
+            const trail = weight * (@max(0, vz) * 0.092 + @abs(turn) * 0.009 + tumble * 0.34 + 0.026 + sail) + 0.55 * parent.trail.value;
+            const k: f32 = if (row == 0) 175 else 69 - j * 4;
+            m.nodes[row][col].side.step(std.math.clamp(side, -0.40, 0.40), k, dt);
+            m.nodes[row][col].trail.step(std.math.clamp(trail, 0, 0.72), k, dt);
+        };
+    }
+
+    pub fn folds(m: *const Motion) Folds {
+        var out: Folds = undefined;
+        for (&out, m.nodes, 0..) |*strip, nodes, row| {
+            const length: f32 = if (row == 0) 0.38 else 0.80;
+            for (strip, nodes) |*p, node| {
+                const roll = std.math.clamp(node.side.value / length, -0.72, 0.72);
+                const pitch = std.math.clamp(node.trail.value / length, 0, 1.08);
+                p.* = .{ .x = length * @sin(roll) * @cos(pitch), .y = length * (1 - @cos(pitch) * @cos(roll)), .z = -length * @sin(pitch) };
+            }
+        }
+        return out;
+    }
+};

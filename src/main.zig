@@ -1,0 +1,627 @@
+const std = @import("std");
+const rl = @import("raylib");
+const sim = @import("game.zig");
+const controls = @import("controls.zig");
+const hud = @import("hud.zig");
+const lighting = @import("lighting.zig");
+const menu = @import("menu.zig");
+const retro = @import("retro.zig");
+const Viewer = @import("hero_view.zig").Viewer;
+const capture_image = @import("capture.zig");
+
+const cycle_seconds = 20 * 60;
+fn follow(p: f32) f32 {
+    return p - 0.2 * std.math.clamp(p, -12, 12);
+}
+fn cameraFor(g: *const sim.Game) rl.Camera3D {
+    const aspect = @as(f32, @floatFromInt(rl.getScreenWidth())) / @as(f32, @floatFromInt(@max(1, rl.getScreenHeight())));
+    const x = follow(g.pos.x) + g.camera_bias.x + 0.14 * g.shake * @sin(g.time * 93);
+    const z = -0.70 + follow(g.pos.z) + g.camera_bias.z + 0.11 * g.shake * @cos(g.time * 121);
+    // LTTP's ground-plane axes and raised camera keep north at the top of the screen.
+    return .{ .position = sim.v(x, 17.55, z + 15.35), .target = sim.v(x, 0.5, z), .up = sim.v(0, 1, 0), .projection = .orthographic, .fovy = @max(10.2, 11.6 / aspect) };
+}
+
+const Driver = struct {
+    lag: f32 = 0,
+    pending: sim.Input = .{},
+    fn advance(d: *Driver, g: *sim.Game, elapsed: f32, input: sim.Input) void {
+        d.lag += @min(elapsed, 0.1);
+        d.pending.move = input.move;
+        d.pending.run = input.run;
+        if (input.toggle_lock) d.pending.toggle_lock = !d.pending.toggle_lock;
+        if (input.flick_target) |flick| d.pending.flick_target = flick;
+        if (input.cycle_target != 0) d.pending.cycle_target = input.cycle_target;
+        if (input.guard_pressed) {
+            const aim = input.facingDirection();
+            d.pending.aim = sim.directionOrFacing(aim, g.face);
+        } else if (!d.pending.guard_pressed) {
+            d.pending.aim = input.aim;
+        }
+        if (input.requestedAction() != .idle) {
+            d.pending.attack = input.attack;
+            d.pending.heavy = input.heavy;
+            d.pending.roll = input.roll;
+            d.pending.combat_press = .{
+                .direction = sim.directionOrFacing(input.combatDirection(), g.face),
+                .moving_roll = input.movingRoll(),
+            };
+        }
+        d.pending.guard = input.guard;
+        d.pending.guard_pressed = d.pending.guard_pressed or input.guard_pressed;
+        d.pending.heal = d.pending.heal or input.heal;
+        while (d.lag >= sim.tick) {
+            var step = d.pending;
+            step.guard = step.guard or step.guard_pressed;
+            g.update(step);
+            d.pending = .{ .move = input.move, .aim = input.aim, .guard = input.guard, .run = input.run };
+            d.lag -= sim.tick;
+        }
+    }
+};
+
+// Filtered menus retain the scene beneath the live film and overlay.
+// Direct rendering retains the final multisampled menu, including its input hints.
+const FrozenFrame = struct {
+    window: rl.Vector2,
+    looks: @import("wardrobe.zig").Looks,
+    content: union(enum) {
+        direct: struct { screen: menu.Screen, selected: menu.Row, filter_row: usize, preset: retro.Filter, pad: bool, render_size: [2]i32 },
+        filtered: f32,
+    },
+
+    fn forMenu(ui: *const menu.State, window: rl.Vector2, render_size: [2]i32, pad: bool) ?FrozenFrame {
+        switch (ui.screen) {
+            .paused, .controls, .filters => {},
+            else => return null,
+        }
+        return .{ .window = window, .looks = ui.looks, .content = if (ui.filter.active())
+            .{ .filtered = ui.filter.value(.pixelate) }
+        else
+            .{ .direct = .{ .screen = ui.screen, .selected = ui.selected, .filter_row = ui.filter_row,
+                .preset = ui.filter.preset, .pad = pad, .render_size = render_size } } };
+    }
+};
+
+pub fn main() !void {
+    var args = try std.process.argsWithAllocator(std.heap.page_allocator);
+    defer args.deinit();
+    _ = args.next();
+    const shots = if (args.next()) |a| blk: {
+        if (!std.mem.eql(u8, a, "--shot") or args.next() != null) return error.UnknownArgument;
+        break :blk true;
+    } else false;
+    rl.setConfigFlags(.{ .window_hidden = shots, .window_unfocused = shots, .window_resizable = !shots, .vsync_hint = !shots, .msaa_4x_hint = true });
+    rl.initWindow(1280, 720, "Cinder Court");
+    if (!rl.isWindowReady()) return error.WindowInit;
+    defer rl.closeWindow();
+    var renderer = try lighting.Renderer.init();
+    defer renderer.deinit();
+    var font = try rl.loadFontFromMemory(".ttf", @embedFile("assets/Balthazar-Regular.ttf"), 64, null);
+    defer rl.unloadFont(font);
+    rl.genTextureMipmaps(&font.texture);
+    rl.setTextureFilter(font.texture, .trilinear);
+    var viewer = Viewer{};
+    defer viewer.deinit();
+    if (shots) {
+        try captures(&renderer, font);
+        try captureEditors(&viewer, font);
+        try captureGenerators(&viewer, font);
+        try viewer.captureSheet(font);
+        return viewer.captureMotion(font);
+    }
+    rl.setExitKey(.null);
+    rl.setWindowMinSize(760, 480);
+    rl.setTargetFPS(60);
+
+    var g = sim.Game{};
+    g.vision.reveal(g.pos);
+    var driver = Driver{};
+    var pad = controls.Controls{};
+    defer pad.stop();
+    var ui = menu.State{ .looks = @import("wardrobe.zig").load() };
+    var phase: f32 = 0.25;
+    var frozen: ?FrozenFrame = null;
+    while (!rl.windowShouldClose()) {
+        const dt = std.math.clamp(rl.getFrameTime(), 0, 0.1);
+        const frame = pad.read(dt, &g, cameraFor(&g), &ui.filter, ui.screen == .playing and rl.isWindowFocused());
+        const size = rl.Vector2.init(@floatFromInt(rl.getScreenWidth()), @floatFromInt(rl.getScreenHeight()));
+        if (rl.isWindowFocused()) {
+            const previous = ui.screen;
+            if (ui.update(frame.menu, pad.using_pad, rl.getMousePosition(), size, dt)) break;
+            if (ui.screen == .model and ui.model == .hero) {
+                if (previous != .model) viewer.reset(ui.clip);
+                viewer.advance(ui.clip, dt);
+            }
+            if (ui.screen == .playing and previous == .playing) {
+                if (frame.restart and g.state != .playing) {
+                    g = .{};
+                    g.vision.setPhase(phase, null);
+                    driver = .{};
+                    pad.stop();
+                }
+                if (frame.advance) phase = @mod(phase + 0.25, 1);
+                phase = @mod(phase + dt / cycle_seconds, 1);
+                g.vision.setPhase(phase, dt);
+                driver.advance(&g, dt, frame.input);
+                g.vision.reveal(g.pos);
+                pad.rumble(g.motor_low, g.motor_high);
+            } else {
+                driver = .{};
+                pad.stop();
+                if (ui.screen == .title) g.time += dt;
+            }
+        } else {
+            driver = .{};
+            ui.cancelInteraction();
+            pad.stop();
+        }
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        if (ui.screen == .model) {
+            try viewer.draw(ui.model, ui.orbit, ui.draft_looks, ui.shoot_detail);
+            ui.draw(font, pad.using_pad, phase);
+            frozen = null;
+        } else {
+            const next = FrozenFrame.forMenu(&ui, size, .{ rl.getRenderWidth(), rl.getRenderHeight() }, pad.using_pad);
+            const mode: SceneDraw = if (next == null) .live else if (std.meta.eql(next, frozen)) .reuse else .freeze;
+            const retained = try draw(&renderer, font, &g, phase, pad.using_pad, &ui, @floatCast(rl.getTime()), mode);
+            frozen = if (retained) next else null;
+        }
+    }
+}
+
+const SceneDraw = enum { live, freeze, reuse };
+
+fn draw(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, pad: bool, ui: *const menu.State, fx_time: f32, mode: SceneDraw) !bool {
+    rl.clearBackground(.black);
+    if (mode == .reuse and !ui.filter.active()) {
+        renderer.screen.presentDirect();
+        return true;
+    }
+    const camera = cameraFor(g);
+    if (mode == .reuse) {
+        try renderer.presentFrozen(&ui.filter, fx_time);
+    } else {
+        try renderer.draw(g, camera, phase, &ui.filter, fx_time, ui.looks);
+    }
+    if (ui.screen == .playing) hud.draw(font, g, pad, camera, &ui.filter) else ui.draw(font, pad, phase);
+    if (mode == .freeze and !ui.filter.active()) renderer.screen.retainDirect() catch return false;
+    return mode != .live;
+}
+
+fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, ui: menu.State, name: [:0]const u8) !void {
+    rl.beginDrawing();
+    defer rl.endDrawing();
+    var sample = g.*;
+    sample.vision.setPhase(phase, null);
+    sample.vision.reveal(sample.pos);
+    _ = try draw(renderer, font, &sample, phase, false, &ui, g.time, .live);
+    try capture_image.saveScreen(name);
+}
+
+fn captureEditors(viewer: *Viewer, font: rl.Font) !void {
+    const wardrobe = @import("wardrobe.zig");
+    const models = std.enums.values(wardrobe.Model);
+    const w = rl.getScreenWidth();
+    const h = rl.getScreenHeight();
+    const width: f32 = @floatFromInt(w);
+    const height: f32 = @floatFromInt(h);
+    var sheet = rl.genImageColor(w, @divTrunc(h, 2) * @as(i32, @intCast((models.len + 1) / 2)), .blank);
+    defer rl.unloadImage(sheet);
+    var editor = menu.State{ .screen = .model };
+    for (models, 0..) |model, i| {
+        editor.selectModel(model);
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        try viewer.draw(model, editor.orbit, editor.draft_looks, editor.shoot_detail);
+        const normal = try screenHash();
+        editor.draw(font, false, 0);
+        const frame = try capture_image.readScreen();
+        defer rl.unloadImage(frame);
+        if (model == .hero and !rl.exportImage(frame, "shots/hero-editor.png")) return error.CaptureFailed;
+        const x = @as(f32, @floatFromInt(i % 2)) * width / 2;
+        const y = @as(f32, @floatFromInt(i / 2)) * height / 2;
+        rl.imageDraw(&sheet, frame, rl.Rectangle.init(0, 0, width, height), rl.Rectangle.init(x, y, width / 2, height / 2), .white);
+        for (model.parts()) |part| {
+            var changed = editor.draft_looks;
+            wardrobe.material(&changed, part).red = 0;
+            try viewer.draw(model, editor.orbit, changed, false);
+            if (normal == try screenHash()) {
+                std.log.err("Preview dye had no effect on {s}/{s}", .{ @tagName(model), @tagName(part) });
+                return error.InactivePreviewPart;
+            }
+        }
+    }
+    if (!rl.exportImage(sheet, "shots/model-editor.png")) return error.CaptureFailed;
+}
+
+fn captureGenerators(viewer: *Viewer, font: rl.Font) !void {
+    const gen = @import("generation.zig");
+    const Model = @import("wardrobe.zig").Model;
+    const canopy = gen.Tree{ .branching = .whorled, .leaf_shape = .fan, .arrangement = .whorled, .crown = .spreading };
+    const samples = [_]struct { model: Model, detail: bool = false, recipes: gen.Recipes }{
+        .{ .model = .tree, .recipes = .{ .tree = canopy } },
+        .{ .model = .tree, .detail = true, .recipes = .{ .tree = canopy } },
+        .{ .model = .tree, .detail = true, .recipes = .{ .tree = .{ .leaf_shape = .lobed, .arrangement = .opposite } } },
+        .{ .model = .tree, .detail = true, .recipes = .{ .tree = .{ .leaf_shape = .lance, .arrangement = .alternate, .crown = .weeping } } },
+        .{ .model = .snag, .recipes = .{ .snag = .{ .crown = .splintered, .limbs = .reaching, .trunk = .leaning, .roots = .buttressed } } },
+        .{ .model = .grass, .recipes = .{ .grass = .{ .tuft = .clumps, .blade = .broad, .bend = .arching, .arrangement = .swept } } },
+    };
+    const w = rl.getScreenWidth();
+    const h = rl.getScreenHeight();
+    const width: f32 = @floatFromInt(w);
+    const height: f32 = @floatFromInt(h);
+    var sheet = rl.genImageColor(w, @divTrunc(h, 2) * 3, .blank);
+    defer rl.unloadImage(sheet);
+    var editor = menu.State{ .screen = .model };
+    for (samples, 0..) |sample, i| {
+        editor.selectModel(sample.model);
+        editor.selectGenerator();
+        editor.shoot_detail = sample.detail;
+        editor.orbit.pitch = if (sample.detail) 0.82 else 0.26;
+        editor.draft_looks.generators = sample.recipes;
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        try viewer.draw(sample.model, editor.orbit, editor.draft_looks, sample.detail);
+        editor.draw(font, false, 0);
+        const frame = try capture_image.readScreen();
+        defer rl.unloadImage(frame);
+        const x = @as(f32, @floatFromInt(i % 2)) * width / 2;
+        const y = @as(f32, @floatFromInt(i / 2)) * height / 2;
+        rl.imageDraw(&sheet, frame, rl.Rectangle.init(0, 0, width, height), rl.Rectangle.init(x, y, width / 2, height / 2), .white);
+    }
+    if (!rl.exportImage(sheet, "shots/model-generators.png")) return error.CaptureFailed;
+}
+
+fn screenHash() !u64 {
+    const frame = try capture_image.readScreen();
+    defer rl.unloadImage(frame);
+    const pixels = try rl.loadImageColors(frame);
+    defer rl.unloadImageColors(pixels);
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+}
+
+fn checkCourtMaterials(renderer: *lighting.Renderer) !void {
+    const wardrobe = @import("wardrobe.zig");
+    const arena = @import("arena.zig");
+    for (std.enums.values(wardrobe.Model)) |model| {
+        var g = sim.Game{};
+        g.pos = switch (model) {
+            .tree => sim.v(arena.trees[0].x, 0, arena.trees[0].z + 2),
+            .snag => sim.v(arena.snags[0].x, 0, arena.snags[0].z + 2),
+            .ruins => sim.v(arena.ruins[0].x, 0, arena.ruins[0].z + 2),
+            .brazier => sim.v(arena.braziers[0].x, 0, arena.braziers[0].z + 2),
+            else => arena.hero_start,
+        };
+        g.foes[0].pos = sim.v(g.pos.x + 1.5, 0, g.pos.z - 1);
+        g.vision.reveal(g.pos);
+        const parts = model.parts();
+        var baseline: u64 = 0;
+        for (0..parts.len + 1) |i| {
+            var looks = wardrobe.Looks{};
+            if (i > 0) wardrobe.material(&looks, parts[i - 1]).red = 0;
+            rl.beginDrawing();
+            defer rl.endDrawing();
+            rl.clearBackground(.black);
+            try renderer.draw(&g, cameraFor(&g), 0.25, &.{}, 0, looks);
+            const hash = try screenHash();
+            if (i == 0) {
+                baseline = hash;
+            } else if (baseline == hash) {
+                std.log.err("Court dye had no effect on {s}/{s}", .{ @tagName(model), @tagName(parts[i - 1]) });
+                return error.InactiveCourtPart;
+            }
+        }
+    }
+}
+
+// An isolated model render cannot detect a primitive-mode change after court geometry.
+fn checkHeroBatch(renderer: *const lighting.Renderer, g: *const sim.Game) !void {
+    const art = @import("art.zig");
+    const target = try rl.loadRenderTexture(240, 240);
+    defer rl.unloadRenderTexture(target);
+    const actors = art.Actors.init(g);
+    var camera = cameraFor(g);
+    camera.fovy = 5;
+    camera.target = sim.v(g.pos.x, 0.9, g.pos.z);
+    camera.position = rl.math.vector3Add(camera.target, sim.v(0, 8, 7.2));
+    const Pass = enum { court_only, flushed, batched };
+    var hashes = std.EnumArray(Pass, u64).initUndefined();
+    for (std.enums.values(Pass)) |pass| {
+        rl.beginTextureMode(target);
+        rl.clearBackground(.black);
+        rl.beginMode3D(camera);
+        rl.gl.rlDisableBackfaceCulling();
+        art.world(&renderer.grove, g.pos, .view);
+        if (pass == .flushed) rl.gl.rlDrawRenderBatchActive();
+        if (pass != .court_only) @import("hero.zig").draw(&actors.rig, renderer.paper.id, false);
+        rl.endMode3D();
+        rl.gl.rlEnableBackfaceCulling();
+        rl.endTextureMode();
+        const frame = try rl.loadImageFromTexture(target.texture);
+        defer rl.unloadImage(frame);
+        const pixels = try rl.loadImageColors(frame);
+        defer rl.unloadImageColors(pixels);
+        hashes.set(pass, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels)));
+    }
+    if (hashes.get(.court_only) == hashes.get(.flushed)) return error.HeroMissingFromCourt;
+    if (hashes.get(.flushed) != hashes.get(.batched)) return error.CourtHeroBatchMismatch;
+}
+
+fn checkFrozenFrame(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game) !void {
+    var ui = menu.State{ .screen = .paused, .filter = retro.Settings.fromPreset(.pixel) };
+    var hashes: [4]u64 = undefined;
+    for ([_]bool{ false, true, false, true }, 0..) |reuse, i| {
+        if (i == 1) ui.filter.set(.grain, 0.7);
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        if (!try draw(renderer, font, g, 0.25, false, &ui, if (i == 3) 2 else 1, if (reuse) .reuse else .freeze)) return error.FrozenSceneUnavailable;
+        const frame = try capture_image.readScreen();
+        defer rl.unloadImage(frame);
+        const pixels = try rl.loadImageColors(frame);
+        defer rl.unloadImageColors(pixels);
+        hashes[i] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+    }
+    if (hashes[1] != hashes[2]) return error.FrozenSceneMismatch;
+    if (hashes[0] == hashes[1] or hashes[2] == hashes[3]) return error.FrozenFilmDidNotChange;
+    ui.filter = .{};
+    var direct_hash: u64 = 0;
+    for ([_]SceneDraw{ .freeze, .reuse }) |mode| {
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        if (!try draw(renderer, font, g, 0.25, false, &ui, 0, mode)) return error.FrozenSceneUnavailable;
+        const frame = try capture_image.readScreen();
+        defer rl.unloadImage(frame);
+        const pixels = try rl.loadImageColors(frame);
+        defer rl.unloadImageColors(pixels);
+        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+        if (mode == .freeze) direct_hash = hash else if (hash != direct_hash) return error.FrozenDirectMismatch;
+    }
+}
+
+fn checkSlashExposure(renderer: *lighting.Renderer, font: rl.Font) !void {
+    for ([_]retro.Filter{ .original, .default }) |preset| {
+        var g = sim.Game{};
+        var ui = menu.State{ .screen = .playing, .filter = retro.Settings.fromPreset(preset) };
+        var first: ?f32 = null;
+        var frame_index: usize = 0;
+        while (frame_index < 2 or g.action == .swing) : (frame_index += 1) {
+            g.update(.{ .attack = frame_index == 1, .aim = sim.v(0, 0, -1) });
+            rl.beginDrawing();
+            defer rl.endDrawing();
+            _ = try draw(renderer, font, &g, 0.18, false, &ui, g.time, .live);
+            const image = try capture_image.readScreen();
+            defer rl.unloadImage(image);
+            var sum: u32 = 0;
+            var samples: u32 = 0;
+            var y: i32 = 8;
+            while (y < image.height) : (y += 16) {
+                var x: i32 = 8;
+                while (x < image.width) : (x += 16) {
+                    const pixel = rl.getImageColor(image, x, y);
+                    sum += @as(u32, pixel.r) + 2 * @as(u32, pixel.g) + pixel.b;
+                    samples += 1;
+                }
+            }
+            const exposure = @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt(4 * samples));
+            if (@abs(exposure - (first orelse exposure)) > 5) return error.SlashChangedSceneExposure;
+            if (first == null) first = exposure;
+        }
+    }
+}
+
+fn captures(renderer: *lighting.Renderer, font: rl.Font) !void {
+    try std.fs.cwd().makePath("shots");
+    var g = sim.Game{};
+    g.vision.reveal(g.pos);
+    const play = menu.State{ .screen = .playing };
+    try checkHeroBatch(renderer, &g);
+    try checkCourtMaterials(renderer);
+    try lighting.checkWardenLayers(renderer);
+    try checkFrozenFrame(renderer, font, &g);
+    try checkLensEffects();
+    try checkSlashExposure(renderer, font);
+    var locked = g;
+    locked.update(.{ .toggle_lock = true });
+    for (0..45) |_| locked.update(.{ .move = sim.v(-1, 0, 0) });
+    try capture(renderer, font, &locked, 0.18, play, "shots/lock-on.png");
+    var slash = g;
+    slash.update(.{ .attack = true, .aim = sim.v(1, 0, 0) });
+    while (slash.action == .swing and slash.actionProgress() < 0.43) slash.update(.{});
+    try capture(renderer, font, &slash, 0.18, play, "shots/slash.png");
+    var explored = g;
+    for (0..150) |_| explored.update(.{ .move = sim.v(1, 0, 0), .run = true });
+    try capture(renderer, font, &explored, 0.18, play, "shots/fog-of-war.png");
+    var edge = g;
+    edge.pos = sim.v(0, 0, 0);
+    edge.foes[0].pos = sim.v(4.84, 0, 0);
+    edge.vision.reveal(edge.pos);
+    try capture(renderer, font, &edge, 0.75, play, "shots/fog-edge-night.png");
+    var perimeter = sim.Game{ .pos = sim.v(6.8, 0, 2.2) };
+    for (0..18) |_| perimeter.update(.{ .move = sim.v(-0.55, 0, 0.75) });
+    try capture(renderer, font, &perimeter, 0.18, play, "shots/hero-in-game.png");
+    var grove = sim.Game{ .pos = sim.v(-11.0, 0, 9.4) };
+    for (&grove.foes) |*foe| foe.hp = 0;
+    try capture(renderer, font, &grove, 0.18, play, "shots/grove.png");
+    var edited = play;
+    edited.looks.generators = .{
+        .tree = .{ .branching = .opposite_pairs, .leaf_shape = .lobed, .arrangement = .opposite, .crown = .spreading },
+        .grass = .{ .tuft = .clumps, .bend = .arching }, .snag = .{ .trunk = .leaning, .crown = .splintered },
+    };
+    try capture(renderer, font, &grove, 0.18, edited, "shots/grove-edited.png");
+    try capture(renderer, font, &g, 0.18, .{}, "shots/menu.png");
+    inline for (comptime std.enums.values(retro.Filter)) |preset| {
+        const suffix = switch (preset) {
+            .original => "day",
+            .game_boy => "game-boy",
+            else => @tagName(preset),
+        };
+        try capture(renderer, font, &g, 0.18, .{ .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "shots/court-" ++ suffix ++ ".png");
+    }
+    try capture(renderer, font, &g, 0.77, .{ .screen = .paused, .selected = .filter, .filter = retro.Settings.fromPreset(.crt) }, "shots/pause.png");
+    try capture(renderer, font, &g, 0.18, .{ .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "shots/filters.png");
+    try capture(renderer, font, &g, 0.77, .{ .screen = .controls, .return_to = .paused }, "shots/controls.png");
+    try capture(renderer, font, &g, 0.77, play, "shots/court-night.png");
+    var lens = play;
+    lens.filter = .{};
+    lens.filter.set(.depth_blur, 0.8);
+    lens.filter.set(.bloom, 0.75);
+    lens.filter.set(.vignette, 0.45);
+    try capture(renderer, font, &edge, 0.43, lens, "shots/court-lens.png");
+    g.pos = sim.v(-0.5, 0, 0.9);
+    g.foes[0].pos = sim.v(0.5, 0, 0);
+    const aim = sim.dirXZ(g.pos, g.foes[0].pos);
+    g.update(.{ .heavy = true, .aim = aim });
+    for (0..120) |_| {
+        g.update(.{ .aim = aim });
+        if (g.foes[0].hp < sim.foe_hp) break;
+    }
+    if (g.foes[0].hp == sim.foe_hp) return error.HeavyCaptureMissed;
+    for (0..5) |_| g.update(.{});
+    try capture(renderer, font, &g, 0.43, play, "shots/heavy-impact.png");
+
+    g = .{};
+    g.pos = sim.v(-0.5, 0, 0.9);
+    g.foes[0].pos = sim.v(0.5, 0, 0);
+    for (0..150) |_| {
+        const incoming = g.foes[0].state == .windup and g.foes[0].timer < 0.08;
+        g.update(.{ .aim = sim.dirXZ(g.pos, g.foes[0].pos), .guard = incoming });
+        if (g.feedback == .parry) break;
+    }
+    if (g.feedback != .parry) return error.ParryCaptureMissed;
+    for (0..9) |_| g.update(.{ .guard = true });
+    try capture(renderer, font, &g, 0.69, play, "shots/parry.png");
+}
+
+fn checkLensEffects() !void {
+    var screen = retro.Screen{};
+    defer screen.deinit();
+    var settings = retro.Settings{};
+    settings.set(.depth_blur, 1);
+    try screen.prepare(&settings);
+    const camera = rl.Camera3D{ .position = sim.v(0, 0, 10), .target = sim.zero, .up = sim.v(0, 1, 0), .fovy = 4, .projection = .orthographic };
+    screen.setFocus(camera, sim.zero);
+    screen.begin(rl.Color.init(48, 48, 48, 255));
+    rl.beginMode3D(camera);
+    const near = sim.v(-1, 0, 0);
+    const far = sim.v(1, 0, -8);
+    for ([_]sim.V{ near, far }) |p| rl.drawCube(p, 0.04, 0.55, 0.02, .white);
+    rl.endMode3D();
+    rl.endTextureMode();
+    const left: i32 = @intFromFloat(rl.getWorldToScreen(near, camera).x);
+    const right: i32 = @intFromFloat(rl.getWorldToScreen(far, camera).x);
+    const y = @divTrunc(rl.getScreenHeight(), 2);
+    var reference: [4]u8 = undefined;
+    for ([_]?retro.Effect{ null, .depth_blur, .bloom, .vignette }) |effect| {
+        settings = .{};
+        if (effect) |e| settings.set(e, 1);
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        rl.clearBackground(.black);
+        screen.present(&settings, 0);
+        const frame = try capture_image.readScreen();
+        defer rl.unloadImage(frame);
+        const pixels = [4]u8{ rl.getImageColor(frame, left, y).r, rl.getImageColor(frame, right, y).r,
+            rl.getImageColor(frame, right + 6, y).r, rl.getImageColor(frame, 5, 5).r };
+        if (effect) |e| switch (e) {
+            .depth_blur => if (pixels[0] != reference[0] or pixels[1] +| 10 >= reference[1] or pixels[2] <= reference[2]) return error.DepthBlurCaptureFailed,
+            .bloom => if (pixels[2] <= reference[2] +| 5 or pixels[3] != reference[3]) return error.BloomCaptureFailed,
+            .vignette => if (pixels[3] >= reference[3] or pixels[0] != reference[0]) return error.VignetteCaptureFailed,
+            else => unreachable,
+        } else reference = pixels;
+    }
+}
+
+test "frozen menu frames reuse the court across film edits and invalidate on scene changes" {
+    const size = rl.Vector2.init(1280, 720);
+    const framebuffer = [2]i32{ 1280, 720 };
+    var ui = menu.State{ .screen = .paused };
+    const initial = FrozenFrame.forMenu(&ui, size, framebuffer, false).?;
+    ui.filter.set(.grain, 0.7);
+    try std.testing.expectEqual(initial, FrozenFrame.forMenu(&ui, size, framebuffer, false).?);
+    try std.testing.expect(!std.meta.eql(initial, FrozenFrame.forMenu(&ui, rl.Vector2.init(1440, 720), framebuffer, false).?));
+    ui.filter.set(.pixelate, 0.8);
+    try std.testing.expect(!std.meta.eql(initial, FrozenFrame.forMenu(&ui, size, framebuffer, false).?));
+    ui.filter = retro.Settings.fromPreset(.default);
+    ui.looks.cape.green -= 1;
+    try std.testing.expect(!std.meta.eql(initial, FrozenFrame.forMenu(&ui, size, framebuffer, false).?));
+    ui.looks = .{};
+    ui.screen = .controls;
+    try std.testing.expectEqual(initial, FrozenFrame.forMenu(&ui, size, framebuffer, false).?);
+    ui.screen = .playing;
+    try std.testing.expect(FrozenFrame.forMenu(&ui, size, framebuffer, false) == null);
+    ui.screen = .paused;
+    ui.filter = .{};
+    const direct = FrozenFrame.forMenu(&ui, size, framebuffer, false).?;
+    try std.testing.expect(!std.meta.eql(direct, FrozenFrame.forMenu(&ui, size, .{ 2560, 1440 }, false).?));
+    ui.dial_held += 0.1;
+    try std.testing.expectEqual(direct, FrozenFrame.forMenu(&ui, size, framebuffer, false).?);
+    try std.testing.expect(!std.meta.eql(direct, FrozenFrame.forMenu(&ui, size, framebuffer, true).?));
+    ui.selected = .filter;
+    try std.testing.expect(!std.meta.eql(direct, FrozenFrame.forMenu(&ui, size, framebuffer, false).?));
+    ui.selected = .start;
+    ui.filter.set(.grain, 0.5);
+    try std.testing.expect(!std.meta.eql(direct, FrozenFrame.forMenu(&ui, size, framebuffer, false).?));
+}
+
+test "a sub-tick attack preserves its direction and is spent once" {
+    var d = Driver{};
+    var g = sim.Game{};
+    d.advance(&g, sim.tick * 0.4, .{ .attack = true, .aim = sim.v(1, 0, 0) });
+    try std.testing.expectEqual(.idle, g.action);
+    d.advance(&g, sim.tick * 0.7, .{});
+    try std.testing.expectEqual(.swing, g.action);
+    try std.testing.expect(g.face.x > 0.99 and !d.pending.attack);
+}
+test {
+    _ = @import("game.zig");
+    _ = @import("controls.zig");
+    _ = @import("lighting.zig");
+    _ = @import("menu.zig");
+    _ = @import("retro.zig");
+}
+
+test "a later guard press leaves a buffered strike aimed at its target" {
+    var d = Driver{};
+    var g = sim.Game{};
+    d.advance(&g, sim.tick * 0.3, .{ .attack = true, .aim = sim.v(1, 0, 0) });
+    d.advance(&g, sim.tick * 0.8, .{ .guard_pressed = true, .aim = sim.v(0, 0, -1) });
+    try std.testing.expectEqual(.swing, g.action);
+    try std.testing.expect(g.face.x > 0.99);
+}
+
+test "an unaffordable strike stays queued toward its target while guarding elsewhere" {
+    var d = Driver{};
+    var g = sim.Game{ .stamina = 0 };
+    d.advance(&g, sim.tick * 0.3, .{ .attack = true, .aim = sim.v(1, 0, 0) });
+    d.advance(&g, sim.tick * 0.8, .{ .guard_pressed = true, .aim = sim.v(0, 0, -1) });
+    try std.testing.expectEqual(.idle, g.action);
+    try std.testing.expectEqual(.swing, g.queued);
+    try std.testing.expect(g.queue_direction.x > 0.99 and g.guard and g.face.z < -0.99);
+}
+
+test "latest combat sample wins and simultaneous attacks keep simulation priority" {
+    var d = Driver{};
+    var g = sim.Game{};
+    d.advance(&g, sim.tick * 0.3, .{ .roll = true, .move = sim.v(1, 0, 0) });
+    d.advance(&g, sim.tick * 0.8, .{ .heavy = true, .attack = true, .aim = sim.v(0, 0, -1) });
+    try std.testing.expectEqual(.heavy, g.action);
+    try std.testing.expect(g.face.z < -0.99);
+}
+
+test "a stationary roll uses the target acquired in the same tick" {
+    var d = Driver{};
+    var g = sim.Game{ .pos = sim.zero };
+    g.foes[0].pos = sim.v(2, 0, 0);
+    d.advance(&g, sim.tick, .{ .toggle_lock = true, .roll = true });
+    try std.testing.expect(g.target == 0 and g.action == .roll and g.roll_heading.x > 0.99);
+}
+
+test "a sub-tick sideways dodge keeps its direction under lock" {
+    var d = Driver{};
+    var g = sim.Game{ .target = 0 };
+    d.advance(&g, sim.tick * 0.4, .{ .roll = true, .move = sim.v(1, 0, 0) });
+    d.advance(&g, sim.tick * 0.7, .{});
+    try std.testing.expectEqual(.roll, g.action);
+    try std.testing.expect(g.face.x > 0.99);
+}

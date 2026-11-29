@@ -1,0 +1,92 @@
+// Editable parts and steel use dedicated UV bands. Ordinary scene UVs occupy band zero.
+int materialBand(vec2 uv) {
+    return int(floor(uv.x / float(bandStride) + 0.5));
+}
+
+int bandPart(int band) {
+    if (band >= clothStart && band < clothStart + heroParts) return band - clothStart;
+    if (band >= propBandStart && band < propBandStart + partCount - heroParts) return band - propBandStart + heroParts;
+    return -1;
+}
+
+uniform vec4 materialSettings[partCount];
+uniform vec3 materialDyes[partCount];
+
+uint patchHash(ivec2 patch) {
+    uvec2 q = uvec2(patch) * uvec2(1597334677u, 3812015801u);
+    uint h = (q.x ^ q.y) * 2246822519u;
+    return h ^ (h >> 16);
+}
+
+const float paperScale = 0.75;
+float paperGrain(sampler2D paper, vec2 p, vec2 dx, vec2 dy) {
+    uint seed = patchHash(ivec2(floor(p)));
+    vec2 flip = vec2((seed & 1u) != 0u ? -1.0 : 1.0, (seed & 2u) != 0u ? -1.0 : 1.0);
+    vec2 shift = vec2(float((seed >> 4) & 7u), float((seed >> 7) & 7u)) / 8.0;
+    return textureGrad(paper, p * flip + shift, dx * flip, dy * flip).r;
+}
+
+vec3 tileInk(ivec2 cell, int pattern) {
+    // Change orientation and phase by patch, keeping every painted texel intact.
+    ivec2 patch = ivec2(floor(vec2(cell) / float(2 * tileSide)));
+    uint seed = patchHash(patch);
+    if ((seed & 1u) != 0u) cell = cell.yx;
+    if ((seed & 2u) != 0u) cell.x = -cell.x;
+    cell += ivec2(int((seed >> 3) & 7u), int((seed >> 6) & 7u));
+    cell &= ivec2(tileSide - 1);
+    int ink = (clothRows[pattern * tileSide + cell.y] >> (2 * cell.x)) & 3;
+    return stains[ink];
+}
+
+// Hero parts map the paper UV; scene parts project world position onto the dominant face axis.
+vec2 materialCoords(int part, int band, vec2 uv, vec3 position, vec3 n) {
+    if (part < heroParts) return vec2(uv.x - float(band * bandStride), uv.y);
+    vec3 face = abs(n);
+    return face.y > 0.9 ? position.xz : (face.x > face.z ? position.zy : position.xy);
+}
+
+vec3 dyedMaterial(vec3 base, vec2 coords, int part) {
+    vec4 settings = materialSettings[part];
+    int pattern = int(settings.x);
+    vec2 pos = coords * (patternDensity[part] * exp2(-2.0 * settings.w));
+    vec3 stain = tileInk(ivec2(floor(pos)), pattern);
+    if (settings.y > 0.0) {
+        ivec2 lo = ivec2(floor(pos - 0.5));
+        vec2 blend = smoothstep(vec2(0.5 - 0.5 * settings.y), vec2(0.5 + 0.5 * settings.y), fract(pos - 0.5));
+        stain = mix(mix(tileInk(lo, pattern), tileInk(lo + ivec2(1,0), pattern), blend.x),
+                    mix(tileInk(lo + ivec2(0,1), pattern), tileInk(lo + ivec2(1,1), pattern), blend.x), blend.y);
+    }
+    vec3 ink = mix(vec3(inkNeutral), stain, inkVariance * settings.z);
+    if (part >= heroParts) ink /= inkNeutral;
+    return max(vec3(0), base * (255.0 / baseDye[part]) * materialDyes[part] * ink);
+}
+
+vec3 polishedSteel(vec3 tint, vec2 uv, vec3 n, vec3 viewDir, vec3 lightDir,
+                   vec3 keyColor, vec3 skyColor, vec3 toLamp) {
+    vec3 reflection = reflect(-viewDir, n);
+    float sky = smoothstep(-0.35, 0.48, reflection.y);
+    float horizon = exp(-9.0 * abs(reflection.y + 0.08));
+    float sweep = reflection.x * 0.65 + reflection.y * 0.3 + uv.y + (uv.x - float(steelBand * bandStride)) * 0.7;
+    float stripe = 1.0 - smoothstep(0.025, 0.115, abs(fract(sweep + 0.5) - 0.5));
+    float spec = pow(max(dot(reflection, lightDir), 0.0), 32.0);
+    float fire = pow(max(dot(reflection, normalize(toLamp)), 0.0), 10.0) / (0.4 + dot(toLamp, toLamp));
+    float polish = float(patchHash(ivec2(floor(vec2(uv.x - float(steelBand * bandStride), uv.y) * 3.0))) & 255u) / 255.0;
+    vec3 steelGlow = (0.98 + 0.04 * polish) * tint * vec3(0.38, 0.42, 0.46);
+    return steelGlow + tint * skyColor * (0.40 + 0.95 * sky + 0.7 * horizon + 1.75 * stripe)
+         + keyColor * spec * 2.5 + vec3(1.0, 0.55, 0.20) * fire;
+}
+
+float mossTone(ivec2 p) {
+    return float(patchHash(p)) / 4294967295.0;
+}
+
+vec3 courtMoss(vec2 world) {
+    ivec2 cell = ivec2(floor(world * 4.5));
+    vec2 p = vec2(cell) / 23.0;
+    ivec2 patch = ivec2(floor(p));
+    vec2 t = smoothstep(vec2(0.0), vec2(1.0), fract(p));
+    float shade = mix(mix(mossTone(patch), mossTone(patch + ivec2(1,0)), t.x),
+                      mix(mossTone(patch + ivec2(0,1)), mossTone(patch + ivec2(1,1)), t.x), t.y);
+    vec3 moss = mix(vec3(0.267,0.284,0.217), vec3(0.291,0.308,0.237), shade);
+    return dyedMaterial(moss, world, mossPart);
+}
