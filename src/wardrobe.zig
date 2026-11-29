@@ -280,6 +280,7 @@ pub fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
     var file = try dir.atomicFile(file_name, .{});
     defer file.deinit();
     try std.json.stringify(looks, .{ .whitespace = .indent_2 }, file.file.writer());
+    try file.file.writer().writeByte('\n');
     try file.finish();
 }
 
@@ -289,6 +290,10 @@ pub fn readFrom(dir: std.fs.Dir) !Looks {
         else => return err,
     };
     defer allocator.free(data);
+    return parseLooks(data);
+}
+
+fn parseLooks(data: []const u8) !Looks {
     const value = try std.json.parseFromSlice(Looks, allocator, data, .{ .ignore_unknown_fields = true });
     defer value.deinit();
     return value.value;
@@ -325,17 +330,68 @@ fn directory(create: bool) !std.fs.Dir {
     return std.fs.openDirAbsolute(path, .{});
 }
 
-pub fn load() Looks {
-    var dir = directory(false) catch return .{};
-    defer dir.close();
-    return readFrom(dir) catch .{};
+const asset_dir = "src/assets";
+const asset_file = asset_dir ++ "/" ++ file_name;
+
+fn findProject(start: []const u8) !?std.fs.Dir {
+    var path = start;
+    while (true) {
+        var dir = try std.fs.openDirAbsolute(path, .{});
+        if (dir.access("build.zig.zon", .{})) |_| {
+            if (dir.access("src/wardrobe.zig", .{})) |_| return dir else |_| {}
+        } else |_| {}
+        dir.close();
+        path = std.fs.path.dirname(path) orelse return null;
+    }
 }
 
-pub fn save(looks: Looks) !void {
-    var dir = try directory(true);
-    defer dir.close();
-    try saveTo(looks, dir);
-}
+pub const Store = struct {
+    root: ?std.fs.Dir,
+    publisher: @import("model_publish.zig").Publisher = .{},
+
+    pub fn init() !Store {
+        const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+        defer allocator.free(cwd);
+        if (try findProject(cwd)) |root| return .{ .root = root };
+        const exe_dir = try std.fs.selfExeDirPathAlloc(allocator);
+        defer allocator.free(exe_dir);
+        return .{ .root = try findProject(exe_dir) };
+    }
+
+    pub fn deinit(s: *Store) void {
+        s.publisher.finish();
+        if (s.root) |*root| root.close();
+    }
+
+    pub fn load(s: *const Store) !Looks {
+        const bundled = @embedFile("assets/looks.json");
+        if (s.root) |root| {
+            var assets = try root.openDir(asset_dir, .{});
+            defer assets.close();
+            return readFrom(assets) catch |err| switch (err) {
+                error.FileNotFound => parseLooks(bundled),
+                else => err,
+            };
+        }
+        var dir = directory(false) catch return parseLooks(bundled);
+        defer dir.close();
+        return readFrom(dir) catch parseLooks(bundled);
+    }
+
+    pub fn save(s: *Store, looks: Looks) !void {
+        if (s.root) |root| {
+            var assets = try root.openDir(asset_dir, .{});
+            defer assets.close();
+            try saveTo(looks, assets);
+            root.access(".git", .{}) catch return;
+            s.publisher.request(root);
+        } else {
+            var dir = try directory(true);
+            defer dir.close();
+            try saveTo(looks, dir);
+        }
+    }
+};
 
 test "look parsing checks the entire JSON document" {
     var tmp = std.testing.tmpDir(.{});
@@ -347,6 +403,28 @@ test "look parsing checks the entire JSON document" {
     try std.testing.expectEqual((Looks{}).cape, parsed.cape);
     try tmp.dir.writeFile(.{ .sub_path = file_name, .data = "{\"cape\":{\"red\":1,\"green\":2,\"blue\":3}}" ++ (" " ** 4096) ++ "!" });
     try std.testing.expectError(error.SyntaxError, readFrom(tmp.dir));
+}
+
+test "a checkout loads and edits the model asset from a nested launch directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath(asset_dir);
+    try tmp.dir.makePath("zig-out/bin");
+    try tmp.dir.writeFile(.{ .sub_path = "build.zig.zon", .data = "" });
+    try tmp.dir.writeFile(.{ .sub_path = "src/wardrobe.zig", .data = "" });
+    const bundled = @embedFile("assets/looks.json");
+    try tmp.dir.writeFile(.{ .sub_path = asset_file, .data = bundled });
+    const bin = try tmp.dir.realpathAlloc(std.testing.allocator, "zig-out/bin");
+    defer std.testing.allocator.free(bin);
+    var store = Store{ .root = (try findProject(bin)).? };
+    defer store.deinit();
+    var looks = try store.load();
+    try std.testing.expectEqual(try parseLooks(bundled), looks);
+    looks.generators.tree.seed_variation +%= 1;
+    try store.save(looks);
+    const written = try tmp.dir.readFileAlloc(std.testing.allocator, asset_file, 256 * 1024);
+    defer std.testing.allocator.free(written);
+    try std.testing.expectEqual(looks, try parseLooks(written));
 }
 
 test "saves replace the previous looks and a legacy hero outfit migrates" {

@@ -9,6 +9,8 @@ const retro = @import("retro.zig");
 const Viewer = @import("hero_view.zig").Viewer;
 const capture_image = @import("capture.zig");
 
+const Looks = @import("wardrobe.zig").Looks;
+
 const cycle_seconds = 20 * 60;
 fn follow(p: f32) f32 {
     return p - 0.2 * std.math.clamp(p, -12, 12);
@@ -102,12 +104,15 @@ pub fn main() !void {
     rl.setTextureFilter(font.texture, .trilinear);
     var viewer = Viewer{};
     defer viewer.deinit();
+    var store = try @import("wardrobe.zig").Store.init();
+    defer store.deinit();
+    const looks = try store.load();
     if (shots) {
-        try captures(&renderer, font);
-        try captureEditors(&viewer, font);
-        try captureGenerators(&viewer, font);
-        try viewer.captureSheet(font);
-        return viewer.captureMotion(font);
+        try captures(&renderer, font, looks);
+        try captureEditors(&viewer, font, looks);
+        try captureGenerators(&viewer, font, looks);
+        try viewer.captureSheet(font, looks);
+        return viewer.captureMotion(font, looks);
     }
     rl.setExitKey(.null);
     rl.setWindowMinSize(760, 480);
@@ -118,7 +123,7 @@ pub fn main() !void {
     var driver = Driver{};
     var pad = controls.Controls{};
     defer pad.stop();
-    var ui = menu.State{ .looks = @import("wardrobe.zig").load() };
+    var ui = menu.State{ .looks = looks, .store = &store };
     var phase: f32 = 0.25;
     var frozen: ?FrozenFrame = null;
     while (!rl.windowShouldClose()) {
@@ -199,7 +204,7 @@ fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phas
     try capture_image.saveScreen(name);
 }
 
-fn captureEditors(viewer: *Viewer, font: rl.Font) !void {
+fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     const wardrobe = @import("wardrobe.zig");
     const models = std.enums.values(wardrobe.Model);
     const w = rl.getScreenWidth();
@@ -208,7 +213,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font) !void {
     const height: f32 = @floatFromInt(h);
     var sheet = rl.genImageColor(w, @divTrunc(h, 2) * @as(i32, @intCast((models.len + 1) / 2)), .blank);
     defer rl.unloadImage(sheet);
-    var editor = menu.State{ .screen = .model };
+    var editor = menu.State{ .screen = .model, .looks = looks, .draft_looks = looks };
     for (models, 0..) |model, i| {
         editor.selectModel(model);
         rl.beginDrawing();
@@ -224,7 +229,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font) !void {
         rl.imageDraw(&sheet, frame, rl.Rectangle.init(0, 0, width, height), rl.Rectangle.init(x, y, width / 2, height / 2), .white);
         for (model.parts()) |part| {
             var changed = editor.draft_looks;
-            wardrobe.material(&changed, part).red = 0;
+            wardrobe.material(&changed, part).red ^= 255;
             try viewer.draw(model, editor.orbit, changed, false);
             if (normal == try screenHash()) {
                 std.log.err("Preview dye had no effect on {s}/{s}", .{ @tagName(model), @tagName(part) });
@@ -235,7 +240,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font) !void {
     if (!rl.exportImage(sheet, "shots/model-editor.png")) return error.CaptureFailed;
 }
 
-fn captureGenerators(viewer: *Viewer, font: rl.Font) !void {
+fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     const gen = @import("generation.zig");
     const Model = @import("wardrobe.zig").Model;
     const canopy = gen.Tree{ .branching = .whorled, .leaf_shape = .fan, .arrangement = .whorled, .crown = .spreading };
@@ -253,7 +258,7 @@ fn captureGenerators(viewer: *Viewer, font: rl.Font) !void {
     const height: f32 = @floatFromInt(h);
     var sheet = rl.genImageColor(w, @divTrunc(h, 2) * 3, .blank);
     defer rl.unloadImage(sheet);
-    var editor = menu.State{ .screen = .model };
+    var editor = menu.State{ .screen = .model, .looks = looks, .draft_looks = looks };
     for (samples, 0..) |sample, i| {
         editor.selectModel(sample.model);
         editor.selectGenerator();
@@ -410,11 +415,11 @@ fn checkSlashExposure(renderer: *lighting.Renderer, font: rl.Font) !void {
     }
 }
 
-fn captures(renderer: *lighting.Renderer, font: rl.Font) !void {
+fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     try std.fs.cwd().makePath("shots");
     var g = sim.Game{};
     g.vision.reveal(g.pos);
-    const play = menu.State{ .screen = .playing };
+    const play = menu.State{ .screen = .playing, .looks = looks };
     try checkHeroBatch(renderer, &g);
     try checkCourtMaterials(renderer);
     try lighting.checkWardenLayers(renderer);
@@ -449,18 +454,18 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font) !void {
         .grass = .{ .tuft = .clumps, .bend = .arching }, .snag = .{ .trunk = .leaning, .crown = .splintered },
     };
     try capture(renderer, font, &grove, 0.18, edited, "shots/grove-edited.png");
-    try capture(renderer, font, &g, 0.18, .{}, "shots/menu.png");
+    try capture(renderer, font, &g, 0.18, .{ .looks = looks }, "shots/menu.png");
     inline for (comptime std.enums.values(retro.Filter)) |preset| {
         const suffix = switch (preset) {
             .original => "day",
             .game_boy => "game-boy",
             else => @tagName(preset),
         };
-        try capture(renderer, font, &g, 0.18, .{ .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "shots/court-" ++ suffix ++ ".png");
+        try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "shots/court-" ++ suffix ++ ".png");
     }
-    try capture(renderer, font, &g, 0.77, .{ .screen = .paused, .selected = .filter, .filter = retro.Settings.fromPreset(.crt) }, "shots/pause.png");
-    try capture(renderer, font, &g, 0.18, .{ .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "shots/filters.png");
-    try capture(renderer, font, &g, 0.77, .{ .screen = .controls, .return_to = .paused }, "shots/controls.png");
+    try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .paused, .selected = .filter, .filter = retro.Settings.fromPreset(.crt) }, "shots/pause.png");
+    try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "shots/filters.png");
+    try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .controls, .return_to = .paused }, "shots/controls.png");
     try capture(renderer, font, &g, 0.77, play, "shots/court-night.png");
     var lens = play;
     lens.filter = .{};

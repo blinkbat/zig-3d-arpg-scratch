@@ -176,6 +176,7 @@ pub const State = struct {
     orbit: @import("hero_view.zig").Orbit = .{},
     clip: Clip = .idle,
     looks: wardrobe.Looks = .{},
+    store: ?*wardrobe.Store = null,
     draft_looks: wardrobe.Looks = .{},
     model: Model = .hero,
     slot: Slot = .coat,
@@ -263,9 +264,22 @@ pub const State = struct {
         return input.up or input.down or input.left or input.right or input.up_held or input.down_held or input.left_held or input.right_held;
     }
 
-    fn saveChanges(s: *State, directory: ?std.fs.Dir) void {
-        const result = if (directory) |dir| wardrobe.saveTo(s.draft_looks, dir) else wardrobe.save(s.draft_looks);
-        result catch {
+    fn saveMessage(s: *const State) [:0]const u8 {
+        if (s.save_status == .failed) return "Save failed. Try again.";
+        if (!std.meta.eql(s.looks, s.draft_looks)) return "Unsaved changes";
+        if (s.save_status != .saved) return "";
+        return switch (s.store.?.publisher.state.load(.acquire)) {
+            .local => "Saved",
+            .publishing => "Saved. Pushing...",
+            .pushed => "Saved and pushed",
+            .commit_failed => "Saved locally. Commit failed.",
+            .push_failed => "Saved locally. Push failed.",
+            .other_commits => "Saved. Push pending commits.",
+        };
+    }
+
+    fn saveChanges(s: *State) void {
+        s.store.?.save(s.draft_looks) catch {
             s.save_status = .failed;
             return;
         };
@@ -294,7 +308,7 @@ pub const State = struct {
             }
             const click = input.mouse_pressed;
             if (input.save or (click and rl.checkCollisionPointRec(mouse, save_button))) {
-                s.saveChanges(null);
+                s.saveChanges();
                 return false;
             }
             if (input.tune) {
@@ -553,8 +567,7 @@ pub const State = struct {
             if (s.generating) s.drawGenerator(font, view, pen, pad) else s.drawMaterial(font, view, pen, hints);
             rl.drawRectangleRec(save_button, pen);
             rl.drawTextEx(font, hints.save, v2(save_button.x + 14, save_button.y + 6), 23, 0, hud.ivory);
-            const status: [:0]const u8 = if (s.save_status == .failed) "Save failed. Try again." else if (!std.meta.eql(s.looks, s.draft_looks)) "Unsaved changes" else if (s.save_status == .saved) "Saved" else "";
-            rl.drawTextEx(font, status, v2(save_button.x + 1, save_button.y + save_button.height + 7), 20, 0, pen);
+            rl.drawTextEx(font, s.saveMessage(), v2(save_button.x + 1, save_button.y + save_button.height + 7), 20, 0, pen);
             rl.drawTextEx(font, if (s.generating) (if (pad) "RT  Model     RB  Part" else "M  Model     Tab  Part") else hints.selection, v2(28, view.h - 79), 20, 0, pen);
             rl.drawTextEx(font, if (s.tuning) "Drag model to orbit" else if (pad) "D-pad or stick   Rotate / tilt" else "Drag or arrows   Rotate / tilt", v2(28, view.h - 51), 20, 0, pen);
             if (s.model == .hero) {
@@ -916,10 +929,13 @@ test "model picker scopes part cycling and saves edits across models" {
     try std.testing.expectEqual(expected, s.draft_looks);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    s.saveChanges(tmp.dir);
+    try tmp.dir.makePath("src/assets");
+    var store = wardrobe.Store{ .root = tmp.dir };
+    s.store = &store;
+    _ = s.update(.{ .save = true }, false, v2(0, 0), size, 0);
     try std.testing.expectEqual(.saved, s.save_status);
     try std.testing.expectEqual(expected, s.looks);
-    try std.testing.expectEqual(expected, try wardrobe.readFrom(tmp.dir));
+    try std.testing.expectEqual(expected, try store.load());
 }
 
 test "generator tabs edit the draft, inspect a shoot, and persist model recipes together" {
@@ -944,8 +960,11 @@ test "generator tabs edit the draft, inspect a shoot, and persist model recipes 
     const expected = s.draft_looks;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    s.saveChanges(tmp.dir);
-    try std.testing.expectEqual(expected, try wardrobe.readFrom(tmp.dir));
+    try tmp.dir.makePath("src/assets");
+    var store = wardrobe.Store{ .root = tmp.dir };
+    s.store = &store;
+    _ = s.update(.{ .save = true }, false, v2(0, 0), size, 0);
+    try std.testing.expectEqual(expected, try store.load());
     _ = s.update(.{ .right = true }, true, mouse, size, 0);
     _ = s.update(.{ .back = true }, true, mouse, size, 0);
     s.selected = .model;

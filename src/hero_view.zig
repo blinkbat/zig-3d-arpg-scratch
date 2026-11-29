@@ -230,7 +230,7 @@ pub const Viewer = struct {
 
     }
 
-    pub fn captureMotion(viewer: *Viewer, font: rl.Font) !void {
+    pub fn captureMotion(viewer: *Viewer, font: rl.Font, looks: wardrobe.Looks) !void {
         // One complete action loop per column, sampled from the same fixed-step player as the menu.
         const studies = [std.meta.fields(Clip).len]struct { clip: Clip, yaw: f32, peak: usize }{
             .{ .clip = .walk, .yaw = -1.18, .peak = 9 },
@@ -270,7 +270,7 @@ pub const Viewer = struct {
                 for (0..ticks) |_| viewer.advance(clip, sim.tick);
                 rl.beginDrawing();
                 defer rl.endDrawing();
-                try viewer.draw(.hero, .{ .yaw = study.yaw }, .{}, false);
+                try viewer.draw(.hero, .{ .yaw = study.yaw }, looks, false);
                 rl.drawTextEx(font, clip.name(), rl.Vector2.init(left + 20, span - 48), 30, 0.4, rl.Color.init(74, 61, 54, 255));
                 const screen = try capture_image.readScreen();
                 defer rl.unloadImage(screen);
@@ -284,7 +284,7 @@ pub const Viewer = struct {
         if (!rl.exportImage(poses, "shots/hero-actions.png") or !rl.exportImage(film, "shots/hero-motion-strip.png")) return error.CaptureFailed;
     }
 
-    pub fn captureSheet(viewer: *Viewer, font: rl.Font) !void {
+    pub fn captureSheet(viewer: *Viewer, font: rl.Font, looks: wardrobe.Looks) !void {
         const half_pi: f32 = std.math.pi / 2.0;
         const views = [_]struct { [:0]const u8, Orbit }{
             .{ "Front", .{ .yaw = 0, .pitch = 0.07 } },
@@ -301,7 +301,7 @@ pub const Viewer = struct {
         for (views, 0..) |sample, i| {
             rl.beginDrawing();
             defer rl.endDrawing();
-            try viewer.draw(.hero, sample[1], .{}, false);
+            try viewer.draw(.hero, sample[1], looks, false);
             const left: f32 = @floatFromInt(@divTrunc(rl.getScreenWidth() - side, 2));
             rl.drawTextEx(font, sample[0], rl.Vector2.init(left + 20, span - 47), 25, 0.4, rl.Color.init(74, 61, 54, 255));
             const frame = try capture_image.readScreen();

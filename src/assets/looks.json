@@ -1,0 +1,145 @@
+{
+  "hat": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 55,
+    "size": 172,
+    "red": 159,
+    "green": 155,
+    "blue": 185
+  },
+  "coat": {
+    "pattern": "moss",
+    "smoothness": 0,
+    "variance": 47,
+    "size": 168,
+    "red": 155,
+    "green": 155,
+    "blue": 189
+  },
+  "cape": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 36,
+    "size": 0,
+    "red": 156,
+    "green": 186,
+    "blue": 135
+  },
+  "tunic": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 0,
+    "size": 128,
+    "red": 153,
+    "green": 62,
+    "blue": 54
+  },
+  "helm": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 0,
+    "size": 128,
+    "red": 121,
+    "green": 120,
+    "blue": 117
+  },
+  "boots": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 0,
+    "size": 128,
+    "red": 57,
+    "green": 59,
+    "blue": 57
+  },
+  "bark": {
+    "pattern": "peat",
+    "smoothness": 0,
+    "variance": 255,
+    "size": 128,
+    "red": 82,
+    "green": 60,
+    "blue": 77
+  },
+  "leaves": {
+    "pattern": "moss",
+    "smoothness": 0,
+    "variance": 51,
+    "size": 0,
+    "red": 74,
+    "green": 111,
+    "blue": 70
+  },
+  "wood": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 80,
+    "size": 45,
+    "red": 77,
+    "green": 67,
+    "blue": 61
+  },
+  "blades": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 183,
+    "size": 0,
+    "red": 96,
+    "green": 115,
+    "blue": 77
+  },
+  "stone": {
+    "pattern": "brick",
+    "smoothness": 0,
+    "variance": 34,
+    "size": 128,
+    "red": 139,
+    "green": 146,
+    "blue": 134
+  },
+  "bowl": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 0,
+    "size": 128,
+    "red": 80,
+    "green": 87,
+    "blue": 83
+  },
+  "moss": {
+    "pattern": "ash",
+    "smoothness": 0,
+    "variance": 18,
+    "size": 0,
+    "red": 71,
+    "green": 96,
+    "blue": 73
+  },
+  "generators": {
+    "tree": {
+      "trunk": "bent",
+      "branching": "spiral",
+      "crown": "natural",
+      "leaf_shape": "oval",
+      "arrangement": "tip_cluster",
+      "fullness": "natural",
+      "leaf_size": "medium",
+      "seed_variation": 26
+    },
+    "snag": {
+      "trunk": "twisted",
+      "limbs": "jagged",
+      "crown": "split",
+      "roots": "natural",
+      "seed_variation": 0
+    },
+    "grass": {
+      "tuft": "mixed",
+      "arrangement": "fan",
+      "blade": "tapered",
+      "bend": "natural",
+      "seed_variation": 0
+    }
+  }
+}

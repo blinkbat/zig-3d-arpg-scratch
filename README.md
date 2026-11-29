@@ -12,7 +12,7 @@ Choose **Play** on the title screen. Press **Esc** or the controller's **Menu** 
 
 Open **Model Editor** from the title or pause menu. Use the model arrows or press **M / RT** to cycle through the hero, warden, tree, snag, grass, ruins, brazier, and floor tile. Click a part tab or press **Tab / RB**, then click a pattern swatch or press **E / X**. Drag the texture and RGB dye sliders, or press **G / LB** to adjust them with the arrows or D-pad. Raise shade variance to bring out a pattern on a part that starts with flat shading.
 
-Drag the preview or use the arrows, D-pad, or left stick to orbit. On the hero, click the animation name or press **Enter / A** to cycle through twelve gameplay poses and actions. Switch models freely while editing. **Save** (**F / Y**) applies all pending edits to the encounter and writes them to `looks.json` in the local Cinder Court app-data folder. Back discards changes since the last save. The editor reads an existing `hero.json` outfit when loading for the first time.
+Drag the preview or use the arrows, D-pad, or left stick to orbit. On the hero, click the animation name or press **Enter / A** to cycle through twelve gameplay poses and actions. Switch models freely while editing. **Save** (**F / Y**) applies all pending edits to the encounter. Back discards changes since the last save. In a checkout, Save writes [src/assets/looks.json](src/assets/looks.json), commits that file, and pushes the current branch to its upstream. The editor reports the result under Save. If a push fails, Save again to retry. Builds embed these models as their defaults. A standalone copy keeps personal edits in the Cinder Court app-data folder and can read older `hero.json` outfits.
 
 ### Procedural models
 
