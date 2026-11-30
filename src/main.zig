@@ -270,7 +270,7 @@ fn draw(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: 
     return mode != .live;
 }
 
-fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, ui: menu.State, name: [:0]const u8) !void {
+fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, ui: menu.State, comptime name: []const u8) !void {
     rl.beginDrawing();
     defer rl.endDrawing();
     var sample = g.*;
@@ -283,8 +283,8 @@ fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phas
 fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe_module.Store) !void {
     const wardrobe = @import("wardrobe.zig");
     const models = std.enums.values(wardrobe.Model);
-    var sheet = capture_image.thumbnailSheet(models.len);
-    defer rl.unloadImage(sheet);
+    var sheet = capture_image.Sheet.thumbnails(models.len);
+    defer sheet.deinit();
     var editor = menu.State{ .store = store, .screen = .model, .looks = looks, .draft_looks = looks };
     for (models, 0..) |model, i| {
         editor.selectModel(model);
@@ -294,19 +294,19 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe
         editor.draw(font, false, 0);
         const frame = try capture_image.readScreen();
         defer rl.unloadImage(frame);
-        if (model == .hero and !rl.exportImage(frame, "shots/hero-editor.png")) return error.CaptureFailed;
-        if (model == .bloat and !rl.exportImage(frame, "shots/caustic-bloat-editor.png")) return error.CaptureFailed;
-        capture_image.addThumbnail(&sheet, frame, i);
+        if (model == .hero) try capture_image.saveImage(frame, "hero-editor.png");
+        if (model == .bloat) try capture_image.saveImage(frame, "caustic-bloat-editor.png");
+        sheet.addWhole(frame, i);
         if (model == .tree) {
             editor.slot = .leaves;
             editor.selectPanel(.texture);
             try viewer.draw(model, editor.orbit, looks, false);
             editor.draw(font, false, 0);
-            try capture_image.saveScreen("shots/material-texture.png");
+            try capture_image.saveScreen("material-texture.png");
             editor.selectPanel(.variation);
             try viewer.draw(model, editor.orbit, looks, false);
             editor.draw(font, false, 0);
-            try capture_image.saveScreen("shots/material-variation.png");
+            try capture_image.saveScreen("material-variation.png");
             editor.selectPanel(.color);
         }
         // Authors can legitimately choose grayscale or flatten all contrast.
@@ -331,7 +331,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe
             }
         }
     }
-    if (!rl.exportImage(sheet, "shots/model-editor.png")) return error.CaptureFailed;
+    try sheet.save("model-editor.png");
 }
 
 fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
@@ -346,8 +346,8 @@ fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
         .{ .model = .snag, .recipes = .{ .snag = .{ .crown = .splintered, .limbs = .reaching, .trunk = .leaning, .roots = .buttressed } } },
         .{ .model = .grass, .recipes = .{ .grass = .{ .tuft = .clumps, .blade = .broad, .bend = .arching, .arrangement = .swept } } },
     };
-    var sheet = capture_image.thumbnailSheet(samples.len);
-    defer rl.unloadImage(sheet);
+    var sheet = capture_image.Sheet.thumbnails(samples.len);
+    defer sheet.deinit();
     var editor = menu.State{ .screen = .model, .looks = looks, .draft_looks = looks };
     for (samples, 0..) |sample, i| {
         editor.selectModel(sample.model);
@@ -361,9 +361,9 @@ fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
         editor.draw(font, false, 0);
         const frame = try capture_image.readScreen();
         defer rl.unloadImage(frame);
-        capture_image.addThumbnail(&sheet, frame, i);
+        sheet.addWhole(frame, i);
     }
-    if (!rl.exportImage(sheet, "shots/model-generators.png")) return error.CaptureFailed;
+    try sheet.save("model-generators.png");
 }
 
 fn screenHash() !u64 {
@@ -620,11 +620,11 @@ noinline fn captureBloat(renderer: *lighting.Renderer, font: rl.Font, play: menu
     for (&scene.foes) |*foe| foe.hp = 0;
     scene.foes[0] = .spawn(.bloat, sim.v(scene.pos.x, 0, scene.pos.z - 1.15));
     scene.foes[1] = .spawn(.bloat, sim.v(scene.pos.x + 3.25, 0, scene.pos.z - 1));
-    try capture(renderer, font, &scene, 0.18, play, "shots/caustic-bloat.png");
+    try capture(renderer, font, &scene, 0.18, play, "caustic-bloat.png");
     scene.update(.{ .attack = true, .aim = sim.v(0, 0, -1) });
     for (0..110) |_| scene.update(.{});
     if (scene.foes[0].hp != 0 or scene.gas[0].remaining == 0) return error.MissingBloatBurst;
-    try capture(renderer, font, &scene, 0.18, play, "shots/caustic-gas.png");
+    try capture(renderer, font, &scene, 0.18, play, "caustic-gas.png");
     scene = sim.Game{};
     for (&scene.foes) |*foe| foe.hp = 0;
     scene.foes[0] = .spawn(.bloat, sim.v(-1.8, 0, scene.pos.z - 0.6));
@@ -632,11 +632,11 @@ noinline fn captureBloat(renderer: *lighting.Renderer, font: rl.Font, play: menu
     scene.vision.setPhase(0.75, null);
     const edge_opacity = scene.vision.visibility(scene.pos, scene.foes[1].pos);
     if (edge_opacity <= 0 or edge_opacity >= 1) return error.ExpectedBloatAtFogEdge;
-    try capture(renderer, font, &scene, 0.75, play, "shots/caustic-bloat-night.png");
+    try capture(renderer, font, &scene, 0.75, play, "caustic-bloat-night.png");
 }
 
 fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
-    try std.fs.cwd().makePath("shots");
+    try capture_image.prepare();
     var g = sim.Game{};
     g.vision.reveal(g.pos);
     const play = menu.State{ .screen = .playing, .looks = looks };
@@ -653,41 +653,41 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     var scene = g;
     scene.stamina = 0;
     scene.update(.{ .attack = true });
-    try capture(renderer, font, &scene, 0.18, play, "shots/stamina-denied.png");
+    try capture(renderer, font, &scene, 0.18, play, "stamina-denied.png");
     scene = g;
     scene.update(.{ .toggle_lock = true });
     for (0..45) |_| scene.update(.{ .move = sim.v(-1, 0, 0) });
-    try capture(renderer, font, &scene, 0.18, play, "shots/lock-on.png");
+    try capture(renderer, font, &scene, 0.18, play, "lock-on.png");
     scene = g;
     scene.update(.{ .attack = true, .aim = sim.v(1, 0, 0) });
     while (scene.action == .swing and scene.actionProgress() < 0.43) scene.update(.{});
-    try capture(renderer, font, &scene, 0.18, play, "shots/slash.png");
+    try capture(renderer, font, &scene, 0.18, play, "slash.png");
     scene = g;
     for (0..150) |_| scene.update(.{ .move = sim.v(1, 0, 0), .run = true });
-    try capture(renderer, font, &scene, 0.18, play, "shots/fog-of-war.png");
+    try capture(renderer, font, &scene, 0.18, play, "fog-of-war.png");
     scene = g;
     scene.pos = sim.v(0, 0, 0);
     scene.foes[0].pos = sim.v(4.84, 0, 0);
     scene.vision.reveal(scene.pos);
-    try capture(renderer, font, &scene, 0.75, play, "shots/fog-edge-night.png");
+    try capture(renderer, font, &scene, 0.75, play, "fog-edge-night.png");
     var lens = play;
     lens.filter = .{};
     lens.filter.set(.depth_blur, 0.8);
     lens.filter.set(.bloom, 0.75);
     lens.filter.set(.vignette, 0.45);
-    try capture(renderer, font, &scene, 0.43, lens, "shots/court-lens.png");
+    try capture(renderer, font, &scene, 0.43, lens, "court-lens.png");
     scene = sim.Game{ .pos = sim.v(6.8, 0, 2.2) };
     for (0..18) |_| scene.update(.{ .move = sim.v(-0.55, 0, 0.75) });
-    try capture(renderer, font, &scene, 0.18, play, "shots/hero-in-game.png");
+    try capture(renderer, font, &scene, 0.18, play, "hero-in-game.png");
     scene = sim.Game{ .pos = sim.v(-11.0, 0, 9.4) };
     for (&scene.foes) |*foe| foe.hp = 0;
-    try capture(renderer, font, &scene, 0.18, play, "shots/grove.png");
+    try capture(renderer, font, &scene, 0.18, play, "grove.png");
     var edited = play;
     edited.looks.generators = .{
         .tree = .{ .branching = .opposite_pairs, .leaf_shape = .lobed, .arrangement = .opposite, .crown = .spreading },
         .grass = .{ .tuft = .clumps, .bend = .arching }, .snag = .{ .trunk = .leaning, .crown = .splintered },
     };
-    try capture(renderer, font, &scene, 0.18, edited, "shots/grove-edited.png");
+    try capture(renderer, font, &scene, 0.18, edited, "grove-edited.png");
     scene = sim.Game{};
     for (&scene.foes) |*foe| foe.hp = 0;
     const attacker = &scene.foes[0];
@@ -699,7 +699,7 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     walker.* = .spawn(.pib, sim.v(-1.6, 0, 2.6));
     walker.stride = 0.9;
     walker.face = sim.v(0.6, 0, 0.8);
-    try capture(renderer, font, &scene, 0.18, play, "shots/pib.png");
+    try capture(renderer, font, &scene, 0.18, play, "pib.png");
     var ooze = sim.Game{};
     for (&ooze.foes) |*foe| foe.hp = 0;
     ooze.foes[0] = .spawn(.slime, sim.v(1.2, 0, 2.3));
@@ -715,28 +715,28 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     ooze.poison_rate = 1;
     for (0..6) |_| ooze.fx.burst(.spore, ooze.foes[0].pos, sim.zero, 1, 0.2);
     ooze.fx.burst(.goo, ooze.foes[2].pos, sim.v(1, 0, 0), 6, 0.6);
-    try capture(renderer, font, &ooze, 0.18, play, "shots/slime.png");
+    try capture(renderer, font, &ooze, 0.18, play, "slime.png");
     const wall = @import("arena.zig").ruins[0];
     scene = sim.Game{ .pos = sim.v(wall.x - wall.w + 0.3, 0, wall.z - wall.d - 0.45) };
     for (&scene.foes) |*foe| foe.hp = 0;
-    try capture(renderer, font, &scene, 0.18, play, "shots/hidden-hero.png");
+    try capture(renderer, font, &scene, 0.18, play, "hidden-hero.png");
     scene = g;
-    try capture(renderer, font, &scene, 0.18, play, "shots/tree-fog-edge.png");
+    try capture(renderer, font, &scene, 0.18, play, "tree-fog-edge.png");
     for (0..78) |_| scene.update(.{ .move = sim.v(-0.9, 0, 0.42) });
-    try capture(renderer, font, &scene, 0.18, play, "shots/tree-fog-reveal.png");
-    try capture(renderer, font, &g, 0.18, .{ .looks = looks }, "shots/menu.png");
+    try capture(renderer, font, &scene, 0.18, play, "tree-fog-reveal.png");
+    try capture(renderer, font, &g, 0.18, .{ .looks = looks }, "menu.png");
     inline for (comptime std.enums.values(retro.Filter)) |preset| {
         const suffix = switch (preset) {
             .original => "day",
             .game_boy => "game-boy",
             else => @tagName(preset),
         };
-        try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "shots/court-" ++ suffix ++ ".png");
+        try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "court-" ++ suffix ++ ".png");
     }
-    try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .paused, .selected = .filter, .filter = retro.Settings.fromPreset(.crt) }, "shots/pause.png");
-    try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "shots/filters.png");
-    try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .controls, .return_to = .paused }, "shots/controls.png");
-    try capture(renderer, font, &g, 0.77, play, "shots/court-night.png");
+    try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .paused, .selected = .filter, .filter = retro.Settings.fromPreset(.crt) }, "pause.png");
+    try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "filters.png");
+    try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .controls, .return_to = .paused }, "controls.png");
+    try capture(renderer, font, &g, 0.77, play, "court-night.png");
     g.pos = sim.v(-0.5, 0, 0.9);
     g.foes[0].pos = sim.v(0.5, 0, 0);
     const aim = sim.dirXZ(g.pos, g.foes[0].pos);
@@ -747,7 +747,7 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     }
     if (g.foes[0].hp == g.foes[0].max_hp) return error.HeavyCaptureMissed;
     for (0..5) |_| g.update(.{});
-    try capture(renderer, font, &g, 0.43, play, "shots/heavy-impact.png");
+    try capture(renderer, font, &g, 0.43, play, "heavy-impact.png");
 
     g = .{};
     g.pos = sim.v(-0.5, 0, 0.9);
@@ -759,7 +759,7 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     }
     if (g.feedback != .parry) return error.ParryCaptureMissed;
     for (0..9) |_| g.update(.{ .guard = true });
-    try capture(renderer, font, &g, 0.69, play, "shots/parry.png");
+    try capture(renderer, font, &g, 0.69, play, "parry.png");
 }
 
 fn checkLensEffects() !void {
