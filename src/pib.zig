@@ -24,6 +24,10 @@ const wrap_dark = 0x2b2423;
 const wrap_light = 0x6b5b4e;
 const hip_y: f32 = 0.28;
 const blade_length: f32 = 0.62;
+const collar_offset: f32 = 0.1;
+const pommel_offset: f32 = -0.13;
+const pommel_cap: f32 = 0.025;
+const column_sides = 10;
 
 pub const Pose = struct {
     pos: V,
@@ -94,7 +98,7 @@ pub const Pose = struct {
     }
 
     fn tip(p: Pose) V {
-        return along(p.grip(), p.swordAxis(), 0.1 + blade_length);
+        return along(p.grip(), p.swordAxis(), collar_offset + blade_length);
     }
 };
 
@@ -110,33 +114,19 @@ const Paper = struct {
     grounded: bool = false,
     sink: paper.Sink = .immediate,
 
-    fn painted(p: Paper, part: wardrobe.Part) Paper {
-        var q = p;
-        q.band = if (p.flash) 0 else part.band();
-        return q;
-    }
-    fn plain(p: Paper) Paper {
-        var q = p;
-        q.band = 0;
-        return q;
-    }
+    const painted = paper.painted;
+    const plain = paper.plain;
     fn planted(p: Paper) Paper {
         var q = p;
         q.grounded = true;
         return q;
     }
 
-    fn vertex(p: Paper, a: V) void {
+    pub fn vertex(p: Paper, a: V) void {
         p.sink.vertex(paper.uv(p.band, a), p.pose.point(a, p.grounded, p.lean));
     }
 
-    pub fn tri(p: Paper, a: V, b: V, c: V, color: u24) void {
-        p.sink.color(if (p.flash) paper.flash_color else color);
-        p.vertex(a);
-        p.vertex(b);
-        p.vertex(c);
-    }
-
+    pub const tri = paper.tri;
     const quad = paper.quad;
     const join = paper.join;
     const fan = paper.fan;
@@ -173,8 +163,8 @@ fn legs(p: Paper) void {
 fn body(p: Paper) void {
     const cloth = p.painted(.trousers);
     const skin = p.painted(.hide);
-    const seat = ring(10, v(0, 0.22, -0.01), 0.3, 0.25);
-    const waist = ring(10, v(0, 0.46, 0.01), 0.335, 0.28);
+    const seat = ring(column_sides, v(0, 0.22, -0.01), 0.3, 0.25);
+    const waist = ring(column_sides, v(0, 0.46, 0.01), 0.335, 0.28);
     cloth.fan(v(0, 0.2, -0.01), &seat, cuff);
     cloth.join(&seat, &waist, trousers);
     const levels = [_][4]f32{
@@ -185,9 +175,9 @@ fn body(p: Paper) void {
         .{ 1.18, 0.27, 0.24, 0.04 },
         .{ 1.25, 0.19, 0.17, 0.03 },
     };
-    var below = ring(10, v(0, levels[0][0], levels[0][3]), levels[0][1], levels[0][2]);
+    var below = ring(column_sides, v(0, levels[0][0], levels[0][3]), levels[0][1], levels[0][2]);
     for (levels[1..], 1..) |level, i| {
-        const above = ring(10, v(0, level[0], level[3]), level[1], level[2]);
+        const above = ring(column_sides, v(0, level[0], level[3]), level[1], level[2]);
         skin.join(&below, &above, if (i == 1) shade else hide);
         below = above;
     }
@@ -247,13 +237,13 @@ fn arms(p: Paper, glint: bool) void {
         ink.rod(along(hand, axis, -0.035), along(hand, axis, 0.035), 0.072, 0.072, hoof);
     }
 
-    const pommel = along(g, axis, -0.13);
-    ink.rod(along(pommel, axis, -0.025), pommel, 0.03, 0.03, wrap_dark);
+    const pommel = along(g, axis, pommel_offset);
+    ink.rod(along(pommel, axis, -pommel_cap), pommel, 0.03, 0.03, wrap_dark);
     for (0..5) |k| {
         const from = along(pommel, axis, 0.046 * @as(f32, @floatFromInt(k)));
         ink.rod(from, along(from, axis, 0.046), 0.024, 0.024, if (k % 2 == 0) wrap_dark else wrap_light);
     }
-    const collar = along(g, axis, 0.1);
+    const collar = along(g, axis, collar_offset);
     ink.rod(along(collar, axis, -0.02), collar, 0.042, 0.042, wrap_dark);
 
     const edge_dir = if (@abs(vm.vector3DotProduct(axis, v(1, 0, 0))) < 0.95) vm.vector3Normalize(vm.vector3CrossProduct(axis, v(1, 0, 0))) else v(0, 1, 0);
@@ -302,8 +292,7 @@ pub fn draw(pose: Pose, texture: u32, flash: bool, glint: bool) void {
 }
 
 pub fn build(pose: Pose, flash: bool, glint: bool, mesh: *paper.Mesh) !void {
-    mesh.clear();
-    emit(.{ .pose = &pose, .lean = pose.lean(), .flash = flash, .sink = .{ .record = mesh } }, glint);
+    emit(.{ .pose = &pose, .lean = pose.lean(), .flash = flash, .sink = mesh.start() }, glint);
     try mesh.upload();
 }
 
@@ -333,7 +322,7 @@ test "stumpy legs stay planted while the column leans and the sword swings insid
         const lean_pose = pose.lean();
         const end = pose.point(pose.tip(), false, lean_pose);
         try std.testing.expect(end.y > 0.05 and vm.vector3Distance(end, pose.center()) < Pose.radius);
-        const pommel = pose.point(along(pose.grip(), pose.swordAxis(), -0.155), false, lean_pose);
+        const pommel = pose.point(along(pose.grip(), pose.swordAxis(), pommel_offset - pommel_cap), false, lean_pose);
         try std.testing.expect(vm.vector3Distance(pommel, pose.center()) < Pose.radius);
     }
     pose.raise = 1;

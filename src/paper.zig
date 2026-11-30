@@ -18,8 +18,7 @@ pub fn end() void {
 }
 
 pub fn uv(band: u8, point: V) rl.Vector2 {
-    const offset: f32 = @floatFromInt(@as(u16, band) * wardrobe.band_stride);
-    return .{ .x = offset + point.x * 1.15 + point.z * 0.63, .y = point.y * 1.15 - point.z * 0.89 };
+    return .{ .x = wardrobe.bandOffset(band) + point.x * 1.15 + point.z * 0.63, .y = point.y * 1.15 - point.z * 0.89 };
 }
 
 pub const flash_color: u24 = 0xffc39e;
@@ -41,6 +40,44 @@ pub fn section(comptime n: usize, center: V, x: V, y: V, width: f32, depth: f32)
     return contour;
 }
 
+pub const golden_angle: f32 = 2.39996;
+
+// Figure writers carry `flash`, `band` and `sink` and map rest points through `vertex`.
+fn Writer(comptime P: type) type {
+    return switch (@typeInfo(P)) {
+        .pointer => |info| info.child,
+        else => P,
+    };
+}
+
+fn writer(p: anytype) Writer(@TypeOf(p)) {
+    return if (@typeInfo(@TypeOf(p)) == .pointer) p.* else p;
+}
+
+pub fn painted(p: anytype, part: wardrobe.Part) Writer(@TypeOf(p)) {
+    return banded(p, part.band());
+}
+
+pub fn banded(p: anytype, band: u8) Writer(@TypeOf(p)) {
+    var q = writer(p);
+    q.band = if (q.flash) 0 else band;
+    return q;
+}
+
+pub fn plain(p: anytype) Writer(@TypeOf(p)) {
+    var q = writer(p);
+    q.band = 0;
+    return q;
+}
+
+pub fn tri(p: anytype, a: V, b: V, c: V, color: u24) void {
+    const alpha: u8 = if (@hasField(Writer(@TypeOf(p)), "alpha")) p.alpha else 255;
+    p.sink.tint(if (p.flash) flash_color else color, alpha);
+    p.vertex(a);
+    p.vertex(b);
+    p.vertex(c);
+}
+
 // Shape helpers over any figure writer `p` that has `tri(a, b, c, color)`.
 pub fn quad(p: anytype, a: V, b: V, c: V, d: V, color: u24) void {
     p.tri(a, b, c, color);
@@ -48,6 +85,7 @@ pub fn quad(p: anytype, a: V, b: V, c: V, d: V, color: u24) void {
 }
 
 pub fn join(p: anytype, a: []const V, b: []const V, color: u24) void {
+    std.debug.assert(a.len == b.len);
     for (a, 0..) |point, i| {
         const j = (i + 1) % a.len;
         quad(p, point, a[j], b[j], b[i], color);
@@ -85,6 +123,11 @@ pub const Mesh = struct {
     pub fn clear(m: *Mesh) void {
         m.vertices.clearRetainingCapacity();
         m.out_of_memory = false;
+    }
+
+    pub fn start(m: *Mesh) Sink {
+        m.clear();
+        return .{ .record = m };
     }
 
     pub fn upload(m: *Mesh) !void {
@@ -147,12 +190,8 @@ pub const Sink = union(enum) {
     immediate,
     record: *Mesh,
 
-    pub fn color(s: Sink, c: u24) void {
-        s.tint(c, 255);
-    }
-
     pub fn tint(s: Sink, c: u24, alpha: u8) void {
-        const rgba = rl.Color{ .r = @truncate(c >> 16), .g = @truncate(c >> 8), .b = @truncate(c), .a = alpha };
+        const rgba = wardrobe.hexColor(c, alpha);
         switch (s) {
             .immediate => gl.rlColor4ub(rgba.r, rgba.g, rgba.b, rgba.a),
             .record => |m| m.pen = rgba,

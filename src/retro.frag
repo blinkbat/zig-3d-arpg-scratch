@@ -27,15 +27,21 @@ vec2 tubeUV(vec2 uv, vec4 curve){
   vec2 square = p*p;
   return 0.5 + 0.5*p*(1.0 + curve.xy*(square.yx + curve.z*square))/(1.0 + curve.w*curve.xy);
 }
+vec2 clampTexel(vec2 uv){
+  vec2 halfTexel = 0.5/resolution;
+  return clamp(uv, halfTexel, 1.0-halfTexel);
+}
+vec2 diskAspect(){
+  return vec2(resolution.y/resolution.x, 1.0);
+}
 vec4 sourceTap(vec2 p){
   // A colour-fringe or VHS tap can cross an edge independently of the tube.
   vec2 reflected = 1.0 - abs(mod(p, 2.0) - 1.0);
-  vec2 halfTexel = 0.5/resolution;
-  return texture(texture0, clamp(reflected, halfTexel, 1.0-halfTexel));
+  return texture(texture0, clampTexel(reflected));
 }
 
 float viewDepth(vec2 uv) {
-  float depth = texture(sceneDepth, clamp(uv, 0.5/resolution, 1.0-0.5/resolution)).r;
+  float depth = texture(sceneDepth, clampTexel(uv)).r;
   return lens.w == 0.0 ? mix(lens.x, lens.y, depth)
                        : lens.x * lens.y / (lens.y - depth * (lens.y-lens.x));
 }
@@ -49,8 +55,10 @@ const vec2 disk[12] = vec2[12](
 vec3 depthBlur(vec2 uv, vec3 center) {
   float z = viewDepth(uv);
   float amount = smoothstep(0.65, 5.0, abs(z-lens.z)) * fDepthBlur;
+  vec2 fromCenter = (fragTexCoord - 0.5) * resolution / min(resolution.x, resolution.y);
+  amount *= mix(0.20, 1.0, smoothstep(0.08, 0.50, length(fromCenter)));
   if (amount < 0.001) return center;
-  vec2 radius = vec2(resolution.y/resolution.x,1.0) * (0.013 * amount);
+  vec2 radius = diskAspect() * (0.013 * amount);
   vec3 sum = center * 2.0;
   float total = 2.0;
   for (int i=0; i<12; ++i) {
@@ -69,7 +77,7 @@ vec3 brightPass(vec3 c) {
 }
 
 vec3 bloomGlow(vec2 uv, vec3 center) {
-  vec2 radius = vec2(resolution.y/resolution.x,1.0) * 0.016;
+  vec2 radius = diskAspect() * 0.016;
   vec3 sum = 2.0*brightPass(center);
   float weight = 2.0;
   for (int i=0; i<12; ++i) {

@@ -22,18 +22,6 @@ pub fn saveScreen(comptime name: []const u8) !void {
     try saveImage(image, name);
 }
 
-pub fn imageHash(image: rl.Image) !u64 {
-    const pixels = try rl.loadImageColors(image);
-    defer rl.unloadImageColors(pixels);
-    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
-}
-
-pub fn screenHash() !u64 {
-    const frame = try readScreen();
-    defer rl.unloadImage(frame);
-    return imageHash(frame);
-}
-
 // A grid of equal cells, each holding one captured frame scaled to fit.
 pub const Sheet = struct {
     image: rl.Image,

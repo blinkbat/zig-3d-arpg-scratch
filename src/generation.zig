@@ -32,6 +32,20 @@ pub const Kind = enum { tree, snag, grass };
 pub fn wrapStep(i: usize, len: usize, forward: bool) usize {
     return (i + (if (forward) @as(usize, 1) else len - 1)) % len;
 }
+
+pub fn cycle(comptime T: type, current: T, forward: bool) T {
+    return stepIn(T, std.enums.values(T), current, forward);
+}
+
+pub fn stepIn(comptime T: type, items: []const T, current: T, forward: bool) T {
+    const i = std.mem.indexOfScalar(T, items, current) orelse 0;
+    return items[wrapStep(i, items.len, forward)];
+}
+
+fn rowField(comptime R: type, row: usize) std.meta.FieldEnum(R) {
+    return @enumFromInt(row);
+}
+
 pub const Recipes = struct {
     tree: Tree = .{},
     snag: Snag = .{},
@@ -47,20 +61,15 @@ pub const Recipes = struct {
         switch (kind) {
             inline else => |k| {
                 const recipe = &@field(recipes, @tagName(k));
-                inline for (std.meta.fields(@TypeOf(recipe.*)), 0..) |f, i| {
-                    if (i == row) {
-                        const selected = &@field(recipe, f.name);
-                        if (f.type == u16) {
-                            selected.* = if (forward) selected.* +% 1 else selected.* -% 1;
-                        } else {
-                            const options = std.enums.values(f.type);
-                            const index: usize = @intFromEnum(selected.*);
-                            selected.* = options[wrapStep(index, options.len, forward)];
-                        }
-                        return;
-                    }
+                switch (rowField(@TypeOf(recipe.*), row)) {
+                    inline else => |field| {
+                        const selected = &@field(recipe, @tagName(field));
+                        selected.* = if (@TypeOf(selected.*) == u16)
+                            (if (forward) selected.* +% 1 else selected.* -% 1)
+                        else
+                            cycle(@TypeOf(selected.*), selected.*, forward);
+                    },
                 }
-                unreachable;
             },
         }
     }
@@ -68,7 +77,7 @@ pub const Recipes = struct {
     pub fn description(recipes: Recipes, kind: Kind, row: usize) [:0]const u8 {
         const seed = "Vary each specimen at its\nexisting site.";
         return switch (kind) {
-            .tree => switch (@as(std.meta.FieldEnum(Tree), @enumFromInt(row))) {
+            .tree => switch (rowField(Tree, row)) {
                 .trunk => "Shape the main stem\nfrom root to crown.",
                 .branching => switch (recipes.tree.branching) {
                     .spiral => "Successive branches turn\naround the trunk.",
@@ -87,14 +96,14 @@ pub const Recipes = struct {
                 .leaf_size => "Scale leaves around\ntheir attachment points.",
                 .seed_variation => seed,
             },
-            .snag => switch (@as(std.meta.FieldEnum(Snag), @enumFromInt(row))) {
+            .snag => switch (rowField(Snag, row)) {
                 .trunk => "Change the path of\nthe broken trunk.",
                 .limbs => "Angle the dead limbs\nalong their length.",
                 .crown => "Change the number of\nprongs at the break.",
                 .roots => "Shape the exposed roots\nwhere they meet the ground.",
                 .seed_variation => seed,
             },
-            .grass => switch (@as(std.meta.FieldEnum(Grass), @enumFromInt(row))) {
+            .grass => switch (rowField(Grass, row)) {
                 .tuft => "Choose a mix of tuft sizes\nor a single growth habit.",
                 .arrangement => "Distribute blades around\nthe base of each tuft.",
                 .blade => "Change the width of each\nfolded blade.",
@@ -108,13 +117,12 @@ pub const Recipes = struct {
         switch (kind) {
             inline else => |k| {
                 const recipe = @field(recipes, @tagName(k));
-                inline for (std.meta.fields(@TypeOf(recipe)), 0..) |f, i| {
-                    if (i == row) {
-                        const v = @field(recipe, f.name);
-                        return if (f.type == u16) std.fmt.bufPrintZ(buf, "{d}", .{v}) catch unreachable else display(@tagName(v), buf);
-                    }
+                switch (rowField(@TypeOf(recipe), row)) {
+                    inline else => |field| {
+                        const v = @field(recipe, @tagName(field));
+                        return if (@TypeOf(v) == u16) std.fmt.bufPrintZ(buf, "{d}", .{v}) catch unreachable else display(@tagName(v), buf);
+                    },
                 }
-                unreachable;
             },
         }
     }

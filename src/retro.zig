@@ -99,6 +99,7 @@ pub const Settings = struct {
                 s.set(.cga, 0.05);
                 s.set(.palette, 0.05);
                 s.set(.sepia, 0.03);
+                s.set(.amber, 0.05);
                 s.set(.scanlines, 0.30);
                 s.set(.curve, 0.05);
                 s.set(.edges, 0.10);

@@ -48,12 +48,18 @@ pub const Binding = struct {
     key: rl.KeyboardKey,
     keys: [:0]const u8,
     button: Button,
+    pad_label: ?[:0]const u8 = null,
 
     pub fn hint(b: Binding, pad: bool) [:0]const u8 {
-        return if (pad) @tagName(b.button) else b.keys;
+        return if (pad) b.pad_label orelse @tagName(b.button) else b.keys;
     }
 };
 pub const bindings = struct {
+    pub const lock = Binding{ .name = "Toggle lock-on", .key = .tab, .keys = "Tab / Middle click", .button = .R3, .pad_label = "Click right stick" };
+    pub const confirm = Binding{ .name = "Confirm", .key = .enter, .keys = "Enter", .button = .A };
+    // Menus treat the pause key as back too, so the hint advertises Esc.
+    pub const back = Binding{ .name = "Back", .key = .backspace, .keys = "Esc", .button = .B };
+    pub const coarse = Binding{ .name = "Coarse step", .key = .left_shift, .keys = "Shift", .button = .LB };
     pub const attack = Binding{ .name = "Light strike", .key = .j, .keys = "J / Left click", .button = .RB };
     pub const heavy = Binding{ .name = "Heavy strike", .key = .k, .keys = "K / Shift + left click", .button = .RT };
     pub const guard = Binding{ .name = "Guard / timed parry", .key = .l, .keys = "L / Right mouse", .button = .LB };
@@ -63,7 +69,7 @@ pub const bindings = struct {
     pub const pause = Binding{ .name = "Pause", .key = .escape, .keys = "Esc", .button = .Menu };
     pub const restart = Binding{ .name = "Fight again", .key = .r, .keys = "R", .button = .A };
     pub const model = Binding{ .name = "Model", .key = .m, .keys = "M", .button = .RT };
-    pub const panel = Binding{ .name = "Color / texture", .key = .c, .keys = "C", .button = .R3 };
+    pub const panel = Binding{ .name = "Switch panel", .key = .c, .keys = "C", .button = .R3 };
     pub const reset_color = Binding{ .name = "Reset adjustments", .key = .r, .keys = "R", .button = .L3 };
     pub const part = Binding{ .name = "Part", .key = .tab, .keys = "Tab", .button = .RB };
     pub const pattern = Binding{ .name = "Pattern", .key = .e, .keys = "E", .button = .X };
@@ -121,10 +127,35 @@ test "stick filters radial drift and scales smoothly to full strength" {
     try std.testing.expectEqual(sim.v(1, 0, 0), stick(1, 0));
 }
 
-fn keyAxis(pos: rl.KeyboardKey, neg: rl.KeyboardKey) f32 {
-    return @as(f32, @floatFromInt(@intFromBool(rl.isKeyDown(pos)))) -
-        @as(f32, @floatFromInt(@intFromBool(rl.isKeyDown(neg))));
+pub fn axisStep(plus: bool, minus: bool) i8 {
+    return @as(i8, @intFromBool(plus)) - @as(i8, @intFromBool(minus));
 }
+
+const Keys = []const rl.KeyboardKey;
+const direction_keys = struct {
+    const up: Keys = &.{ .up, .w };
+    const down: Keys = &.{ .down, .s };
+    const left: Keys = &.{ .left, .a };
+    const right: Keys = &.{ .right, .d };
+};
+
+fn anyDown(keys: Keys) bool {
+    for (keys) |key| if (rl.isKeyDown(key)) return true;
+    return false;
+}
+
+fn anyPressed(keys: Keys) bool {
+    for (keys) |key| if (rl.isKeyPressed(key)) return true;
+    return false;
+}
+
+fn keyAxis(pos: Keys, neg: Keys) f32 {
+    var total: f32 = 0;
+    for (pos, neg) |p, n| total += @floatFromInt(axisStep(rl.isKeyDown(p), rl.isKeyDown(n)));
+    return std.math.clamp(total, -1, 1);
+}
+
+const action_fields = .{ "attack", "heavy", "guard", "roll", "heal", "toggle_lock" };
 
 pub const Controls = struct {
     sprint_held: bool = false,
@@ -148,25 +179,25 @@ pub const Controls = struct {
         const wheel = rl.getMouseWheelMove();
         var frame = Frame{
             .input = .{
-                .move = sim.v(std.math.clamp(keyAxis(.d, .a) + keyAxis(.right, .left), -1, 1), 0, std.math.clamp(keyAxis(.s, .w) + keyAxis(.down, .up), -1, 1)),
+                .move = sim.v(keyAxis(direction_keys.right, direction_keys.left), 0, keyAxis(direction_keys.down, direction_keys.up)),
                 .attack = rl.isKeyPressed(bindings.attack.key) or (mouse_light and !shift),
                 .heavy = rl.isKeyPressed(bindings.heavy.key) or (mouse_light and shift),
                 .guard = rl.isKeyDown(bindings.guard.key) or mouse_guard,
                 .roll = rl.isKeyPressed(bindings.roll.key),
                 .run = shift,
-                .toggle_lock = rl.isKeyPressed(.tab) or rl.isMouseButtonPressed(.middle),
-                .cycle_target = @as(i8, @intFromBool(rl.isKeyPressed(.c) or wheel < 0)) - @as(i8, @intFromBool(rl.isKeyPressed(.z) or wheel > 0)),
+                .toggle_lock = rl.isKeyPressed(bindings.lock.key) or rl.isMouseButtonPressed(.middle),
+                .cycle_target = axisStep(rl.isKeyPressed(.c) or wheel < 0, rl.isKeyPressed(.z) or wheel > 0),
                 .heal = rl.isKeyPressed(bindings.heal.key),
             },
             .menu = .{
-                .up = rl.isKeyPressed(.up) or rl.isKeyPressed(.w),
-                .down = rl.isKeyPressed(.down) or rl.isKeyPressed(.s),
-                .left = rl.isKeyPressed(.left) or rl.isKeyPressed(.a),
-                .right = rl.isKeyPressed(.right) or rl.isKeyPressed(.d),
-                .up_held = rl.isKeyDown(.up) or rl.isKeyDown(.w),
-                .down_held = rl.isKeyDown(.down) or rl.isKeyDown(.s),
-                .left_held = rl.isKeyDown(.left) or rl.isKeyDown(.a),
-                .right_held = rl.isKeyDown(.right) or rl.isKeyDown(.d),
+                .up = anyPressed(direction_keys.up),
+                .down = anyPressed(direction_keys.down),
+                .left = anyPressed(direction_keys.left),
+                .right = anyPressed(direction_keys.right),
+                .up_held = anyDown(direction_keys.up),
+                .down_held = anyDown(direction_keys.down),
+                .left_held = anyDown(direction_keys.left),
+                .right_held = anyDown(direction_keys.right),
                 .panel = rl.isKeyPressed(bindings.panel.key),
                 .reset_color = rl.isKeyPressed(bindings.reset_color.key),
                 .model = rl.isKeyPressed(bindings.model.key),
@@ -175,8 +206,8 @@ pub const Controls = struct {
                 .tune = rl.isKeyPressed(bindings.tune.key),
                 .save = rl.isKeyPressed(bindings.save.key),
                 .coarse = shift,
-                .confirm = rl.isKeyPressed(.enter),
-                .back = rl.isKeyPressed(.backspace),
+                .confirm = rl.isKeyPressed(bindings.confirm.key),
+                .back = rl.isKeyPressed(bindings.back.key),
                 .pause = rl.isKeyPressed(bindings.pause.key),
                 .help = rl.isKeyPressed(.f1),
                 .mouse_moved = mouse_delta.x != 0 or mouse_delta.y != 0,
@@ -223,7 +254,7 @@ pub const Controls = struct {
         if (c.previous == null and c.generic == null) c.using_pad = false;
         if (sim.distXZ(sim.zero, pad.input.move) != 0) frame.input.move = pad.input.move;
         if (sim.distXZ(sim.zero, pad.input.aim) != 0) frame.input.aim = pad.input.aim;
-        inline for (.{ "attack", "heavy", "guard", "roll", "heal", "run", "toggle_lock" }) |field|
+        inline for (action_fields ++ .{"run"}) |field|
             @field(frame.input, field) = @field(frame.input, field) or @field(pad.input, field);
         frame.input.flick_target = pad.input.flick_target;
         if (pad.input.cycle_target != 0) frame.input.cycle_target = pad.input.cycle_target;
@@ -315,8 +346,8 @@ fn motorSpeed(level: f32) u16 {
 fn active(f: Frame) bool {
     const i = f.input;
     inline for (std.meta.fields(MenuInput)) |field| if (@field(f.menu, field.name)) return true;
-    return i.toggle_lock or i.cycle_target != 0 or i.attack or i.heavy or i.guard or i.roll or i.heal or
-        sim.distXZ(sim.zero, i.move) > 0 or sim.distXZ(sim.zero, i.aim) > 0 or f.advance or f.restart;
+    inline for (action_fields) |field| if (@field(i, field)) return true;
+    return i.cycle_target != 0 or sim.distXZ(sim.zero, i.move) > 0 or sim.distXZ(sim.zero, i.aim) > 0 or f.advance or f.restart;
 }
 fn navStep(previous: *i8, value: f32) i8 {
     const held = (previous.* == 1 and value >= 0.3) or (previous.* == -1 and value <= -0.3);
@@ -333,8 +364,8 @@ fn padButtons(move: sim.V, aim: sim.V, buttons: anytype) Frame {
         .input = .{
             .move = move,
             .aim = aim,
-            .toggle_lock = buttons.pressed(.R3),
-            .cycle_target = @as(i8, @intFromBool(buttons.pressed(.@"D-pad right"))) - @as(i8, @intFromBool(buttons.pressed(.@"D-pad left"))),
+            .toggle_lock = buttons.pressed(bindings.lock.button),
+            .cycle_target = axisStep(buttons.pressed(.@"D-pad right"), buttons.pressed(.@"D-pad left")),
             .attack = buttons.pressed(bindings.attack.button),
             .heavy = buttons.pressed(bindings.heavy.button),
             .guard = buttons.down(bindings.guard.button),
@@ -359,9 +390,9 @@ fn padButtons(move: sim.V, aim: sim.V, buttons: anytype) Frame {
             .pattern = buttons.pressed(bindings.pattern.button),
             .tune = buttons.pressed(bindings.tune.button),
             .save = buttons.pressed(bindings.save.button),
-            .coarse = buttons.down(.LB),
-            .confirm = buttons.pressed(.A),
-            .back = buttons.pressed(.B),
+            .coarse = buttons.down(bindings.coarse.button),
+            .confirm = buttons.pressed(bindings.confirm.button),
+            .back = buttons.pressed(bindings.back.button),
             .pause = buttons.pressed(bindings.pause.button),
         },
         .advance = buttons.pressed(bindings.advance.button),
@@ -433,7 +464,7 @@ fn genericFrame(slot: i32) Frame {
 test "controller edges, trigger threshold, and both motors" {
     const idle = std.mem.zeroes(xi.Gamepad);
     var p = idle;
-    p.buttons = 0x0300;
+    p.buttons = @intFromEnum(bindings.attack.button) | @intFromEnum(bindings.guard.button);
     p.right_trigger = 190;
     p.left_y = 32767;
     const f = nativeFrame(p, idle).input;
@@ -572,7 +603,7 @@ test "a transient native disconnect recovers rumble while the fallback stays con
         }
     };
     var p = std.mem.zeroes(xi.Gamepad);
-    p.buttons = 0x0200;
+    p.buttons = @intFromEnum(bindings.attack.button);
     var c = Controls{ .previous = .{ .user = 1, .pad = p }, .write_motors = Mock.vibrate };
     Mock.native = null;
     Mock.polls = 0;
@@ -628,21 +659,22 @@ test "controller-only menu and combat drive the selected XInput motors through i
     var ui = @import("menu.zig").State{};
     const mouse = rl.Vector2.init(0, 0);
     const size = rl.Vector2.init(1280, 720);
+    const confirm = @intFromEnum(bindings.confirm.button);
+    const back = @intFromEnum(bindings.back.button);
+    const up = @intFromEnum(Button.@"D-pad up");
+    const down = @intFromEnum(Button.@"D-pad down");
+    const right = @intFromEnum(Button.@"D-pad right");
     // Select Pixel, edit its second slider, visit Controls, then start the fight.
-    for ([_]u16{ 0x1000, 0x0002, 0x0008, 0x1000, 0x0002, 0, 0x0002, 0x0008, 0x2000, 0x0002, 0x1000, 0x2000, 0x0001, 0, 0x0001, 0x1000 }) |buttons| {
+    for ([_]u16{ confirm, down, right, confirm, down, 0, down, right, back, down, confirm, back, up, 0, up, confirm }) |buttons| {
         const frame = Pad.sample(&c, buttons, 0);
         try std.testing.expect(!ui.update(frame.menu, true, mouse, size, sim.tick));
     }
     try std.testing.expect(ui.screen == .playing and ui.filter.preset == .pixel and ui.filter.isCustom());
 
-    var g = sim.Game{ .pos = sim.zero };
-    for (&g.foes) |*foe| foe.hp = 0;
-    g.foes[0] = .spawn(.pib, sim.v(0, 0, -1.25));
-    g.foes[0].face = sim.v(0, 0, 1);
-    g.foes[0].state = .windup;
-    g.foes[0].timer = sim.tick;
+    var g = sim.duel();
+    g.souls = 0;
     Pad.raw.right_y = 32767;
-    g.update(Pad.sample(&c, 0x0100, 0).input);
+    g.update(Pad.sample(&c, @intFromEnum(bindings.guard.button), 0).input);
     try std.testing.expectEqual(.parry, g.feedback);
     c.rumble(g.motor_low, g.motor_high);
     try Pad.expectMotors(45874, 65535);
@@ -653,11 +685,11 @@ test "controller-only menu and combat drive the selected XInput motors through i
     c.rumble(g.motor_low, g.motor_high);
     try Pad.expectMotors(44126, 62695);
 
-    _ = ui.update(Pad.sample(&c, 0x0010, 0).menu, true, mouse, size, sim.tick);
+    _ = ui.update(Pad.sample(&c, @intFromEnum(bindings.pause.button), 0).menu, true, mouse, size, sim.tick);
     try std.testing.expectEqual(.paused, ui.screen);
     c.stop();
     try Pad.expectMotors(0, 0);
-    _ = ui.update(Pad.sample(&c, 0x2000, 0).menu, true, mouse, size, sim.tick);
+    _ = ui.update(Pad.sample(&c, back, 0).menu, true, mouse, size, sim.tick);
     try std.testing.expectEqual(.playing, ui.screen);
     for (0..100) |_| {
         g.update(Pad.sample(&c, 0, 255).input);

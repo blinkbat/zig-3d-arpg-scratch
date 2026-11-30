@@ -21,7 +21,7 @@ pub fn label(font: rl.Font, s: [:0]const u8, x: f32, y: f32, size: f32, spacing:
     rl.drawTextEx(font, s, v2(x + 1, y + 2), size, spacing, shadow);
     rl.drawTextEx(font, s, v2(x, y), size, spacing, c);
 }
-fn width(font: rl.Font, s: [:0]const u8, size: f32, spacing: f32) f32 {
+pub fn width(font: rl.Font, s: [:0]const u8, size: f32, spacing: f32) f32 {
     return rl.measureTextEx(font, s, size, spacing).x;
 }
 pub fn right(font: rl.Font, s: [:0]const u8, x: f32, y: f32, size: f32, spacing: f32, c: rl.Color) void {
@@ -39,16 +39,30 @@ pub const View = struct {
     w: f32,
     h: f32,
     scale: f32,
+    pub const reference_w: f32 = 1000;
+    pub const reference_h: f32 = 720;
+
     pub fn fromPixels(size: rl.Vector2) View {
-        const scale = @min(@max(1, size.y) / 720, @max(1, size.x) / 1000);
+        const scale = @min(@max(1, size.y) / reference_h, @max(1, size.x) / reference_w);
         return .{ .w = size.x / scale, .h = size.y / scale, .scale = scale };
     }
+    pub fn screen() View {
+        return fromPixels(v2(@floatFromInt(rl.getScreenWidth()), @floatFromInt(rl.getScreenHeight())));
+    }
+    pub fn toView(view: View, pixels: rl.Vector2) rl.Vector2 {
+        return v2(pixels.x / view.scale, pixels.y / view.scale);
+    }
+    fn project(view: View, settings: *const Settings, camera: rl.Camera3D, world: rl.Vector3) rl.Vector2 {
+        return view.toView(settings.curveProjection(rl.getWorldToScreen(world, camera), view.w * view.scale, view.h * view.scale));
+    }
     pub fn begin() View {
-        const view = fromPixels(v2(@floatFromInt(rl.getScreenWidth()), @floatFromInt(rl.getScreenHeight())));
+        const view = screen();
         rl.beginMode2D(.{ .target = v2(0, 0), .offset = v2(0, 0), .rotation = 0, .zoom = view.scale });
         return view;
     }
 };
+
+const stamina_bar = rl.Rectangle{ .x = 25, .y = 44, .width = 150, .height = 7 };
 
 const bloat = @import("bloat.zig");
 
@@ -66,14 +80,14 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
     defer rl.endMode2D();
     const w = view.w;
     const h = view.h;
-    const scale = view.scale;
     bar(25, 27, 194, 10, @as(f32, @floatFromInt(g.hp)) / @as(f32, sim.max_hp), if (g.poisoned()) col(118, 166, 84, 255) else col(179, 72, 66, 255));
-    bar(25, 44, 150, 7, g.stamina / sim.max_stamina, col(124, 152, 104, 255));
+    const sb = stamina_bar;
+    bar(sb.x, sb.y, sb.width, sb.height, g.stamina / sim.max_stamina, col(124, 152, 104, 255));
     if (g.stamina_flash > 0) {
         const fade = std.math.clamp(g.stamina_flash / sim.stamina_flash_time, 0, 1);
         const amber = col(246, 179, 92, @intFromFloat(235 * fade));
-        rl.drawRectangleLinesEx(.{ .x = 24, .y = 43, .width = 152, .height = 9 }, 2, amber);
-        rect(25, 44, 150, 7, col(234, 146, 74, @intFromFloat(80 * fade)));
+        rl.drawRectangleLinesEx(.{ .x = sb.x - 1, .y = sb.y - 1, .width = sb.width + 2, .height = sb.height + 2 }, 2, amber);
+        rl.drawRectangleRec(sb, col(234, 146, 74, @intFromFloat(80 * fade)));
     }
     var buf: [64]u8 = undefined;
     const fps = rl.getFPS();
@@ -91,21 +105,19 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
     if (g.state == .playing) {
         for (g.foes, 0..) |f, i| {
             const locked = g.target == i;
-            const visibility = g.vision.visibility(g.pos, f.pos);
-            if (f.hp == 0 or visibility == 0 or (!locked and f.hp == f.tune().hp and f.state != .stagger and f.state != .parried and f.state != .fallen)) continue;
+            if (f.hp == 0 or (!locked and f.hp == f.max_hp and f.state != .stagger and f.state != .parried and f.state != .fallen)) continue;
             const marks = markHeights(f);
-            const screen = settings.curveProjection(rl.getWorldToScreen(sim.v(f.pos.x, marks.bar, f.pos.z), camera), w * scale, h * scale);
-            const x = screen.x / scale - 19;
-            const y = screen.y / scale;
+            const top = view.project(settings, camera, sim.v(f.pos.x, marks.bar, f.pos.z));
+            const x = top.x - 19;
+            const y = top.y;
             if (locked) {
-                const p = settings.curveProjection(rl.getWorldToScreen(sim.v(f.pos.x, marks.lock, f.pos.z), camera), w * scale, h * scale);
-                const center_pt = v2(p.x / scale, p.y / scale);
+                const center_pt = view.project(settings, camera, sim.v(f.pos.x, marks.lock, f.pos.z));
                 rl.drawCircleGradient(@intFromFloat(@round(center_pt.x)), @intFromFloat(@round(center_pt.y)), 9,
-                    rl.Color.white.fade(0.48 * visibility), rl.Color.white.fade(0));
-                rl.drawCircleV(center_pt, 3.1, rl.Color.white.fade(visibility));
+                    rl.Color.white.fade(0.48), rl.Color.white.fade(0));
+                rl.drawCircleV(center_pt, 3.1, rl.Color.white);
             }
-            rect(x, y, 38, 4, ink.fade(visibility));
-            rect(x + 1, y + 1, 36 * @as(f32, @floatFromInt(f.hp)) / @as(f32, @floatFromInt(f.tune().hp)), 2, (if (f.state == .parried) gild else col(206, 100, 77, 255)).fade(visibility));
+            rect(x, y, 38, 4, ink);
+            rect(x + 1, y + 1, 36 * @as(f32, @floatFromInt(f.hp)) / @as(f32, @floatFromInt(f.max_hp)), 2, if (f.state == .parried) gild else col(206, 100, 77, 255));
         }
         if (g.feedback_time > 0) {
             const s: [:0]const u8 = switch (g.feedback) {
@@ -115,8 +127,8 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
                 else => "",
             };
             if (s.len > 0) {
-                const p = settings.curveProjection(rl.getWorldToScreen(sim.v(g.pos.x, 2.5, g.pos.z), camera), w * scale, h * scale);
-                center(font, s, p.x / scale, p.y / scale - 10, 20, 2, gild);
+                const p = view.project(settings, camera, sim.v(g.pos.x, 2.5, g.pos.z));
+                center(font, s, p.x, p.y - 10, 20, 2, gild);
             }
         }
     }
@@ -140,21 +152,25 @@ pub fn controlsPanel(font: rl.Font, w: f32, h: f32, pad: bool, phase: f32) void 
     rect(x + 1, y + 1, 476, 440, ink);
     label(font, "Controls", x + 26, y + 15, 34, 0.4, ivory);
     rule(x + 26, y + 60, x + 452, bronze);
-    bindingRow(font, x, y + 71, "Move", if (pad) "Left stick  /  Hold B to run" else "WASD / Arrows  /  Shift to run");
+    var move_buf: [48]u8 = undefined;
+    const move_hint = if (pad) std.fmt.bufPrintZ(&move_buf, "Left stick  /  Hold {s} to run", .{bindings.roll.hint(true)}) catch unreachable else "WASD / Arrows  /  Shift to run";
+    bindingRow(font, x, y + 71, "Move", move_hint);
     bindingRow(font, x, y + 101, "Aim", if (pad) "Right stick" else "Point during mouse actions");
     for ([_]@import("controls.zig").Binding{ bindings.attack, bindings.heavy, bindings.guard, bindings.roll, bindings.heal, bindings.advance }, 0..) |b, i| {
         const row = y + 131 + @as(f32, @floatFromInt(i)) * 30;
         bindingRow(font, x, row, b.name, b.hint(pad));
     }
     rule(x + 26, y + 319, x + 452, bronze);
-    bindingRow(font, x, y + 330, "Toggle lock-on", if (pad) "Click right stick" else "Tab / Middle click");
+    bindingRow(font, x, y + 330, bindings.lock.name, bindings.lock.hint(pad));
     bindingRow(font, x, y + 358, "Switch target", if (pad) "Flick right stick / D-pad" else "Z / C or mouse wheel");
     const hour: u32 = @intFromFloat(@mod(phase * 24 + 6, 24));
     var buf: [24]u8 = undefined;
     label(font, std.fmt.bufPrintZ(&buf, "Hour   {d:0>2}", .{hour}) catch unreachable, x + 26, y + 401, 17, 0, gild);
     const back = backButton(w, h);
     rl.drawRectangleRec(back, col(46, 44, 41, 255));
-    center(font, if (pad) "B   /   Back" else "Esc   /   Back", back.x + back.width / 2, back.y + 5, 19, 0, ivory);
+    var back_buf: [24]u8 = undefined;
+    const back_label = std.fmt.bufPrintZ(&back_buf, "{s}   /   {s}", .{ bindings.back.hint(pad), bindings.back.name }) catch unreachable;
+    center(font, back_label, back.x + back.width / 2, back.y + 5, 19, 0, ivory);
 }
 
 fn bindingRow(font: rl.Font, x: f32, y: f32, name: [:0]const u8, hint: [:0]const u8) void {

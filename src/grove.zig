@@ -13,7 +13,7 @@ const gen = @import("generation.zig");
 const wardrobe = @import("wardrobe.zig");
 const Part = wardrobe.Part;
 const gl = rl.gl;
-const Vertex = extern struct { p: V, c: Color, uv: rl.Vector2 };
+pub const Vertex = extern struct { p: V, c: Color, uv: rl.Vector2 };
 const Item = struct { center: V, radius: f32, first: u32, count: u32 };
 pub const patch_size: f32 = 4;
 
@@ -80,9 +80,25 @@ const Batch = struct {
 };
 
 pub const Mesh = struct {
+    ruins: Batch,
     trees: Batch,
     grass: Batch,
     recipes: gen.Recipes = .{},
+
+    fn buildRuins() !Batch {
+        const gpa = std.heap.page_allocator;
+        var b = Builder{};
+        defer b.list.deinit(gpa);
+        const items = try gpa.alloc(Item, arena.ruins.len);
+        errdefer gpa.free(items);
+        for (&arena.masonry.fabrics, items) |*fabric, *item| {
+            const first = b.list.items.len;
+            try b.list.ensureUnusedCapacity(gpa, fabric.count * @import("art.zig").max_stone_vertices);
+            @import("art.zig").ruin(fabric, &b.list);
+            item.* = b.close(first);
+        }
+        return .{ .vertices = try b.list.toOwnedSlice(gpa), .items = items };
+    }
 
     fn buildTrees(recipes: gen.Recipes) !Batch {
         const gpa = std.heap.page_allocator;
@@ -122,14 +138,18 @@ pub const Mesh = struct {
     fn generate(recipes: gen.Recipes) !Mesh {
         const trees = try buildTrees(recipes);
         errdefer trees.deinit();
-        return .{ .trees = trees, .grass = try buildGrass(recipes.grass), .recipes = recipes };
+        const ruins = try buildRuins();
+        errdefer ruins.deinit();
+        return .{ .ruins = ruins, .trees = trees, .grass = try buildGrass(recipes.grass), .recipes = recipes };
     }
 
     pub fn init(recipes: gen.Recipes) !Mesh {
         var mesh = try generate(recipes);
         errdefer mesh.deinit();
+        try mesh.ruins.upload();
         try mesh.trees.upload();
         try mesh.grass.upload();
+        arena.applyTrunks(recipes);
         return mesh;
     }
 
@@ -148,12 +168,14 @@ pub const Mesh = struct {
         if (trees) |batch| {
             m.trees.deinit();
             m.trees = batch;
+            arena.applyTrunks(recipes);
         }
         m.recipes = recipes;
         return true;
     }
 
     pub fn deinit(m: *Mesh) void {
+        m.ruins.deinit();
         m.trees.deinit();
         m.grass.deinit();
     }
@@ -168,6 +190,7 @@ pub const Mesh = struct {
         gl.rlActiveTextureSlot(0);
         gl.rlEnableTexture(gl.rlGetTextureIdDefault());
         defer gl.rlDisableTexture();
+        m.ruins.draw(view);
         m.trees.draw(view);
         if (grass) m.grass.draw(view);
     }
@@ -237,13 +260,14 @@ const Builder = struct {
     list: std.ArrayListUnmanaged(Vertex) = .{},
 
     fn tree(b: *Builder, t: arena.Tree) !void {
-        const variation = if (t.snag) b.recipes.snag.seed_variation else b.recipes.tree.seed_variation;
-        const seed = t.seed ^ (@as(u64, variation) *% 0x9e3779b97f4a7c15);
-        var prng = Random.DefaultPrng.init(seed);
-        b.shoot_seed = seed;
+        var growth = trunk_mesh.grow(t, b.recipes);
+        b.shoot_seed = growth.seed;
+        b.sample = growth.sample;
+        b.leaf_sample = growth.leaf_sample;
         b.detail = null;
         b.part = if (t.snag) .wood else .bark;
-        if (t.snag) try snag(b, t, prng.random()) else try leafy(b, t, prng.random());
+        try drawTrunk(b, &growth.trunk, rgb(b.part.pigment()));
+        if (t.snag) try snag(b, t, growth.trunk, growth.prng.random()) else try leafy(b, t, growth.trunk, growth.bearing, growth.prng.random());
     }
 
     fn tri(b: *Builder, p: V, q: V, r: V, c: Color) !void {
@@ -302,25 +326,22 @@ fn azimuthOf(d: V) f32 {
     return std.math.atan2(d.z, d.x);
 }
 
-const max_nodes = 8;
-const Node = struct { p: V, r: f32 };
-const Limb = struct {
-    nodes: [max_nodes]Node = undefined,
-    len: usize = 0,
+const trunk_mesh = @import("trunks.zig");
+const Limb = trunk_mesh.Limb;
 
-    fn add(l: *Limb, p: V, r: f32) void {
-        l.nodes[l.len] = .{ .p = p, .r = r };
-        l.len += 1;
+fn drawTrunk(b: *Builder, limb: *const Limb, color: Color) !void {
+    var previous: [trunk_mesh.rim.len]V = undefined;
+    for (limb.nodes[0..limb.len], 0..) |node, i| {
+        var ring: [trunk_mesh.rim.len]V = undefined;
+        for (trunk_mesh.rim, &ring) |unit, *vertex| vertex.* = vec.vector3Add(node.p, vec.vector3Scale(unit, node.r));
+        for (ring, 0..) |a, j| {
+            const k = (j + 1) % ring.len;
+            if (i > 0) try b.quad(previous[j], a, ring[k], previous[k], color);
+            if (i + 1 == limb.len) try b.tri(node.p, ring[k], a, color);
+        }
+        previous = ring;
     }
-    fn tip(l: *const Limb) V {
-        return l.nodes[l.len - 1].p;
-    }
-    fn direction(l: *const Limb, i: usize) V {
-        const a = l.nodes[if (i == 0) 0 else i - 1].p;
-        const b = l.nodes[@min(i + 1, l.len - 1)].p;
-        return vec.vector3Normalize(vec.vector3Subtract(b, a));
-    }
-};
+}
 
 // Rings are carried along the limb so consecutive bands never twist.
 fn tube(b: *Builder, limb: *const Limb, sides: usize, color: Color, pointed: bool) !void {
@@ -532,45 +553,12 @@ fn crownLimb(limb: *Limb, style: gen.Tree) void {
     }
 }
 
-fn leafy(b: *Builder, t: arena.Tree, r: Random) !void {
+fn leafy(b: *Builder, t: arena.Tree, trunk: Limb, lean: f32, r: Random) !void {
     const s = t.scale;
-    b.sample = .{ sampleByte(r.float(f32)), @truncate(b.shoot_seed >> 8) };
-    b.leaf_sample = .{ sampleByte(r.float(f32)), r.int(u8) };
+    const segments = trunk.len - 1;
+    const style = b.recipes.tree;
     const bark = rgb(Part.bark.pigment());
     const leaves = rgb(Part.leaves.pigment());
-    const lean = r.float(f32) * tau;
-    const base = v(t.x, arena.floor_y - 0.06, t.z);
-    var trunk = Limb{};
-    trunk.add(base, t.radius * 1.3);
-    const segments = 6;
-    const length = between(r, 3.0, 3.8) * s;
-    var azimuth = lean;
-    var tilt = between(r, 0.1, 0.3);
-    var p = vec.vector3Add(base, v(0, 0.22 * s, 0));
-    trunk.add(p, t.radius);
-    for (2..segments + 1) |i| {
-        azimuth += between(r, -0.5, 0.5);
-        tilt = std.math.clamp(tilt + between(r, -0.18, 0.12) - 0.05, -0.15, 0.4);
-        p = vec.vector3Add(p, vec.vector3Scale(heading(azimuth, std.math.pi / 2.0 - tilt), length / segments));
-        const k = @as(f32, @floatFromInt(i)) / segments;
-        trunk.add(p, t.radius * std.math.lerp(1.0, 0.32, k));
-    }
-    const style = b.recipes.tree;
-    for (trunk.nodes[0..trunk.len]) |*node| {
-        const y = node.p.y - base.y;
-        switch (style.trunk) {
-            .bent => {},
-            .straight => {
-                node.p.x = base.x;
-                node.p.z = base.z;
-            },
-            .windswept => {
-                node.p.x += @cos(lean) * y * y * 0.12;
-                node.p.z += @sin(lean) * y * y * 0.12;
-            },
-        }
-    }
-    try tube(b, &trunk, 6, bark, false);
     try foliage(b, r, trunk.tip(), trunk.direction(trunk.len - 1), between(r, 0.72, 0.88) * s, leaves);
     var spin = r.float(f32) * tau;
     for (2..segments) |i| {
@@ -600,39 +588,11 @@ fn leafy(b: *Builder, t: arena.Tree, r: Random) !void {
     }
 }
 
-fn snag(b: *Builder, t: arena.Tree, r: Random) !void {
+fn snag(b: *Builder, t: arena.Tree, trunk: Limb, r: Random) !void {
     const s = t.scale;
-    b.sample = .{ sampleByte(r.float(f32)), @truncate(b.shoot_seed >> 8) };
-    const wood = rgb(Part.wood.pigment());
-    const base = v(t.x, arena.floor_y - 0.06, t.z);
-    var trunk = Limb{};
-    trunk.add(base, t.radius * 1.45);
-    const segments = 5;
-    const length = between(r, 3.2, 4.2) * s;
-    var azimuth = r.float(f32) * tau;
-    var tilt = between(r, 0.12, 0.3);
-    var p = vec.vector3Add(base, v(0, 0.3 * s, 0));
-    trunk.add(p, t.radius);
-    for (2..segments + 1) |i| {
-        azimuth += between(r, -0.9, 0.9);
-        tilt = std.math.clamp(tilt + between(r, -0.25, 0.2), 0, 0.42);
-        p = vec.vector3Add(p, vec.vector3Scale(heading(azimuth, std.math.pi / 2.0 - tilt), length / segments));
-        const k = @as(f32, @floatFromInt(i)) / segments;
-        trunk.add(p, t.radius * std.math.lerp(0.95, 0.4, k));
-    }
+    const segments = trunk.len - 1;
     const style = b.recipes.snag;
-    for (trunk.nodes[0..trunk.len]) |*node| switch (style.trunk) {
-        .twisted => {},
-        .straight => {
-            node.p.x = base.x;
-            node.p.z = base.z;
-        },
-        .leaning => {
-            node.p.x += @cos(azimuth) * (node.p.y - base.y) * 0.38;
-            node.p.z += @sin(azimuth) * (node.p.y - base.y) * 0.38;
-        },
-    };
-    try tube(b, &trunk, 6, wood, false);
+    const wood = rgb(Part.wood.pigment());
     const roots = 3 + r.uintLessThan(usize, 3);
     var spin = r.float(f32) * tau;
     for (0..roots) |_| {

@@ -5,6 +5,7 @@ const V = rl.Vector3;
 const v = V.init;
 pub const light_start: f32 = 0.28;
 pub const light_end: f32 = 0.56;
+pub const light_recover: f32 = 0.62;
 pub const heavy_start: f32 = 0.38;
 pub const heavy_end: f32 = 0.62;
 pub const blade_base_offset: f32 = 0.17;
@@ -123,7 +124,7 @@ const SwordArm = struct {
 };
 
 pub fn light(t: f32) Stroke {
-    const rec = 1 - ease(t, 0.62, 1);
+    const rec = 1 - ease(t, light_recover, 1);
     const wind = ease(t, 0, light_start) * rec;
     const pelvis = ease(t, light_start, 0.48) * rec;
     const chest = ease(t, 0.31, 0.51) * rec;

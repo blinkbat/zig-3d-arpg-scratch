@@ -62,6 +62,27 @@ vec2 materialCoords(int part, int band, vec2 uv, vec3 position, vec3 n) {
     return face.y > 0.9 ? position.xz : (face.x > face.z ? position.zy : position.xy);
 }
 
+float mineralNoise(vec2 at) {
+    ivec2 cell = ivec2(floor(at));
+    vec2 f = fract(at);
+    f = f*f*(3.0-2.0*f);
+    vec4 grit = vec4(patchHash(cell)&255u, patchHash(cell+ivec2(1,0))&255u,
+                     patchHash(cell+ivec2(0,1))&255u, patchHash(cell+ivec2(1))&255u) / 255.0;
+    return mix(mix(grit.x,grit.y,f.x),mix(grit.z,grit.w,f.x),f.y);
+}
+
+vec3 weatheredStone(vec3 dye, vec3 p, vec3 n) {
+    vec2 at = vec2(0.89*p.x-0.61*p.z, p.y+0.45*p.z+0.21*p.x);
+    float beds = mineralNoise(at*vec2(2.8,5.1));
+    float grit = mineralNoise(at*29.0);
+    float pockets = 0.57*mineralNoise(at*2.1) + 0.29*mineralNoise(at*8.4) + 0.14*grit;
+    float damp = (1.0-smoothstep(0.01,0.88,p.y)) * (0.40+0.60*beds);
+    float lichen = smoothstep(0.57,0.72,pockets+0.10*max(0.0,n.y)+0.18*damp);
+    vec3 rock = dye*(0.82+0.22*beds+0.12*grit)*(1.0-0.28*damp);
+    vec3 crust = dot(dye,vec3(0.30,0.58,0.12))*vec3(0.70,0.78,0.47)*(0.72+0.42*grit);
+    return mix(rock,crust,0.72*lichen);
+}
+
 vec3 plantDye(int part, vec2 sampleUV) {
     vec4 range = variationRanges[part];
     vec3 hsv = materialDyes[part];

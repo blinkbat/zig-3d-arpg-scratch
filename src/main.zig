@@ -134,7 +134,6 @@ pub fn main() !void {
     rl.setTargetFPS(60);
 
     var g = sim.Game{};
-    g.vision.reveal(g.pos);
     var driver = Driver{};
     var pad = controls.Controls{};
     defer pad.stop();
@@ -155,15 +154,12 @@ pub fn main() !void {
             if (ui.screen == .playing and previous == .playing) {
                 if (frame.restart and g.state != .playing) {
                     g = .{};
-                    g.vision.setPhase(phase, null);
                     driver = .{};
                     pad.stop();
                 }
                 if (frame.advance) phase = @mod(phase + 0.25, 1);
                 phase = @mod(phase + dt / cycle_seconds, 1);
-                g.vision.setPhase(phase, dt);
                 driver.advance(&g, dt, frame.input);
-                g.vision.reveal(g.pos);
                 pad.rumble(g.motor_low, g.motor_high);
             } else {
                 driver = .{};
@@ -217,31 +213,24 @@ fn bench(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
         }
         var driver = Driver{};
         var phase = s.phase;
-        g.vision.setPhase(phase, null);
-        g.vision.reveal(g.pos);
         var sim_ns: u64 = 0;
-        var fog_ns: u64 = 0;
         var draw_ns: u64 = 0;
         for (0..frames + 30) |i| {
             const dt: f32 = 1.0 / 60.0;
             const angle = @as(f32, @floatFromInt(i)) * 0.012;
             const input = sim.Input{ .move = if (s.walk) sim.v(@cos(angle), 0, @sin(angle)) else sim.zero };
-            const t0 = std.time.nanoTimestamp();
+            var timer = try std.time.Timer.start();
             phase = @mod(phase + dt / cycle_seconds, 1);
-            g.vision.setPhase(phase, dt);
             driver.advance(&g, dt, input);
-            const tf = std.time.nanoTimestamp();
-            g.vision.reveal(g.pos);
-            const t1 = std.time.nanoTimestamp();
+            const sim_lap = timer.lap();
             rl.beginDrawing();
             _ = try draw(renderer, font, &g, phase, false, &ui, g.time, .live);
             glad_glFinish();
-            const t2 = std.time.nanoTimestamp();
+            const draw_lap = timer.lap();
             rl.endDrawing();
             if (i >= 30) {
-                sim_ns += @intCast(tf - t0);
-                fog_ns += @intCast(t1 - tf);
-                draw_ns += @intCast(t2 - t1);
+                sim_ns += sim_lap;
+                draw_ns += draw_lap;
             }
         }
         const ms = struct {
@@ -249,7 +238,7 @@ fn bench(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
                 return @as(f64, @floatFromInt(ns)) / frames / 1e6;
             }
         }.of;
-        std.debug.print("{s:<28} sim {d:>6.3} ms   fog {d:>6.3} ms   draw {d:>6.3} ms\n", .{ s.name, ms(sim_ns), ms(fog_ns), ms(draw_ns) });
+        std.debug.print("{s:<28} sim {d:>6.3} ms   draw {d:>6.3} ms\n", .{ s.name, ms(sim_ns), ms(draw_ns) });
     }
 }
 
@@ -273,10 +262,7 @@ fn draw(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: 
 fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, ui: menu.State, comptime name: []const u8) !void {
     rl.beginDrawing();
     defer rl.endDrawing();
-    var sample = g.*;
-    sample.vision.setPhase(phase, null);
-    sample.vision.reveal(sample.pos);
-    _ = try draw(renderer, font, &sample, phase, false, &ui, g.time, .live);
+    _ = try draw(renderer, font, g, phase, false, &ui, g.time, .live);
     try capture_image.saveScreen(name);
 }
 
@@ -294,6 +280,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe
         editor.draw(font, false, 0);
         const frame = try capture_image.readScreen();
         defer rl.unloadImage(frame);
+        if (model == .ruins) try capture_image.saveImage(frame, "ruins-editor.png");
         if (model == .hero) try capture_image.saveImage(frame, "hero-editor.png");
         if (model == .bloat) try capture_image.saveImage(frame, "caustic-bloat-editor.png");
         sheet.addWhole(frame, i);
@@ -393,7 +380,6 @@ fn checkCourtMaterials(renderer: *lighting.Renderer) !void {
             b.pos = sim.v(g.pos.x + 2.2, 0, g.pos.z + 1);
             b.face = sim.v(0, 0, 1);
         }
-        g.vision.reveal(g.pos);
         const parts = model.parts();
         var baseline: u64 = 0;
         for (0..parts.len + 1) |i| {
@@ -422,82 +408,26 @@ fn captureCourt(renderer: *lighting.Renderer, g: *const sim.Game, camera: rl.Cam
     return capture_image.readScreen();
 }
 
-// Change only the leaf dye across a known horizontal fog boundary. Visible leaf
-// pixels must stop at the projected floor edge, even high above the trunk.
-fn checkCanopyFog(renderer: *lighting.Renderer) !void {
-    const vision = @import("vision.zig");
-    const arena = @import("arena.zig");
-    const tree = arena.trees[0];
-    var g = sim.Game{ .pos = sim.v(tree.x, 0, tree.z + 2) };
-    const camera = cameraFor(&g);
-    const edge_z = tree.z - 2;
-    for (0..vision.side) |row| {
-        const z = (@as(f32, @floatFromInt(row)) + 0.5) * vision.cell_size - vision.span / 2;
-        const level: u8 = if (z < edge_z) 255 else 0;
-        g.vision.fillRows(row, row + 1, rl.Color.init(level, level, 0, 0));
-    }
-    const edge = rl.getWorldToScreen(sim.v(tree.x, arena.floor_y, edge_z), camera).y;
-    var frames: [2]rl.Image = undefined;
-    var count: usize = 0;
-    defer for (frames[0..count]) |frame| rl.unloadImage(frame);
-    for (&frames, 0..) |*frame, i| {
-        var looks = Looks{};
-        looks.leaves.red = if (i == 0) 0 else 255;
-        frame.* = try captureCourt(renderer, &g, camera, looks);
-        count += 1;
-    }
-    var revealed: usize = 0;
-    var y: i32 = 0;
-    while (y < frames[0].height) : (y += 2) {
-        var x: i32 = 0;
-        while (x < frames[0].width) : (x += 2) {
-            const before = rl.getImageColor(frames[0], x, y);
-            const after = rl.getImageColor(frames[1], x, y);
-            if (before.r == after.r) continue;
-            // Bilinear filtering feathers one fog texel on either side.
-            if (@as(f32, @floatFromInt(y)) > edge + 8) return error.CanopyOutsideFloorFog;
-            revealed += 1;
-        }
-    }
-    if (revealed < 50) return error.CanopyMissingInsideFloorFog;
+fn veilCheckLuma(c: rl.Color) f32 {
+    return 0.299 * @as(f32, @floatFromInt(c.r)) + 0.587 * @as(f32, @floatFromInt(c.g)) + 0.114 * @as(f32, @floatFromInt(c.b));
 }
 
-// Hide the floor beneath a visible ruin. Its foreground leaf silhouette should
-// exactly match the fully revealed scene, where only the depth buffer occludes leaves.
-fn checkCanopyOverRuin(renderer: *lighting.Renderer) !void {
+fn checkCoverVeil(renderer: *lighting.Renderer) !void {
     const arena = @import("arena.zig");
-    var g = sim.Game{};
+    var g = sim.Game{ .pos = sim.v(arena.pillar_x, 0, arena.gate_z - arena.pillar_depth / 2 - 0.5) };
+    g.clearFoes();
     const camera = cameraFor(&g);
-    const ruin = arena.ruins[1];
-    const top = rl.getWorldToScreen(sim.v(ruin.x - ruin.w, ruin.top, ruin.z - ruin.d), camera);
-    const bottom = rl.getWorldToScreen(sim.v(ruin.x + ruin.w, arena.floor_y, ruin.z + ruin.d), camera);
-    const x0: i32 = @intFromFloat(@ceil(top.x) + 2);
-    const y0: i32 = @intFromFloat(@ceil(top.y) + 2);
-    const x1: i32 = @intFromFloat(@floor(bottom.x) - 2);
-    const y1: i32 = @intFromFloat(@floor(bottom.y) - 2);
-    var frames: [4]rl.Image = undefined;
-    var count: usize = 0;
-    defer for (frames[0..count]) |frame| rl.unloadImage(frame);
-    for (&frames, 0..) |*frame, i| {
-        const floor: u8 = if (i < 2) 255 else 0;
-        g.vision.fillRows(0, @import("vision.zig").side, rl.Color.init(floor, floor, 255, 255));
-        var looks = Looks{};
-        looks.leaves.red = if (i % 2 == 0) 0 else 255;
-        frame.* = try captureCourt(renderer, &g, camera, looks);
-        count += 1;
-    }
-    var leaves: usize = 0;
-    var y = y0;
-    while (y < y1) : (y += 1) {
-        var x = x0;
-        while (x < x1) : (x += 1) {
-            const expected = rl.getImageColor(frames[0], x, y).r != rl.getImageColor(frames[1], x, y).r;
-            const visible = rl.getImageColor(frames[2], x, y).r != rl.getImageColor(frames[3], x, y).r;
-            if (expected != visible) return error.RuinClipsForegroundCanopy;
-            leaves += @intFromBool(expected);
-        }
-    }
-    if (leaves < 50) return error.MissingRuinCanopyOverlap;
+    const chest = rl.getWorldToScreen(g.focusPoint(), camera);
+    const x: i32 = @intFromFloat(chest.x);
+    const y: i32 = @intFromFloat(chest.y);
+    const hidden = try captureCourt(renderer, &g, camera, .{});
+    defer rl.unloadImage(hidden);
+    g.pos.x += 1.5;
+    const bare = try captureCourt(renderer, &g, camera, .{});
+    defer rl.unloadImage(bare);
+    const veiled = veilCheckLuma(rl.getImageColor(hidden, x, y));
+    const open = veilCheckLuma(rl.getImageColor(bare, x, y));
+    if (veiled > 0.7 * open) return error.CoverMissingFigureVeil;
 }
 
 // An isolated model render cannot detect a primitive-mode change after court geometry.
@@ -605,8 +535,6 @@ fn checkMovingShadows(renderer: *lighting.Renderer, looks: Looks) !void {
         g.update(input);
         g.update(.{ .move = input.move, .run = true });
         const phase = 0.2 + t * 0.1;
-        g.vision.setPhase(phase, 1.0/60.0);
-        g.vision.reveal(g.pos);
         rl.beginDrawing();
         defer rl.endDrawing();
         try renderer.draw(&g, cameraFor(&g), phase, &filters, t, looks);
@@ -629,23 +557,17 @@ noinline fn captureBloat(renderer: *lighting.Renderer, font: rl.Font, play: menu
     for (&scene.foes) |*foe| foe.hp = 0;
     scene.foes[0] = .spawn(.bloat, sim.v(-1.8, 0, scene.pos.z - 0.6));
     scene.foes[1] = .spawn(.bloat, sim.v(1.8, 0, scene.pos.z - 4.55));
-    scene.vision.setPhase(0.75, null);
-    const edge_opacity = scene.vision.visibility(scene.pos, scene.foes[1].pos);
-    if (edge_opacity <= 0 or edge_opacity >= 1) return error.ExpectedBloatAtFogEdge;
     try capture(renderer, font, &scene, 0.75, play, "caustic-bloat-night.png");
 }
 
 fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     try capture_image.prepare();
     var g = sim.Game{};
-    g.vision.reveal(g.pos);
     const play = menu.State{ .screen = .playing, .looks = looks };
     try captureBloat(renderer, font, play);
     try checkHeroBatch(renderer, &g);
     try checkCourtMaterials(renderer);
-    try checkCanopyFog(renderer);
-    try checkCanopyOverRuin(renderer);
-    try lighting.checkFoeLayers(renderer);
+    try checkCoverVeil(renderer);
     try checkFrozenFrame(renderer, font, &g);
     try checkLensEffects();
     try checkSlashExposure(renderer, font);
@@ -663,13 +585,9 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     while (scene.action == .swing and scene.actionProgress() < 0.43) scene.update(.{});
     try capture(renderer, font, &scene, 0.18, play, "slash.png");
     scene = g;
-    for (0..150) |_| scene.update(.{ .move = sim.v(1, 0, 0), .run = true });
-    try capture(renderer, font, &scene, 0.18, play, "fog-of-war.png");
-    scene = g;
     scene.pos = sim.v(0, 0, 0);
     scene.foes[0].pos = sim.v(4.84, 0, 0);
-    scene.vision.reveal(scene.pos);
-    try capture(renderer, font, &scene, 0.75, play, "fog-edge-night.png");
+    try capture(renderer, font, &scene, 0.75, play, "lantern-edge-night.png");
     var lens = play;
     lens.filter = .{};
     lens.filter.set(.depth_blur, 0.8);
@@ -720,10 +638,12 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     scene = sim.Game{ .pos = sim.v(wall.x - wall.w + 0.3, 0, wall.z - wall.d - 0.45) };
     for (&scene.foes) |*foe| foe.hp = 0;
     try capture(renderer, font, &scene, 0.18, play, "hidden-hero.png");
-    scene = g;
-    try capture(renderer, font, &scene, 0.18, play, "tree-fog-edge.png");
-    for (0..78) |_| scene.update(.{ .move = sim.v(-0.9, 0, 0.42) });
-    try capture(renderer, font, &scene, 0.18, play, "tree-fog-reveal.png");
+    const broken_arch = @import("arena.zig").ruins[3];
+    scene.pos = sim.v(broken_arch.x, 0, broken_arch.z + 2.5);
+    try capture(renderer, font, &scene, 0.25, play, "broken-arch.png");
+    const trunk = @import("arena.zig").trees[0];
+    scene.pos = sim.v(trunk.x, 0, trunk.z + 2.5);
+    try capture(renderer, font, &scene, 0.25, play, "trunk-blocker.png");
     try capture(renderer, font, &g, 0.18, .{ .looks = looks }, "menu.png");
     inline for (comptime std.enums.values(retro.Filter)) |preset| {
         const suffix = switch (preset) {
@@ -773,8 +693,9 @@ fn checkLensEffects() !void {
     screen.begin(rl.Color.init(48, 48, 48, 255));
     rl.beginMode3D(camera);
     const near = sim.v(-1, 0, 0);
-    const far = sim.v(1, 0, -8);
-    for ([_]sim.V{ near, far }) |p| rl.drawCube(p, 0.04, 0.55, 0.02, .white);
+    const far = sim.v(2.2, 0, -8);
+    const far_center = sim.v(0, 0, -8);
+    for ([_]sim.V{ near, far, far_center }) |p| rl.drawCube(p, 0.04, 0.55, 0.02, .white);
     rl.endMode3D();
     rl.endTextureMode();
     const left: i32 = @intFromFloat(rl.getWorldToScreen(near, camera).x);
@@ -793,7 +714,11 @@ fn checkLensEffects() !void {
         const pixels = [4]u8{ rl.getImageColor(frame, left, y).r, rl.getImageColor(frame, right, y).r,
             rl.getImageColor(frame, right + 6, y).r, rl.getImageColor(frame, 5, 5).r };
         if (effect) |e| switch (e) {
-            .depth_blur => if (pixels[0] != reference[0] or pixels[1] +| 10 >= reference[1] or pixels[2] <= reference[2]) return error.DepthBlurCaptureFailed,
+            .depth_blur => {
+                if (pixels[0] != reference[0] or pixels[1] +| 10 >= reference[1] or pixels[2] <= reference[2]) return error.DepthBlurCaptureFailed;
+                const center = rl.getImageColor(frame, @divTrunc(rl.getScreenWidth(), 2), y).r;
+                if (center <= pixels[1] +| 10) return error.CenterFocusCaptureFailed;
+            },
             .bloom => if (pixels[2] <= reference[2] +| 5 or pixels[3] != reference[3]) return error.BloomCaptureFailed,
             .vignette => if (pixels[3] >= reference[3] or pixels[0] != reference[0]) return error.VignetteCaptureFailed,
             else => unreachable,

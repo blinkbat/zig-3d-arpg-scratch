@@ -105,7 +105,7 @@ pub const Part = enum {
     }
 
     pub fn texCoord(p: Part) f32 {
-        return @floatFromInt(@as(u16, p.band()) * band_stride);
+        return bandOffset(p.band());
     }
 
     // Cells per paper unit on the hero, and per meter (doubled for the size slider's midpoint) elsewhere.
@@ -151,9 +151,17 @@ const part_models = blk: {
     break :blk owners;
 };
 
-pub const first_cloth_band: u8 = 1;
+const first_cloth_band: u8 = 1;
 pub const steel_band: u8 = 5;
-pub const band_stride: u8 = 8;
+const band_stride: u8 = 8;
+
+pub fn bandOffset(band: u8) f32 {
+    return @floatFromInt(@as(u16, band) * band_stride);
+}
+
+pub fn hexColor(hex: u24, alpha: u8) rl.Color {
+    return .{ .r = @truncate(hex >> 16), .g = @truncate(hex >> 8), .b = @truncate(hex), .a = alpha };
+}
 const hero_parts: u8 = Model.hero.parts().len;
 const prop_band_start: u8 = 6;
 const part_count = std.meta.fields(Part).len;
@@ -167,6 +175,7 @@ const stains = [_][3]f32{
     .{ 0.41, 0.36, 0.32 }, .{ 0.64, 0.59, 0.52 },
     .{ 0.88, 0.83, 0.74 }, .{ 1.10, 1.05, 0.93 },
 };
+pub const ink_levels = stains.len;
 const ink_neutral: f32 = 0.82;
 const ink_variance: f32 = 1.38;
 
@@ -233,21 +242,29 @@ pub const Slider = enum {
     }
 
     pub fn isRgb(s: Slider) bool {
-        return s == .red or s == .green or s == .blue;
+        return std.mem.indexOfScalar(Slider, &rgb_sliders, s) != null;
+    }
+
+    pub fn isGrade(s: Slider) bool {
+        return std.mem.indexOfScalar(Slider, &grade_sliders, s) != null;
     }
 
     pub fn valueText(s: Slider, value: u8, buf: []u8) [:0]const u8 {
         if (s.isRgb()) return std.fmt.bufPrintZ(buf, "{d}", .{value}) catch unreachable;
         const amount = signedUnit(value);
-        const n: i32 = @intFromFloat(@round(switch (s) {
-            .hue, .hue_low, .hue_high => amount * 180,
-            .saturation, .contrast => (1 + amount) * 100,
-            .brightness, .value_low, .value_high => amount * 100,
-            else => unit(value) * 100,
-        }));
-        return std.fmt.bufPrintZ(buf, "{d}{s}", .{ n, if (s == .hue or s == .hue_low or s == .hue_high) " deg" else "%" }) catch unreachable;
+        const shown: struct { f32, []const u8 } = switch (s) {
+            .hue, .hue_low, .hue_high => .{ amount * 180, " deg" },
+            .saturation, .contrast => .{ (1 + amount) * 100, "%" },
+            .brightness, .value_low, .value_high => .{ amount * 100, "%" },
+            else => .{ unit(value) * 100, "%" },
+        };
+        const n: i32 = @intFromFloat(@round(shown[0]));
+        return std.fmt.bufPrintZ(buf, "{d}{s}", .{ n, shown[1] }) catch unreachable;
     }
 };
+
+pub const grade_sliders = [_]Slider{ .hue, .saturation, .contrast, .brightness };
+pub const rgb_sliders = [_]Slider{ .red, .green, .blue };
 
 pub const Material = struct {
     pattern: Pattern = .ash,
@@ -266,15 +283,13 @@ pub const Material = struct {
     value_low: u8 = neutral,
     value_high: u8 = neutral,
 
-    fn fromPigment(c: u24) Material {
-        return .{ .red = @truncate(c >> 16), .green = @truncate(c >> 8), .blue = @truncate(c) };
+    fn fromPigment(hex: u24) Material {
+        const c = hexColor(hex, 255);
+        return .{ .red = c.r, .green = c.g, .blue = c.b };
     }
 
     pub fn resetGrade(m: *Material) void {
-        m.hue = neutral;
-        m.saturation = neutral;
-        m.contrast = neutral;
-        m.brightness = neutral;
+        for (grade_sliders) |slider| m.channel(slider).* = neutral;
     }
 
     // Rotate around the RGB gray axis, then apply saturation, contrast and brightness.
@@ -338,7 +353,13 @@ pub const Material = struct {
         return rl.Color.init(color[0], color[1], color[2], 255);
     }
 
-    pub fn swatch(m: Material, part: Part, level: u8) rl.Color {
+    pub fn inks(m: Material, part: Part) [ink_levels]rl.Color {
+        var result: [ink_levels]rl.Color = undefined;
+        for (&result, 0..) |*ink, level| ink.* = m.swatch(part, @intCast(level));
+        return result;
+    }
+
+    fn swatch(m: Material, part: Part, level: u8) rl.Color {
         const base = [_]u8{ m.red, m.green, m.blue };
         var color: [3]f32 = undefined;
         for (base, stains[level], &color) |channel_value, stain, *out| {
@@ -426,6 +447,7 @@ fn signedUnit(n: u8) f32 {
 }
 
 const file_name = "looks.json";
+const max_looks_bytes = 256 * 1024;
 const allocator = std.heap.page_allocator;
 
 fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
@@ -437,7 +459,7 @@ fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
 }
 
 fn readFrom(dir: std.fs.Dir) !Looks {
-    const data = dir.readFileAlloc(allocator, file_name, 256 * 1024) catch |err| switch (err) {
+    const data = dir.readFileAlloc(allocator, file_name, max_looks_bytes) catch |err| switch (err) {
         error.FileNotFound => return readOutfit(dir),
         else => return err,
     };
@@ -487,7 +509,8 @@ fn normalizeRanges(looks: *Looks) void {
 
 // The earlier editor saved only the hero's three garments to hero.json.
 fn readOutfit(dir: std.fs.Dir) !Looks {
-    const Finish = struct { smoothness: u8 = 0, variance: u8 = 185, size: u8 = neutral, red: u8, green: u8, blue: u8 };
+    const defaults = Material{ .red = 0, .green = 0, .blue = 0 };
+    const Finish = struct { smoothness: u8 = defaults.smoothness, variance: u8 = defaults.variance, size: u8 = defaults.size, red: u8, green: u8, blue: u8 };
     const Outfit = struct {
         finishes: struct { hat: ?Finish = null, coat: ?Finish = null, cape: ?Finish = null } = .{},
         hat: ?Pattern = null,
@@ -516,16 +539,20 @@ fn directory(create: bool) !std.fs.Dir {
     return std.fs.openDirAbsolute(path, .{});
 }
 
-const asset_dir = "src/assets";
+pub const asset_dir = "src/assets";
 const asset_file = asset_dir ++ "/" ++ file_name;
+const project_markers = [_][]const u8{ "build.zig.zon", "src/wardrobe.zig" };
+
+fn isProject(dir: std.fs.Dir) bool {
+    for (project_markers) |marker| dir.access(marker, .{}) catch return false;
+    return true;
+}
 
 fn findProject(start: []const u8) ?std.fs.Dir {
     var path = start;
     while (true) {
         var dir = std.fs.openDirAbsolute(path, .{}) catch return null;
-        if (dir.access("build.zig.zon", .{})) |_| {
-            if (dir.access("src/wardrobe.zig", .{})) |_| return dir else |_| {}
-        } else |_| {}
+        if (isProject(dir)) return dir;
         dir.close();
         path = std.fs.path.dirname(path) orelse return null;
     }
@@ -548,27 +575,27 @@ pub const Store = struct {
     }
 
     pub fn load(s: *const Store) !Looks {
-        var dir = if (s.root) |root| try root.openDir(asset_dir, .{}) else directory(false) catch |err| switch (err) {
-            error.FileNotFound => return bundledLooks(),
-            else => return err,
-        };
-        defer dir.close();
-        return readFrom(dir) catch |err| {
+        return s.read() catch |err| {
             if (err != error.FileNotFound) std.log.warn("unreadable {s} ({s}); using the bundled models", .{ file_name, @errorName(err) });
             return bundledLooks();
         };
     }
 
+    // The checkout's asset folder when running from source, the app-data folder otherwise.
+    fn dir(s: *const Store, create: bool) !std.fs.Dir {
+        return if (s.root) |root| root.openDir(asset_dir, .{}) else directory(create);
+    }
+
+    fn read(s: *const Store) !Looks {
+        var looks_dir = try s.dir(false);
+        defer looks_dir.close();
+        return readFrom(looks_dir);
+    }
+
     pub fn save(s: *const Store, looks: Looks) !void {
-        if (s.root) |root| {
-            var assets = try root.openDir(asset_dir, .{});
-            defer assets.close();
-            try saveTo(looks, assets);
-        } else {
-            var dir = try directory(true);
-            defer dir.close();
-            try saveTo(looks, dir);
-        }
+        var looks_dir = try s.dir(true);
+        defer looks_dir.close();
+        try saveTo(looks, looks_dir);
     }
 };
 
@@ -593,8 +620,7 @@ test "a checkout loads and edits the model asset from a nested launch directory"
     defer tmp.cleanup();
     try tmp.dir.makePath(asset_dir);
     try tmp.dir.makePath("zig-out/bin");
-    try tmp.dir.writeFile(.{ .sub_path = "build.zig.zon", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "src/wardrobe.zig", .data = "" });
+    for (project_markers) |marker| try tmp.dir.writeFile(.{ .sub_path = marker, .data = "" });
     const bundled = @embedFile("assets/looks.json");
     try tmp.dir.writeFile(.{ .sub_path = asset_file, .data = bundled });
     const bin = try tmp.dir.realpathAlloc(std.testing.allocator, "zig-out/bin");
@@ -605,7 +631,7 @@ test "a checkout loads and edits the model asset from a nested launch directory"
     try std.testing.expectEqual(try parseLooks(bundled), looks);
     looks.generators.tree.seed_variation +%= 1;
     try store.save(looks);
-    const written = try tmp.dir.readFileAlloc(std.testing.allocator, asset_file, 256 * 1024);
+    const written = try tmp.dir.readFileAlloc(std.testing.allocator, asset_file, max_looks_bytes);
     defer std.testing.allocator.free(written);
     try std.testing.expectEqual(looks, try parseLooks(written));
 }

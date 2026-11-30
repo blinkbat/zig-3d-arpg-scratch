@@ -20,7 +20,7 @@ pub fn framing(model: wardrobe.Model) Framing {
         .tree => .{ .target_y = 1.8, .height = 5.3, .width = 7.3 },
         .snag => .{ .target_y = 1.8, .height = 4.8, .width = 5.8 },
         .grass => .{ .target_y = 0.23, .height = 1.0, .width = 1.9, .pitch = 0.32 },
-        .ruins => .{ .target_y = arena.ruins[0].top / 2, .height = 3.7, .width = 5.4, .pitch = 0.32 },
+        .ruins => .{ .target_y = arena.ruins[3].top / 2, .height = 4.8, .width = 8.8, .pitch = 0.27 },
         .brazier => .{ .target_y = 0.32, .height = 1.28, .width = 1.8, .pitch = 0.32 },
         .floor => .{ .target_y = 0, .height = 4.9, .width = 7.4, .pitch = 0.84 },
     };
@@ -153,7 +153,7 @@ pub const Viewer = struct {
                 .fallen => g.state = .dead,
             }
             g.stamina = sim.max_stamina;
-            g.updatePreview(input);
+            g.update(input);
             if (clip == .block or clip == .parry) g.foes[0].hp = 0;
             g.pos = preview_origin;
             viewer.ticks += 1;
@@ -338,8 +338,6 @@ test "viewer plays live game actions and advances cloth independently of render 
     try std.testing.expectEqual(preview_origin, b.game.pos);
     for (0..35) |_| b.advance(.heavy, sim.tick);
     try std.testing.expectEqual(.heavy, b.game.action);
-    try std.testing.expect(b.game.vision.observer == null);
-    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&b.game.vision.pixels), 0));
     b.reset(.idle);
     try std.testing.expectEqual(@as(f32, 0), b.game.motion.moving);
 }

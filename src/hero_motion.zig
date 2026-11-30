@@ -19,17 +19,22 @@ const Spring = struct {
     }
 };
 
-pub const Folds = [2][4]V;
+const fold_rows = 2;
+const fold_columns = 4;
+pub const Folds = [fold_rows][fold_columns]V;
 const Node = struct { side: Spring = .{}, trail: Spring = .{} };
+const lamp_side_rest: f32 = 0.12;
+const lamp_fore_rest: f32 = 0.20;
+pub const Reaction = enum { none, block, parry };
 pub const Motion = struct {
-    nodes: [2][4]Node = @splat(@splat(.{})),
+    nodes: [fold_rows][fold_columns]Node = @splat(@splat(.{})),
     speed: f32 = 0,
     guard: f32 = 0,
-    reaction: enum { none, block, parry } = .none,
+    reaction: Reaction = .none,
     reaction_age: f32 = 0,
     breath: f32 = 0,
-    lamp_side: Spring = .{ .value = 0.12 },
-    lamp_fore: Spring = .{ .value = 0.20 },
+    lamp_side: Spring = .{ .value = lamp_side_rest },
+    lamp_fore: Spring = .{ .value = lamp_fore_rest },
     gait: f32 = 0,
     moving: f32 = 0,
     forward: f32 = 1,
@@ -47,6 +52,11 @@ pub const Motion = struct {
 
     pub fn runLean(m: *const Motion) f32 {
         return 0.157 * m.run() * m.moving;
+    }
+
+    pub fn react(m: *Motion, reaction: Reaction) void {
+        m.reaction = reaction;
+        m.reaction_age = 0;
     }
 
     pub fn armSwing(m: *const Motion) f32 {
@@ -87,10 +97,10 @@ pub const Motion = struct {
             m.gait = @mod(m.gait + distance / stride, 1);
         }
         const step_sway = @sin(m.gait * std.math.tau) * m.moving;
-        m.lamp_side.step(std.math.clamp(0.12 - 0.045 * vx + 0.018 * turn + 0.28 * step_sway, -0.25, 0.64), 120, dt);
-        m.lamp_fore.step(std.math.clamp(0.20 - 0.025 * vz + 0.11 * step_sway + 0.67 * tumble, 0.04, 0.92), 96, dt);
+        m.lamp_side.step(std.math.clamp(lamp_side_rest - 0.045 * vx + 0.018 * turn + 0.28 * step_sway, -0.25, 0.64), 120, dt);
+        m.lamp_fore.step(std.math.clamp(lamp_fore_rest - 0.025 * vz + 0.11 * step_sway + 0.67 * tumble, 0.04, 0.92), 96, dt);
         // Shoulder pins carry the inner fold, which in turn pulls the freer hem.
-        for (0..2) |row| for (0..4) |col| {
+        for (&m.nodes, 0..) |*strip, row| for (strip, 0..) |*node, col| {
             const j: f32 = @floatFromInt(col);
             const weight: f32 = if (row == 0) 0.35 else 1;
             const parent = if (row == 0) Node{} else m.nodes[0][col];
@@ -98,8 +108,8 @@ pub const Motion = struct {
             const side = weight * (-vx * 0.050 + turn * 0.024 + sail) + 0.55 * parent.side.value;
             const trail = weight * (@max(0, vz) * 0.092 + @abs(turn) * 0.009 + tumble * 0.34 + 0.026 + sail) + 0.55 * parent.trail.value;
             const k: f32 = if (row == 0) 175 else 69 - j * 4;
-            m.nodes[row][col].side.step(std.math.clamp(side, -0.40, 0.40), k, dt);
-            m.nodes[row][col].trail.step(std.math.clamp(trail, 0, 0.72), k, dt);
+            node.side.step(std.math.clamp(side, -0.40, 0.40), k, dt);
+            node.trail.step(std.math.clamp(trail, 0, 0.72), k, dt);
         };
     }
 

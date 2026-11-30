@@ -24,6 +24,7 @@ void main() {
     if (part == bloatEyePart) color = pigment;
     if (part == mossPart) color = courtMoss(surface.xz) * shade;
     else if (part >= 0) color = dyedMaterial(color, materialCoords(part, band, paperUV, surface, normal), part, bandLocal(paperUV, band));
+    if (part == stonePart) color = weatheredStone(color,surface,normal);
     if (band == steelBand) color = polishedSteel(pigment, paperUV, normal, viewDir, keyLight, vec3(1), vec3(0.85, 0.92, 1.0), delta);
     if (part == sacPart) color += sacSheen(normal, normalize(viewDir), normalize(keyLight), vec3(0.97, 0.89, 0.98));
     finalColor = vec4(color, opacity);

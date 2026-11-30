@@ -33,10 +33,14 @@ const styles = std.EnumArray(Kind, Style).init(.{
 
 pub fn fluidKind(fluid: Stain.Fluid) Kind {
     return switch (fluid) {
-        .blood => .blood,
-        .goo => .goo,
-        .ichor => .ichor,
+        inline else => |f| @field(Kind, @tagName(f)),
     };
+}
+
+comptime {
+    for (std.enums.values(Stain.Fluid)) |fluid| {
+        if (styles.get(fluidKind(fluid)).fluid != fluid) @compileError("fluid particle does not stain its own fluid");
+    }
 }
 
 pub const Particle = struct {
