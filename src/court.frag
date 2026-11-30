@@ -9,18 +9,15 @@ uniform vec3 directColor;
 uniform vec3 ambientColor;
 uniform vec3 fogColor;
 uniform vec3 lantern;
-#if BRAZIER_COUNT > 0
-uniform vec3 braziers[BRAZIER_COUNT];
-#endif
 uniform vec3 eye;
 uniform vec4 viewSource;
-uniform vec2 lanternClip;
 uniform sampler2D visionMask;
-uniform float visionSpan;
 uniform vec3 sightCircle;
 uniform bool terrainPass;
-uniform bool solidWarden;
+uniform bool solidFoe;
 uniform vec4 cutaway;
+uniform bool silhouette;
+uniform bool premultiply;
 out vec4 finalColor;
 
 // Evaluate the same segment/box overlap as arena.SightLine at the floor pixel.
@@ -30,14 +27,14 @@ float groundTransmission(vec2 origin, vec2 at) {
     if (radius < 0.0001) return 1.0;
     vec2 mid = origin + halfRay;
     float blocked = 0.0;
-    for (int i = 0; i < sightBoxes.length(); ++i) {
-        vec2 offset = mid - sightBoxes[i].xy;
-        vec2 extent = sightBoxes[i].zw;
+    for (int i = 0; i < groundBlockCount; ++i) {
+        vec2 offset = mid - stoneFootprints[i].xy;
+        vec2 extent = stoneFootprints[i].zw;
         vec2 gap = abs(offset) - abs(halfRay) - extent;
         float crossGap = (abs(halfRay.y * offset.x - halfRay.x * offset.y)
                         - dot(extent, abs(halfRay.yx))) / radius;
         float depth = -max(max(gap.x, gap.y), crossGap);
-        blocked = max(blocked, depth / min(groundFeather, 0.65 * min(extent.x, extent.y)));
+        blocked = max(blocked, depth / min(groundFeather, min(featherCap, featherRatio * min(extent.x, extent.y))));
     }
     return 1.0 - smoothstep(0.0, 1.0, blocked);
 }
@@ -46,7 +43,7 @@ float sightPower(float d, float reach) {
     return smoothstep(0.0, falloffFraction * reach, reach - d);
 }
 
-float floorSight(vec2 at) {
+float sightRange(vec2 at, bool testFireObstacles) {
     float d = distance(at, sightCircle.xy);
     float power = sightPower(d, sightCircle.z);
 #if BRAZIER_COUNT > 0
@@ -54,11 +51,15 @@ float floorSight(vec2 at) {
         for (int i = 0; i < BRAZIER_COUNT; ++i) {
             vec2 fire = braziers[i].xz;
             float lamp = sightPower(d, dayReach) * sightPower(distance(at, fire), fireReach);
-            if (lamp > power) power = max(power, lamp * groundTransmission(fire, at));
+            if (lamp > power) power = max(power, lamp * (testFireObstacles ? groundTransmission(fire, at) : 1.0));
         }
     }
 #endif
-    return power * groundTransmission(sightCircle.xy, at);
+    return power;
+}
+
+float floorSight(vec2 at) {
+    return sightRange(at, true) * groundTransmission(sightCircle.xy, at);
 }
 
 float sunlightVisibility(float cosine, vec3 p, vec3 dx, vec3 dy) {
@@ -155,11 +156,10 @@ float lanternVisibility(vec3 direction, vec3 normal, float cosine) {
 vec3 firelight(vec3 source, vec3 n, float power, bool shadowed) {
     vec3 delta = source - position;
     float d2 = dot(delta,delta);
-    const float range = 7.5;
-    if (d2 >= range*range) return vec3(0);
+    if (d2 >= fireRange*fireRange) return vec3(0);
     float incidence = max(dot(n, delta * inversesqrt(max(d2, 0.001))), 0.0);
     if (incidence == 0.0) return vec3(0);
-    float cutoff = max(1.0 - d2/(range*range), 0.0);
+    float cutoff = max(1.0 - d2/(fireRange*fireRange), 0.0);
     float strength = power * cutoff*cutoff / (0.40 + d2);
     float visibility = shadowed ? lanternVisibility(-delta, n, incidence) : 1.0;
     return vec3(1.0, 0.42, 0.115) * incidence * strength * visibility;
@@ -167,42 +167,79 @@ vec3 firelight(vec3 source, vec3 n, float power, bool shadowed) {
 
 in vec2 paperUV;
 uniform sampler2D texture0;
-void main() {
+
+// Trace from the floor toward this plant. The highest stone hit is the surface
+// behind the foliage on screen. Sample it at the same inset as art.gateBlock.
+bool plantFogPoint(vec3 leaf, vec3 towardEye, out vec2 fogAt) {
+    vec2 slope = towardEye.xz / max(towardEye.y, 0.0001);
+    vec2 floorAt = leaf.xz - slope * (leaf.y - floorY);
+    fogAt = floorAt;
+    float nearest = floorY;
+    vec2 invSlope = 1.0 / vec2(abs(slope.x) < 0.00001 ? 1.0 : slope.x,
+                              abs(slope.y) < 0.00001 ? 1.0 : slope.y);
+    for (int i = 0; i < stoneTops.length(); ++i) {
+        bool beam = i == groundBlockCount;
+        vec4 box = stoneFootprints[i];
+        float low = max(nearest, beam ? lintelBottom : floorY);
+        float high = min(leaf.y, stoneTops[i]);
+        vec2 mid = floorAt + slope * (0.5 * (low + high) - floorY);
+        if (high <= low || any(greaterThan(abs(mid - box.xy), box.zw + abs(slope) * (0.5 * (high-low))))) continue;
+        vec2 a = (box.xy - box.zw - floorAt) * invSlope + floorY;
+        vec2 b = (box.xy + box.zw - floorAt) * invSlope + floorY;
+        if (abs(slope.x) >= 0.00001) { low = max(low, min(a.x,b.x)); high = min(high, max(a.x,b.x)); }
+        if (abs(slope.y) >= 0.00001) { low = max(low, min(a.y,b.y)); high = min(high, max(a.y,b.y)); }
+        if (high <= low) continue;
+        nearest = high;
+        vec2 hit = floorAt + slope * (high - floorY);
+        fogAt = box.xy + (hit - box.xy) * max(vec2(0), 1.0 - visionCell / box.zw);
+    }
+    return nearest > floorY;
+}
+
+void shade() {
+    if (silhouette) {
+        finalColor = vec4(0.62, 0.55, 0.72, 0.55);
+        return;
+    }
     vec3 n = normalize(cross(dFdx(position), dFdy(position)));
     // Evaluate quad derivatives before visibility and material branches.
     vec3 shadow = shadowClip.xyz / shadowClip.w * 0.5 + 0.5;
     vec3 shadowDx = dFdx(shadow), shadowDy = dFdy(shadow);
     int band = materialBand(paperUV);
-    vec2 grain = (band >= propBandStart ? vec2(0.0) : paperUV) * paperScale;
+    vec2 grain = grainUV(paperUV, band) * paperScale;
     vec2 grainDx = dFdx(grain), grainDy = dFdy(grain);
     bool stone = terrainPass && paperUV.x < 0.0;
     int taggedPart = bandPart(band);
-    bool plant = terrainPass && taggedPart >= firstPlant && taggedPart <= lastPlant;
+    bool plant = terrainPass && taggedPart >= 0 && partTraits[taggedPart].plant;
     vec2 fogAt = position.xz;
-    if (plant) {
-        // A raised canopy covers a different floor point in the tilted camera.
-        vec3 towardEye = viewSource.xyz - position * viewSource.w;
-        fogAt -= towardEye.xz * ((position.y - floorY) / max(towardEye.y, 0.0001));
-    }
+    bool overStone = false;
+    if (plant) overStone = plantFogPoint(position, viewSource.xyz - position * viewSource.w, fogAt);
     vec2 mapUV = stone ? vec2(1.0 + paperUV.x, paperUV.y) : fogAt / visionSpan + 0.5;
     vec4 coverage = texture(visionMask, mapUV);
-    if (!solidWarden && (any(lessThan(mapUV, vec2(0))) || any(greaterThan(mapUV, vec2(1))))) discard;
+    if (!solidFoe && (any(lessThan(mapUV, vec2(0))) || any(greaterThan(mapUV, vec2(1))))) discard;
     bool ground = terrainPass && n.y > 0.99 && abs(position.y - floorY) < 0.001;
-    if (terrainPass && cutaway.w > 0.0 && position.y > floorY + 0.8) {
-        // Open a dithered window through anything standing between the eye and the hero.
+    if (plant && cutaway.w > 0.0 && position.y > floorY + 0.8) {
+        // Open a dithered window through foliage between the eye and the hero.
         vec3 toEye = normalize(viewSource.xyz - cutaway.xyz * viewSource.w);
         vec3 rel = position - cutaway.xyz;
         float along = dot(rel, toEye);
         float edge = smoothstep(0.65 * cutaway.w, cutaway.w, length(rel - toEye * along));
-        float dither = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
-        if (along > 0.35 && edge < dither) discard;
+        if (along > 0.35 && edge < screenDither(gl_FragCoord.xy)) discard;
     }
-    bool floorFog = ground || plant;
-    vec2 filtered = solidWarden ? vec2(1.0) : (floorFog ? coverage.rg : coverage.ba);
+    bool floorFog = ground || (plant && !overStone);
+    vec2 filtered = solidFoe ? vec2(1.0) : (floorFog ? coverage.rg : coverage.ba);
     if (floorFog && filtered.g > 0.0 && filtered.g < 1.0) {
         float live = floorSight(fogAt);
         // Where exploration and current sight coincide, both follow the exact edge.
         filtered = vec2(filtered.r == filtered.g ? live : max(live, filtered.r), live);
+    }
+    if (plant && !overStone && filtered.g < 1.0) {
+        // A wall also hides a wedge of floor beyond its footprint. A branch
+        // on the visible side can project into that wedge from above.
+        float physical = texture(visionMask, position.xz / visionSpan + 0.5).a;
+        float branchSight = min(physical, sightRange(fogAt, false));
+        if (branchSight > filtered.g && floorSight(fogAt) < branchSight)
+            filtered = max(filtered, vec2(branchSight));
     }
     if ((!ground && filtered.r <= 0.001) || (!terrainPass && filtered.g <= 0.001)) discard;
     // Unexplored floor carries only the local fog color. Marks and objects require sight or memory.
@@ -216,7 +253,8 @@ void main() {
     float sight = filtered.g;
     vec3 base = ground ? courtMoss(position.xz) : pigment.rgb;
     int part = stone ? stonePart : (ground ? -1 : taggedPart);
-    if (part >= 0) base = dyedMaterial(base, materialCoords(part, band, paperUV, position, n), part, paperUV - vec2(float(band * bandStride), 0));
+    if (part == sacPart && !gl_FrontFacing) discard;
+    if (part >= 0) base = dyedMaterial(base, materialCoords(part, band, paperUV, position, n), part, bandLocal(paperUV, band));
     vec3 memory = murk + base * (vec3(43,47,78) / 255.0) * (0.77 + 0.23 * n.y);
     if (sight == 0.0) {
         finalColor = vec4(mix(murk, memory, known), pigment.a);
@@ -243,6 +281,13 @@ void main() {
         float excess = max(peak - 0.58, 0.0);
         if (excess > 0.0) linear *= (0.58 + excess/(1.0 + excess/0.42)) / peak;
         lit = pow(linear, vec3(1.0/2.2));
+        if (part == sacPart) {
+            vec3 view = normalize(viewSource.xyz - position * viewSource.w);
+            lit += sacSheen(n, view, lightDirection, directColor * visibility);
+            vec3 lamp = lantern - position;
+            lit += sacSheen(n, view, normalize(lamp), vec3(1.0, 0.80, 0.58)) * max(0.0, 1.0 - length(lamp) / 4.6);
+        }
+        if (part == bloatEyePart) lit = max(lit, base);
         float hot = smoothstep(0.84, 0.98, pigment.r) * smoothstep(0.18, 0.45, pigment.g-pigment.b);
         lit = mix(lit, max(lit, pigment.rgb), hot);
     }
@@ -251,4 +296,9 @@ void main() {
     vec3 live = mix(fogColor, lit, exp(-density));
     finalColor = terrainPass ? vec4(mix(murk, mix(memory, live, sight), known), pigment.a)
                              : vec4(live, pigment.a * sight);
+}
+
+void main() {
+    shade();
+    if (premultiply) finalColor.rgb *= finalColor.a;
 }

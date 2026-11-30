@@ -5,7 +5,39 @@ const V = rl.Vector3;
 const v = V.init;
 const zero = v(0, 0, 0);
 
-pub const Kind = enum { blood, spark, dust, ember, heal };
+pub const Kind = enum { blood, spark, dust, ember, heal, goo, spore, bubble, ichor };
+
+const Range = [2]f32;
+const Style = struct {
+    life: Range = .{ 0.35, 0.68 },
+    height: Range = .{ 0.48, 0.98 },
+    size: Range = .{ 0.05, 0.115 },
+    gravity: f32,
+    // Drifting motes shed their launch speed quickly.
+    drifts: bool = false,
+    rise_cap: ?f32 = null,
+    fluid: ?Stain.Fluid = null,
+};
+
+const styles = std.EnumArray(Kind, Style).init(.{
+    .blood = .{ .size = .{ 0.03, 0.06 }, .gravity = 14, .fluid = .blood },
+    .spark = .{ .size = .{ 0.035, 0.085 }, .gravity = 14 },
+    .dust = .{ .life = .{ 0.14, 0.31 }, .height = .{ 0.04, 0.16 }, .gravity = 7 },
+    .ember = .{ .gravity = 2 },
+    .heal = .{ .gravity = 2 },
+    .goo = .{ .life = .{ 0.5, 0.9 }, .size = .{ 0.04, 0.085 }, .gravity = 11, .fluid = .goo },
+    .spore = .{ .life = .{ 1.4, 2.6 }, .height = .{ 0.3, 0.75 }, .size = .{ 0.018, 0.034 }, .gravity = -0.35, .drifts = true, .rise_cap = 0.45 },
+    .bubble = .{ .life = .{ 0.6, 1.0 }, .height = .{ 0.3, 1.2 }, .size = .{ 0.03, 0.055 }, .gravity = -1.6, .drifts = true },
+    .ichor = .{ .gravity = 11, .fluid = .ichor },
+});
+
+pub fn fluidKind(fluid: Stain.Fluid) Kind {
+    return switch (fluid) {
+        .blood => .blood,
+        .goo => .goo,
+        .ichor => .ichor,
+    };
+}
 
 pub const Particle = struct {
     pos: V = zero,
@@ -36,7 +68,9 @@ test "the floor catches particles above solid ground and lets off-edge sparks an
 }
 
 pub const Stain = struct {
-    const lifetime: f32 = 15;
+    pub const lifetime: f32 = 15;
+    pub const Fluid = enum { blood, goo, ichor };
+    fluid: Fluid = .blood,
     life: f32 = 0,
     pos: V = zero,
     size: f32 = 0,
@@ -45,8 +79,7 @@ pub const Stain = struct {
     shade: f32 = 0,
 
     pub fn opacity(s: Stain) f32 {
-        const t = s.life / lifetime;
-        return 0.72 * t * t * (3 - 2 * t);
+        return 0.72 * arena.ease(s.life / lifetime, 0, 1);
     }
 };
 
@@ -61,21 +94,29 @@ pub const Effects = struct {
         return lo + (hi - lo) * e.prng.random().float(f32);
     }
 
+    // Mostly small beads with the odd fat glob, each shaken loose at its own speed.
+    pub fn drip(e: *Effects, pos: V, height: f32) void {
+        const swell = e.between(0, 1);
+        e.particles[e.next_particle] = .{
+            .kind = .ichor, .pos = v(pos.x + e.between(-0.16, 0.16), pos.y + height - e.between(0, 0.08), pos.z + e.between(-0.16, 0.16)),
+            .velocity = v(e.between(-0.12, 0.12), -e.between(0.02, 0.45), e.between(-0.12, 0.12)),
+            .size = 0.018 + 0.06 * swell * swell * swell, .life = 1.3, .max_life = 1.3,
+        };
+        e.next_particle = (e.next_particle + 1) % e.particles.len;
+    }
+
     pub fn burst(e: *Effects, kind: Kind, origin: V, direction: V, count: usize, power: f32) void {
-        const airborne = kind != .dust;
+        const style = styles.get(kind);
         for (0..count) |_| {
             const angle = e.between(0, std.math.tau);
             const spread = e.between(0.3, 2.3) * power;
             const forward = e.between(0.4, 3.3) * power;
-            const duration = if (kind == .dust) e.between(0.14, 0.31) else e.between(0.35, 0.68);
+            const duration = e.between(style.life[0], style.life[1]);
+            const height = e.between(style.height[0], style.height[1]);
             e.particles[e.next_particle] = .{
-                .pos = v(origin.x + e.between(-0.08, 0.08), origin.y + (if (airborne) e.between(0.48, 0.98) else e.between(0.04, 0.16)), origin.z + e.between(-0.08, 0.08)),
+                .pos = v(origin.x + e.between(-0.08, 0.08), origin.y + height, origin.z + e.between(-0.08, 0.08)),
                 .velocity = v(@sin(angle) * spread + direction.x * forward, e.between(0.8, 3.5) * power, @cos(angle) * spread + direction.z * forward),
-                .size = switch (kind) {
-                    .blood => e.between(0.03, 0.06),
-                    .spark => e.between(0.035, 0.085),
-                    else => e.between(0.05, 0.115),
-                },
+                .size = e.between(style.size[0], style.size[1]),
                 .life = duration,
                 .max_life = duration,
                 .kind = kind,
@@ -84,11 +125,12 @@ pub const Effects = struct {
         }
     }
 
-    pub fn stain(e: *Effects, pos: V, direction: V, size: f32) void {
+    pub fn stain(e: *Effects, pos: V, direction: V, size: f32, fluid: Stain.Fluid) void {
         const clearance = arena.floorClearance(pos);
         if (clearance <= 0) return;
         const stretch = e.between(1.1, 2.0);
         e.stains[e.next_stain] = .{
+            .fluid = fluid,
             .life = Stain.lifetime,
             .pos = v(pos.x, arena.floor_y + 0.004, pos.z),
             .size = @min(size, clearance / stretch),
@@ -104,12 +146,14 @@ pub const Effects = struct {
         for (&e.particles) |*p| {
             if (p.life <= 0) continue;
             p.life = @max(0, p.life - dt);
-            const gravity: f32 = switch (p.kind) {
-                .blood, .spark => 14,
-                .dust => 7,
-                .heal, .ember => 2,
-            };
-            p.velocity.y -= gravity * dt;
+            const style = styles.get(p.kind);
+            p.velocity.y -= style.gravity * dt;
+            if (style.drifts) {
+                const keep = 1 / (1 + 3.5 * dt);
+                p.velocity.x *= keep;
+                p.velocity.z *= keep;
+                if (style.rise_cap) |cap| p.velocity.y = @min(p.velocity.y, cap);
+            }
             const old = p.pos;
             p.pos.x += p.velocity.x * dt;
             p.pos.y += p.velocity.y * dt;
@@ -120,8 +164,8 @@ pub const Effects = struct {
             if (arena.floorClearance(contact) < 0) continue;
             p.pos = contact;
             p.pos.y = arena.floor_y;
-            if (p.kind == .blood) {
-                e.stain(p.pos, p.velocity, p.size);
+            if (style.fluid) |fluid| {
+                e.stain(p.pos, p.velocity, p.size, fluid);
                 p.life = 0;
             } else if (p.kind == .spark and !p.bounced) {
                 p.bounced = true;
@@ -135,14 +179,14 @@ pub const Effects = struct {
 
 test "floor stains fade gradually and reused slots start fresh" {
     var e = Effects{};
-    e.stain(zero, v(1, 0, 0), 0.06);
+    e.stain(zero, v(1, 0, 0), 0.06, .blood);
     const initial = e.stains[0].opacity();
     try std.testing.expect(initial > 0);
     e.update(Stain.lifetime / 2);
     try std.testing.expectApproxEqAbs(initial / 2, e.stains[0].opacity(), 0.0001);
     e.update(Stain.lifetime);
     try std.testing.expectEqual(@as(f32, 0), e.stains[0].opacity());
-    for (0..e.stains.len) |_| e.stain(zero, v(1, 0, 0), 0.06);
+    for (0..e.stains.len) |_| e.stain(zero, v(1, 0, 0), 0.06, .blood);
     try std.testing.expectEqual(initial, e.stains[0].opacity());
 }
 

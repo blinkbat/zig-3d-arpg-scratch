@@ -6,9 +6,11 @@ uniform mat4 mvp;
 out vec3 surface;
 out vec2 paperUV;
 out vec3 pigment;
+out float opacity;
 void main() {
     surface = vertexPosition;
     paperUV = vertexTexCoord;
     pigment = vertexColor.rgb;
+    opacity = vertexColor.a;
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }

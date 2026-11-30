@@ -57,10 +57,7 @@ pub fn blend(a: Stroke, b: Stroke, u: f32) Stroke {
     return heroPose(rl.math.vector3Lerp(a.grip(), b.grip(), u), std.math.lerp(a.yaw, b.yaw, u), std.math.lerp(a.pitch, b.pitch, u), std.math.lerp(a.roll, b.roll, u));
 }
 
-pub fn ease(t: f32, lo: f32, hi: f32) f32 {
-    const u = std.math.clamp((t - lo) / (hi - lo), 0, 1);
-    return u * u * (3 - 2 * u);
-}
+pub const ease = arena.ease;
 
 const rad = std.math.degreesToRadians;
 const mul = rl.math.matrixMultiply;

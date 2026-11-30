@@ -22,7 +22,7 @@ void readLayer(int i, sampler2D layerColor, sampler2D layerDepth) {
         layers[j] = layers[j-1];
         j--;
     }
-    layers[j] = Sample(vec4(surface.rgb, opacity[i]), depth);
+    layers[j] = Sample(vec4(surface.rgb / surface.a, opacity[i] * surface.a), depth);
     count++;
 }
 

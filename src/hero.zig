@@ -5,6 +5,7 @@ const v = V.init;
 const gl = rl.gl;
 
 const wardrobe = @import("wardrobe.zig");
+const paper = @import("paper.zig");
 
 const ink = 0x443838;
 const plum = wardrobe.Part.coat.pigment();
@@ -23,9 +24,9 @@ fn difference(a: V, b: V) V {
     return v(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 
-fn along(a: V, dir: V, length: f32) V {
-    return v(a.x + dir.x * length, a.y + dir.y * length, a.z + dir.z * length);
-}
+const along = paper.along;
+const ring = paper.ring;
+const section = paper.section;
 
 const sim = @import("game.zig");
 const melee = @import("melee.zig");
@@ -242,6 +243,7 @@ pub fn rollPitch(t: f32) f32 {
 const Paper = struct {
     rig: *const Rig,
     flash: bool,
+    sink: paper.Sink = .immediate,
     upper: bool = false,
     on_head: bool = false,
     on_lamp: bool = false,
@@ -254,50 +256,31 @@ const Paper = struct {
     }
 
     fn vertex(p: Paper, a: V) void {
-        if (p.band == wardrobe.steel_band) {
+        const t = if (p.band == wardrobe.steel_band) blk: {
             const local = difference(a, p.rig.grip);
-            gl.rlTexCoord2f(wardrobe.steel_band * wardrobe.band_stride + rl.math.vector3DotProduct(local, p.rig.edge), rl.math.vector3DotProduct(local, p.rig.axis));
-        } else {
-            const offset: f32 = @floatFromInt(p.band * wardrobe.band_stride);
-            gl.rlTexCoord2f(offset + a.x * 1.15 + a.z * 0.63, a.y * 1.15 - a.z * 0.89);
-        }
+            break :blk rl.Vector2.init(wardrobe.steel_band * wardrobe.band_stride + rl.math.vector3DotProduct(local, p.rig.edge), rl.math.vector3DotProduct(local, p.rig.axis));
+        } else paper.uv(p.band, a);
         const local = if (p.on_head) p.rig.headLocal(a) else a;
-        const b = p.rig.point(if (p.on_lamp) p.rig.lampLocal(a) else if (p.upper) p.rig.torso(local) else a);
-        gl.rlVertex3f(b.x, b.y, b.z);
+        p.sink.vertex(t, p.rig.point(if (p.on_lamp) p.rig.lampLocal(a) else if (p.upper) p.rig.torso(local) else a));
     }
 
-    fn tri(p: Paper, a: V, b: V, c: V, color: u24) void {
-        const shade = if (p.flash) @as(u24, 0xffc39e) else color;
-        gl.rlColor4ub(@truncate(shade >> 16), @truncate(shade >> 8), @truncate(shade), 255);
+    pub fn tri(p: Paper, a: V, b: V, c: V, color: u24) void {
+        p.sink.color(if (p.flash) paper.flash_color else color);
         p.vertex(a);
         p.vertex(b);
         p.vertex(c);
     }
 
-    fn quad(p: Paper, a: V, b: V, c: V, d: V, color: u24) void {
-        p.tri(a, b, c, color);
-        p.tri(a, c, d, color);
-    }
-
-    fn join(p: Paper, a: []const V, b: []const V, color: u24) void {
-        for (a, 0..) |point, i| {
-            const j = (i + 1) % a.len;
-            p.quad(point, a[j], b[j], b[i], color);
-        }
-    }
-
-    fn fan(p: Paper, center: V, edge: []const V, color: u24) void {
-        for (edge, 0..) |a, i| p.tri(center, a, edge[(i + 1) % edge.len], color);
-    }
+    const quad = paper.quad;
+    const join = paper.join;
+    const fan = paper.fan;
 };
 
-fn ring(comptime n: usize, center: V, rx: f32, rz: f32) [n]V {
-    var result: [n]V = undefined;
-    inline for (0..n) |i| {
-        const theta = (@as(f32, @floatFromInt(i)) + 0.5) * std.math.tau / @as(f32, @floatFromInt(n));
-        result[i] = v(center.x + rx * @cos(theta), center.y, center.z + rz * @sin(theta));
-    }
-    return result;
+// Edge 2–3 runs across the front of the brim on the shield-hand side.
+fn brimWithNotch(edge: [8]V, tip: V) [11]V {
+    const a = edge[2];
+    const span = difference(edge[3], a);
+    return edge[0..3].* ++ [_]V{ along(a, span, 0.31), tip, along(a, span, 0.63) } ++ edge[3..].*;
 }
 
 fn hat(p: anytype, color: u24) void {
@@ -308,10 +291,16 @@ fn hat(p: anytype, color: u24) void {
         top.y += 0.056 * top.x - 0.10 * top.z + 0.052 * top.x * top.x;
         bottom.y = top.y - 0.026;
     }
-    p.fan(v(0, 1.555, 0), &under, 0x68566d);
-    p.join(&under, &outer, ink);
     const foot = ring(8, v(-0.01, 1.60, 0.005), 0.276, 0.234);
-    p.join(&outer, &foot, color);
+    const rim_mid = rl.math.vector3Lerp(outer[2], outer[3], 0.50);
+    const foot_mid = rl.math.vector3Lerp(foot[2], foot[3], 0.50);
+    const tip = rl.math.vector3Lerp(rim_mid, foot_mid, 0.49);
+    const rim = brimWithNotch(outer, tip);
+    const underside = brimWithNotch(under, v(tip.x, tip.y - 0.026, tip.z));
+    const inner_edge = brimWithNotch(foot, foot_mid);
+    p.fan(v(0, 1.555, 0), &underside, 0x68566d);
+    p.join(&underside, &rim, ink);
+    p.join(&rim, &inner_edge, color);
     const band = ring(8, v(-0.006, 1.627, 0.008), 0.27, 0.23);
     p.join(&foot, &band, 0x69576e);
     const shoulder = ring(8, v(0.013, 1.73, -0.003), 0.233, 0.198);
@@ -341,6 +330,33 @@ fn head(p: Paper) void {
     const mouth = v(0.002, 1.35, 0.238);
     p.tri(v(-0.071, 1.338, 0.222), mouth, v(0, 1.336, 0.239), ink);
     p.tri(mouth, v(0.062, 1.339, 0.225), v(0, 1.336, 0.239), ink);
+}
+
+fn patchedCapePanel(p: Paper, panel: [4]V, color: u24) void {
+    const lerp = rl.math.vector3Lerp;
+    // Coordinates run across the fold and down toward the hem.
+    const corners = [_][2]f32{ .{ 0.25, 0.43 }, .{ 0.68, 0.39 }, .{ 0.72, 0.66 }, .{ 0.29, 0.72 } };
+    var patch: [4]V = undefined;
+    var inset: [4]V = undefined;
+    for (&patch, corners) |*point, uv| {
+        point.* = lerp(lerp(panel[0], panel[1], uv[0]), lerp(panel[3], panel[2], uv[0]), uv[1]);
+    }
+    const center = lerp(lerp(patch[0], patch[2], 0.5), lerp(patch[1], patch[3], 0.5), 0.5);
+    for (&inset, patch) |*point, corner| point.* = lerp(corner, center, 0.12);
+    p.join(&panel, &patch, color);
+    for (patch, 0..) |a, i| {
+        const j = (i + 1) % patch.len;
+        var outer = a;
+        var inner = inset[i];
+        for ([_]f32{ 0.18, 0.34, 0.65, 0.81, 1 }, 0..) |t, segment| {
+            const next_outer = lerp(a, patch[j], t);
+            const next_inner = lerp(inset[i], inset[j], t);
+            p.quad(outer, next_outer, next_inner, inner, if (segment % 2 == 1) 0xd5c494 else 0x706e52);
+            outer = next_outer;
+            inner = next_inner;
+        }
+    }
+    p.quad(inset[0], inset[1], inset[2], inset[3], 0xb2a277);
 }
 
 fn clothes(body: Paper) void {
@@ -380,7 +396,9 @@ fn clothes(body: Paper) void {
     for (0..3) |i| {
         const col = if (i == 0) @as(u24, 0x81926a) else moss;
         p.quad(seam[i], seam[i + 1], fold[i + 1], fold[i], col);
-        p.quad(fold[i], fold[i + 1], hem[i + 1], hem[i], col);
+        if (i == 2) {
+            patchedCapePanel(p, .{ fold[i], fold[i + 1], hem[i + 1], hem[i] }, col);
+        } else p.quad(fold[i], fold[i + 1], hem[i + 1], hem[i], col);
     }
     p.tri(seam[0], fold[0], v(-0.19, 1.23, 0.135), moss);
     p.tri(seam[3], v(0.19, 1.23, 0.135), fold[3], moss);
@@ -419,25 +437,8 @@ fn boots(p: Paper) void {
     }
 }
 
-fn section(comptime n: usize, center: V, x: V, y: V, width: f32, depth: f32) [n]V {
-    var contour: [n]V = undefined;
-    inline for (0..n) |i| {
-        const a = (@as(f32, @floatFromInt(i)) + 0.5) * std.math.tau / @as(f32, @floatFromInt(n));
-        contour[i] = along(along(center, x, width * @cos(a)), y, depth * @sin(a));
-    }
-    return contour;
-}
-
 fn rod(p: Paper, a: V, b: V, radius: f32, color: u24) void {
-    const axis = rl.math.vector3Normalize(difference(b, a));
-    const ref = if (@abs(axis.y) < 0.85) v(0, 1, 0) else v(1, 0, 0);
-    const x = rl.math.vector3Normalize(rl.math.vector3CrossProduct(ref, axis));
-    const y = rl.math.vector3CrossProduct(axis, x);
-    const low = section(6, a, x, y, radius, radius);
-    const high = section(6, b, x, y, radius, radius);
-    p.join(&low, &high, color);
-    p.fan(a, &low, color);
-    p.fan(b, &high, color);
+    paper.rod(p, 6, a, b, radius, radius, color);
 }
 
 const Arm = struct {
@@ -626,14 +627,21 @@ pub fn loadPaper() !rl.Texture2D {
 }
 
 pub fn draw(rig: *const Rig, texture: u32, flash: bool) void {
-    const p = Paper{ .rig = rig, .flash = flash };
+    paper.begin(texture);
+    defer paper.end();
+    emit(.{ .rig = rig, .flash = flash });
+}
+
+pub fn build(rig: *const Rig, flash: bool, mesh: *paper.Mesh) !void {
+    mesh.clear();
+    emit(.{ .rig = rig, .flash = flash, .sink = .{ .record = mesh } });
+    try mesh.upload();
+}
+
+fn emit(p: Paper) void {
+    const rig = p.rig;
     const grip = rig.grip;
     const hand = rig.hand;
-    // Changing texture on a populated rlgl draw starts a new record in quad mode.
-    // Bind the paper to an empty triangle draw before emitting the mesh.
-    if (texture != gl.rlGetTextureIdDefault()) gl.rlDrawRenderBatchActive();
-    gl.rlBegin(gl.rl_triangles);
-    gl.rlSetTexture(texture);
     boots(p);
     var upper = p;
     upper.upper = true;
@@ -647,9 +655,6 @@ pub fn draw(rig: *const Rig, texture: u32, flash: bool) void {
     beltLantern(p);
     buckler(p, hand, shield);
     blade(p);
-    gl.rlTexCoord2f(0, 0);
-    gl.rlEnd();
-    gl.rlSetTexture(gl.rlGetTextureIdDefault());
 }
 
 test "hip lantern stays suspended at fixed length as the hero moves and guards" {

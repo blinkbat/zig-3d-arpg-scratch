@@ -31,25 +31,29 @@ const tiles = std.EnumArray(Pattern, [tile_side]*const [tile_side]u8).init(.{
 });
 
 pub const Model = enum {
-    hero, warden, tree, snag, grass, ruins, brazier, floor,
+    hero, pib, slime, bloat, tree, snag, grass, ruins, brazier, floor,
 
     pub fn name(m: Model) [:0]const u8 {
         return switch (m) {
-            .hero => "Hero", .warden => "Warden", .tree => "Tree", .snag => "Snag",
+            .bloat => "Caustic Bloat",
+            .hero => "Hero", .pib => "Pib", .slime => "Mold Slime", .tree => "Tree", .snag => "Snag",
             .grass => "Grass", .ruins => "Ruins", .brazier => "Brazier", .floor => "Floor tile",
         };
     }
 
     pub fn generator(m: Model) ?@import("generation.zig").Kind {
         return switch (m) {
-            .tree => .tree, .snag => .snag, .grass => .grass, else => null,
+            .tree => .tree, .snag => .snag, .grass => .grass,
+            .hero, .pib, .slime, .bloat, .ruins, .brazier, .floor => null,
         };
     }
 
     pub fn parts(m: Model) []const Part {
         return switch (m) {
+            .bloat => &.{ .sac, .tendrils, .bloat_eye },
             .hero => &.{ .hat, .coat, .cape },
-            .warden => &.{ .tunic, .helm, .boots },
+            .pib => &.{ .hide, .trousers },
+            .slime => &.{ .gel, .veins },
             .tree => &.{ .bark, .leaves },
             .snag => &.{.wood},
             .grass => &.{.blades},
@@ -61,24 +65,30 @@ pub const Model = enum {
 };
 
 pub const Part = enum {
-    hat, coat, cape, tunic, helm, boots, bark, leaves, wood, blades, stone, bowl, moss,
+    hat, coat, cape, hide, trousers, bark, leaves, wood, blades, stone, bowl, moss,
+    sac, tendrils, gel, veins, bloat_eye,
 
     pub fn name(p: Part) [:0]const u8 {
         return switch (p) {
-            .hat => "Hat", .coat => "Coat", .cape => "Cape", .tunic => "Tunic", .helm => "Helm", .boots => "Boots",
+            .bloat_eye => "Eye",
+            .sac => "Gas sac", .tendrils => "Tendrils", .gel => "Gel", .veins => "Veins",
+            .hat => "Hat", .coat => "Coat", .cape => "Cape",
+            .hide => "Hide", .trousers => "Trousers",
             .bark => "Bark", .leaves => "Leaves", .wood => "Wood", .blades => "Blades", .stone => "Stone",
             .bowl => "Bowl", .moss => "Moss",
         };
     }
 
     pub fn procedural(p: Part) bool {
-        return switch (p) { .bark, .leaves, .wood, .blades => true, else => false };
+        return part_models.get(p).generator() != null;
     }
 
     pub fn pigment(p: Part) u24 {
         return switch (p) {
+            .bloat_eye => 0xc9ffc2,
+            .sac => 0xa97098, .tendrils => 0x382037, .gel => 0x84d0b6, .veins => 0xc28cae,
             .hat => 0xb09ab8, .coat => 0x9a82a3, .cape => 0x91a273,
-            .tunic => 0x993e36, .helm => 0x797875, .boots => 0x393b39,
+            .hide => 0xe8899a, .trousers => 0x8e9bb0,
             .bark => 0x472e31, .leaves => 0x6ab86f, .wood => 0x655b55, .blades => 0x98b37f,
             .stone => 0x8b9286, .bowl => 0x505753, .moss => 0x474b3a,
         };
@@ -103,7 +113,6 @@ pub const Part = enum {
         return switch (p) {
             .hat, .coat, .cape => 23,
             .moss => 9,
-            .stone => 11,
             else => 11,
         };
     }
@@ -126,6 +135,20 @@ pub const Part = enum {
         }
         return m;
     }
+};
+
+const part_models = blk: {
+    var owners = std.EnumArray(Part, Model).initUndefined();
+    var assigned = std.EnumSet(Part).initEmpty();
+    for (std.enums.values(Model)) |model| {
+        for (model.parts()) |part| {
+            if (assigned.contains(part)) @compileError("editable part belongs to multiple models");
+            owners.set(part, model);
+            assigned.insert(part);
+        }
+    }
+    if (assigned.count() != std.meta.fields(Part).len) @compileError("editable part is missing its model");
+    break :blk owners;
 };
 
 pub const first_cloth_band: u8 = 1;
@@ -169,7 +192,18 @@ pub const shader_material_data = blk: {
         source = source ++ fmt("{d:.1}", .{part.density()}) ++ (if (i + 1 == part_count) ");\n" else ",");
     }
     source = source ++ fmt("const int stonePart = {d}, mossPart = {d};\n", .{ @intFromEnum(Part.stone), @intFromEnum(Part.moss) });
-    source = source ++ fmt("const int firstPlant = {d}, lastPlant = {d};\n", .{ @intFromEnum(Part.bark), @intFromEnum(Part.blades) });
+    source = source ++ fmt("const int sacPart = {d}, bloatEyePart = {d};\n", .{ @intFromEnum(Part.sac), @intFromEnum(Part.bloat_eye) });
+    source = source ++ "struct PartTraits { bool plant; bool localUV; bool paper; };\n" ++
+        "const PartTraits partTraits[partCount] = PartTraits[partCount](";
+    for (std.enums.values(Part), 0..) |part, i| {
+        const model = part_models.get(part);
+        const local_uv = switch (model) {
+            .bloat, .slime => true,
+            .hero, .pib => true,
+            .tree, .snag, .grass, .ruins, .brazier, .floor => false,
+        };
+        source = source ++ fmt("PartTraits({},{},{})", .{ part.procedural(), local_uv, model == .hero or model == .pib }) ++ (if (i + 1 == part_count) ");\n" else ",");
+    }
     const patterns = std.enums.values(Pattern);
     const rows = patterns.len * tile_side;
     source = source ++ fmt("const int clothRows[{d}] = int[{d}](", .{ rows, rows });
@@ -182,6 +216,8 @@ pub const shader_material_data = blk: {
     }
     break :blk source;
 };
+
+pub const material_glsl = shader_material_data ++ @embedFile("hero_material.glsl");
 
 pub const Slider = enum {
     hue, saturation, contrast, brightness, red, green, blue, smoothness, variance, size, hue_low, hue_high, value_low, value_high,
@@ -217,21 +253,28 @@ pub const Material = struct {
     pattern: Pattern = .ash,
     smoothness: u8 = 0,
     variance: u8 = 185,
-    size: u8 = 128,
+    size: u8 = neutral,
     red: u8,
     green: u8,
     blue: u8,
-    hue: u8 = 128,
-    saturation: u8 = 128,
-    contrast: u8 = 128,
-    brightness: u8 = 128,
-    hue_low: u8 = 128,
-    hue_high: u8 = 128,
-    value_low: u8 = 128,
-    value_high: u8 = 128,
+    hue: u8 = neutral,
+    saturation: u8 = neutral,
+    contrast: u8 = neutral,
+    brightness: u8 = neutral,
+    hue_low: u8 = neutral,
+    hue_high: u8 = neutral,
+    value_low: u8 = neutral,
+    value_high: u8 = neutral,
 
     fn fromPigment(c: u24) Material {
         return .{ .red = @truncate(c >> 16), .green = @truncate(c >> 8), .blue = @truncate(c) };
+    }
+
+    pub fn resetGrade(m: *Material) void {
+        m.hue = neutral;
+        m.saturation = neutral;
+        m.contrast = neutral;
+        m.brightness = neutral;
     }
 
     // Rotate around the RGB gray axis, then apply saturation, contrast and brightness.
@@ -342,12 +385,16 @@ pub const Uniforms = struct {
     dyes: i32,
     grades: i32,
     ranges: i32,
+    uploaded: ?Looks = null,
 
     pub fn init(shader: rl.Shader) Uniforms {
         return .{ .settings = rl.getShaderLocation(shader, "materialSettings[0]"), .dyes = rl.getShaderLocation(shader, "materialDyes[0]"), .grades = rl.getShaderLocation(shader, "gradeRows[0]"), .ranges = rl.getShaderLocation(shader, "variationRanges[0]") };
     }
 
-    pub fn apply(u: Uniforms, shader: rl.Shader, looks: Looks) void {
+    pub fn apply(u: *Uniforms, shader: rl.Shader, looks: Looks) void {
+        if (u.uploaded) |previous| {
+            if (std.meta.eql(previous, looks)) return;
+        }
         var settings: [part_count]rl.Vector4 = undefined;
         var dyes: [part_count]rl.Vector3 = undefined;
         var grades: [part_count][3]rl.Vector4 = undefined;
@@ -363,6 +410,7 @@ pub const Uniforms = struct {
         rl.setShaderValueV(shader, u.dyes, &dyes, .vec3, dyes.len);
         rl.setShaderValueV(shader, u.ranges, &ranges, .vec4, part_count);
         rl.setShaderValueV(shader, u.grades, &grades, .vec4, part_count * 3);
+        u.uploaded = looks;
     }
 };
 
@@ -370,14 +418,17 @@ pub fn unit(n: u8) f32 {
     return @as(f32, @floatFromInt(n)) / 255;
 }
 
+// The slider midpoint: no adjustment.
+pub const neutral: u8 = 128;
+
 fn signedUnit(n: u8) f32 {
-    return (@as(f32, @floatFromInt(n)) - 128) / (if (n >= 128) @as(f32, 127) else 128);
+    return (@as(f32, @floatFromInt(n)) - neutral) / (if (n >= neutral) @as(f32, 255 - neutral) else neutral);
 }
 
 const file_name = "looks.json";
 const allocator = std.heap.page_allocator;
 
-pub fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
+fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
     var file = try dir.atomicFile(file_name, .{});
     defer file.deinit();
     try std.json.stringify(looks, .{ .whitespace = .indent_2 }, file.file.writer());
@@ -385,7 +436,7 @@ pub fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
     try file.finish();
 }
 
-pub fn readFrom(dir: std.fs.Dir) !Looks {
+fn readFrom(dir: std.fs.Dir) !Looks {
     const data = dir.readFileAlloc(allocator, file_name, 256 * 1024) catch |err| switch (err) {
         error.FileNotFound => return readOutfit(dir),
         else => return err,
@@ -394,15 +445,49 @@ pub fn readFrom(dir: std.fs.Dir) !Looks {
     return parseLooks(data);
 }
 
-fn parseLooks(data: []const u8) !Looks {
-    const value = try std.json.parseFromSlice(Looks, allocator, data, .{ .ignore_unknown_fields = true });
+fn bundledLooks() !Looks {
+    const value = try std.json.parseFromSlice(Looks, allocator, @embedFile("assets/looks.json"), .{ .ignore_unknown_fields = true });
     defer value.deinit();
-    return value.value;
+    var looks = value.value;
+    normalizeRanges(&looks);
+    return looks;
+}
+
+fn parseLooks(data: []const u8) !Looks {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+    defer parsed.deinit();
+    var looks = try bundledLooks();
+    try applySavedFields(&looks, parsed.value);
+    normalizeRanges(&looks);
+    return looks;
+}
+
+// Older saves inherit newly introduced settings from the authored models.
+fn applySavedFields(target: anytype, value: std.json.Value) !void {
+    const T = @TypeOf(target.*);
+    if (@typeInfo(T) != .@"struct") {
+        target.* = try std.json.parseFromValueLeaky(T, allocator, value, .{});
+        return;
+    }
+    if (value != .object) return error.UnexpectedToken;
+    inline for (std.meta.fields(T)) |field| {
+        if (value.object.get(field.name)) |saved| {
+            try applySavedFields(&@field(target.*, field.name), saved);
+        } else if (field.default_value_ptr == null) return error.MissingField;
+    }
+}
+
+fn normalizeRanges(looks: *Looks) void {
+    for (std.enums.values(Part)) |part| {
+        const m = material(looks, part);
+        if (m.hue_low > m.hue_high) std.mem.swap(u8, &m.hue_low, &m.hue_high);
+        if (m.value_low > m.value_high) std.mem.swap(u8, &m.value_low, &m.value_high);
+    }
 }
 
 // The earlier editor saved only the hero's three garments to hero.json.
 fn readOutfit(dir: std.fs.Dir) !Looks {
-    const Finish = struct { smoothness: u8 = 0, variance: u8 = 185, size: u8 = 128, red: u8, green: u8, blue: u8 };
+    const Finish = struct { smoothness: u8 = 0, variance: u8 = 185, size: u8 = neutral, red: u8, green: u8, blue: u8 };
     const Outfit = struct {
         finishes: struct { hat: ?Finish = null, coat: ?Finish = null, cape: ?Finish = null } = .{},
         hat: ?Pattern = null,
@@ -413,7 +498,7 @@ fn readOutfit(dir: std.fs.Dir) !Looks {
     defer allocator.free(data);
     const value = try std.json.parseFromSlice(Outfit, allocator, data, .{ .ignore_unknown_fields = true });
     defer value.deinit();
-    var looks = Looks{};
+    var looks = try bundledLooks();
     inline for (.{ "hat", "coat", "cape" }) |garment| {
         const m = &@field(looks, garment);
         if (@field(value.value, garment)) |pattern| m.pattern = pattern;
@@ -434,10 +519,10 @@ fn directory(create: bool) !std.fs.Dir {
 const asset_dir = "src/assets";
 const asset_file = asset_dir ++ "/" ++ file_name;
 
-fn findProject(start: []const u8) !?std.fs.Dir {
+fn findProject(start: []const u8) ?std.fs.Dir {
     var path = start;
     while (true) {
-        var dir = try std.fs.openDirAbsolute(path, .{});
+        var dir = std.fs.openDirAbsolute(path, .{}) catch return null;
         if (dir.access("build.zig.zon", .{})) |_| {
             if (dir.access("src/wardrobe.zig", .{})) |_| return dir else |_| {}
         } else |_| {}
@@ -448,44 +533,37 @@ fn findProject(start: []const u8) !?std.fs.Dir {
 
 pub const Store = struct {
     root: ?std.fs.Dir,
-    publisher: @import("model_publish.zig").Publisher = .{},
 
     pub fn init() !Store {
         const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
         defer allocator.free(cwd);
-        if (try findProject(cwd)) |root| return .{ .root = root };
+        if (findProject(cwd)) |root| return .{ .root = root };
         const exe_dir = try std.fs.selfExeDirPathAlloc(allocator);
         defer allocator.free(exe_dir);
-        return .{ .root = try findProject(exe_dir) };
+        return .{ .root = findProject(exe_dir) };
     }
 
     pub fn deinit(s: *Store) void {
-        s.publisher.finish();
         if (s.root) |*root| root.close();
     }
 
     pub fn load(s: *const Store) !Looks {
-        const bundled = @embedFile("assets/looks.json");
-        if (s.root) |root| {
-            var assets = try root.openDir(asset_dir, .{});
-            defer assets.close();
-            return readFrom(assets) catch |err| switch (err) {
-                error.FileNotFound => parseLooks(bundled),
-                else => err,
-            };
-        }
-        var dir = directory(false) catch return parseLooks(bundled);
+        var dir = if (s.root) |root| try root.openDir(asset_dir, .{}) else directory(false) catch |err| switch (err) {
+            error.FileNotFound => return bundledLooks(),
+            else => return err,
+        };
         defer dir.close();
-        return readFrom(dir) catch parseLooks(bundled);
+        return readFrom(dir) catch |err| {
+            if (err != error.FileNotFound) std.log.warn("unreadable {s} ({s}); using the bundled models", .{ file_name, @errorName(err) });
+            return bundledLooks();
+        };
     }
 
-    pub fn save(s: *Store, looks: Looks) !void {
+    pub fn save(s: *const Store, looks: Looks) !void {
         if (s.root) |root| {
             var assets = try root.openDir(asset_dir, .{});
             defer assets.close();
             try saveTo(looks, assets);
-            root.access(".git", .{}) catch return;
-            s.publisher.request(root);
         } else {
             var dir = try directory(true);
             defer dir.close();
@@ -501,7 +579,11 @@ test "look parsing checks the entire JSON document" {
     try tmp.dir.writeFile(.{ .sub_path = file_name, .data = padded });
     const parsed = try readFrom(tmp.dir);
     try std.testing.expectEqual(Pattern.brick, parsed.leaves.pattern);
-    try std.testing.expectEqual((Looks{}).cape, parsed.cape);
+    const bundled = try bundledLooks();
+    try std.testing.expectEqual(bundled.cape, parsed.cape);
+    try std.testing.expectEqual(bundled.trousers, parsed.trousers);
+    try std.testing.expectEqual(bundled.leaves.smoothness, parsed.leaves.smoothness);
+    try std.testing.expectEqual(bundled.generators, parsed.generators);
     try tmp.dir.writeFile(.{ .sub_path = file_name, .data = "{\"cape\":{\"red\":1,\"green\":2,\"blue\":3}}" ++ (" " ** 4096) ++ "!" });
     try std.testing.expectError(error.SyntaxError, readFrom(tmp.dir));
 }
@@ -517,7 +599,7 @@ test "a checkout loads and edits the model asset from a nested launch directory"
     try tmp.dir.writeFile(.{ .sub_path = asset_file, .data = bundled });
     const bin = try tmp.dir.realpathAlloc(std.testing.allocator, "zig-out/bin");
     defer std.testing.allocator.free(bin);
-    var store = Store{ .root = (try findProject(bin)).? };
+    var store = Store{ .root = findProject(bin).? };
     defer store.deinit();
     var looks = try store.load();
     try std.testing.expectEqual(try parseLooks(bundled), looks);
@@ -528,13 +610,35 @@ test "a checkout loads and edits the model asset from a nested launch directory"
     try std.testing.expectEqual(looks, try parseLooks(written));
 }
 
+test "partial generator and material saves inherit only missing settings" {
+    var expected = try bundledLooks();
+    expected.generators.tree.trunk = .straight;
+    expected.leaves.red = 7;
+    expected.leaves.green = 8;
+    expected.leaves.blue = 9;
+    expected.leaves.hue_low = 68;
+    expected.leaves.hue_high = 163;
+    const saved = try parseLooks(
+        \\{"generators":{"tree":{"trunk":"straight"}},"leaves":{"red":7,"green":8,"blue":9,"hue_low":163,"hue_high":68}}
+    );
+    try std.testing.expectEqual(expected, saved);
+    try std.testing.expectError(error.MissingField, parseLooks("{\"hat\":{\"red\":1}}"));
+}
+
 test "saves replace the previous looks and a legacy hero outfit migrates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(.{ .sub_path = "hero.json", .data = "{\"finishes\":{\"coat\":{\"smoothness\":127,\"variance\":202,\"size\":11,\"red\":58,\"green\":64,\"blue\":201}},\"coat\":\"brick\"}" });
     const migrated = try readFrom(tmp.dir);
-    try std.testing.expectEqual(Material{ .pattern = .brick, .smoothness = 127, .variance = 202, .size = 11, .red = 58, .green = 64, .blue = 201 }, migrated.coat);
-    try std.testing.expectEqual((Looks{}).hat, migrated.hat);
+    var expected = try bundledLooks();
+    expected.coat.pattern = .brick;
+    expected.coat.smoothness = 127;
+    expected.coat.variance = 202;
+    expected.coat.size = 11;
+    expected.coat.red = 58;
+    expected.coat.green = 64;
+    expected.coat.blue = 201;
+    try std.testing.expectEqual(expected, migrated);
     var next = migrated;
     material(&next, .stone).red = 9;
     next.leaves.pattern = .peat;

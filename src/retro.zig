@@ -101,6 +101,7 @@ pub const Settings = struct {
                 s.set(.sepia, 0.03);
                 s.set(.scanlines, 0.30);
                 s.set(.curve, 0.05);
+                s.set(.edges, 0.10);
             },
             .pixel => s.set(.pixelate, pixelate_240),
             .crt => {

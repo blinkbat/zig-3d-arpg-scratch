@@ -15,6 +15,8 @@ pub const pillar_xs = [_]f32{ -pillar_x, pillar_x };
 pub const pillar_width: f32 = 0.65;
 pub const pillar_depth: f32 = 0.71;
 pub const pillar_top: f32 = 2.41;
+pub const lintel_center = v(0, 2.62, gate_z);
+pub const lintel_size = v(3.55, 0.43, 0.78);
 pub const braziers = [2]V{ v(-3.6, 0.66, -6.7), v(3.6, 0.66, -6.7) };
 pub const brazier_radius: f32 = 0.45;
 pub const brazier_base_radius: f32 = 0.24;
@@ -45,14 +47,28 @@ pub const blocks = blk: {
 pub const Tree = struct { x: f32, z: f32, radius: f32, scale: f32, seed: u64, snag: bool };
 pub const trunk_top: f32 = 2.2;
 pub const hero_start = V{ .x = 0, .y = 0, .z = 3.5 };
-pub const foe_starts = [_]V{ v(-3.5, 0, -0.8), v(3.8, 0, -1.9), v(0, 0, -4.9) };
+pub const FoeKind = enum { pib, slime, slime_half, slime_quarter, bloat };
+pub const foe_spawns = [_]struct { kind: FoeKind, pos: V }{
+    .{ .kind = .slime, .pos = v(-3.5, 0, -0.8) },
+    .{ .kind = .slime, .pos = v(3.8, 0, -1.9) },
+    .{ .kind = .slime, .pos = v(0, 0, -4.9) },
+    .{ .kind = .pib, .pos = v(-11.5, 0, 2.0) },
+    .{ .kind = .pib, .pos = v(9.0, 0, -9.5) },
+    .{ .kind = .pib, .pos = v(3.0, 0, 13.0) },
+    .{ .kind = .bloat, .pos = v(-5.2, 0, 9.0) },
+};
+
+pub fn firstSpawn(kind: FoeKind) ?usize {
+    for (foe_spawns, 0..) |spawn, i| if (spawn.kind == kind) return i;
+    return null;
+}
 
 fn treeSiteOpen(x: f32, z: f32, placed: []const Tree) bool {
     const r = @sqrt(x * x + z * z);
     if (r < 6.5 or r > apothem - 1.6) return false;
     if (@abs(x) < 2.6 and @abs(z - gate_z) < 3.2) return false;
     if (@abs(x - hero_start.x) < 2 and @abs(z - hero_start.z) < 2) return false;
-    for (foe_starts) |s| if ((x - s.x) * (x - s.x) + (z - s.z) * (z - s.z) < 4) return false;
+    for (foe_spawns) |spawn| if (distSquaredXZ(v(x, 0, z), spawn.pos) < 4) return false;
     for (braziers) |b| if ((x - b.x) * (x - b.x) + (z - b.z) * (z - b.z) < 2.2 * 2.2) return false;
     for (blocks) |box| if (@abs(x - box.x) < box.w + 1.3 and @abs(z - box.z) < box.d + 1.3) return false;
     for (placed) |t| {
@@ -200,10 +216,16 @@ const Interval = struct {
 
 pub const Coverage = struct { ground: f32, object: f32 };
 pub const ground_feather: f32 = 0.060;
+pub const feather_ratio: f32 = 0.65;
+pub const feather_cap: f32 = 0.32;
+
+pub fn ease(t: f32, lo: f32, hi: f32) f32 {
+    const u = std.math.clamp((t - lo) / (hi - lo), 0, 1);
+    return u * u * (3 - 2 * u);
+}
 
 fn transmission(occlusion: f32) f32 {
-    const t = 1 - @min(1, occlusion);
-    return t * t * (3 - 2 * t);
+    return ease(1 - occlusion, 0, 1);
 }
 
 pub const SightBlocks = std.StaticBitSet(blocks.len);
@@ -253,7 +275,7 @@ const SightLine = struct {
         const penetration = -@max(gap_x, gap_z, gap_normal);
         // Feather into the hidden wedge. Approaching a visible wall never hides the floor.
         const half_width = @min(w, d);
-        const feather = @min(0.32, half_width * 0.65);
+        const feather = @min(feather_cap, half_width * feather_ratio);
         // The floor follows the stone silhouette closely. Figures still fade
         // over the wider shoulder of the visibility boundary.
         line.ground = @max(line.ground, penetration / @min(ground_feather, feather));
@@ -333,6 +355,11 @@ pub fn distSquaredXZ(a: V, b: V) f32 {
 
 pub fn distXZ(a: V, b: V) f32 {
     return @sqrt(distSquaredXZ(a, b));
+}
+
+// Signed ground-plane angle that turns `from` onto `to`.
+pub fn angleXZ(from: V, to: V) f32 {
+    return std.math.atan2(from.x * to.z - from.z * to.x, from.x * to.x + from.z * to.z);
 }
 
 pub fn closestPointXZ(a: V, b: V, point: V, lo: f32, hi: f32) V {

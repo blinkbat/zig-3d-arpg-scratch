@@ -28,6 +28,10 @@ pub const Grass = struct {
 };
 
 pub const Kind = enum { tree, snag, grass };
+
+pub fn wrapStep(i: usize, len: usize, forward: bool) usize {
+    return (i + (if (forward) @as(usize, 1) else len - 1)) % len;
+}
 pub const Recipes = struct {
     tree: Tree = .{},
     snag: Snag = .{},
@@ -51,7 +55,7 @@ pub const Recipes = struct {
                         } else {
                             const options = std.enums.values(f.type);
                             const index: usize = @intFromEnum(selected.*);
-                            selected.* = options[(index + if (forward) @as(usize, 1) else options.len - 1) % options.len];
+                            selected.* = options[wrapStep(index, options.len, forward)];
                         }
                         return;
                     }

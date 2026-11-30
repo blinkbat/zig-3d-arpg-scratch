@@ -50,13 +50,24 @@ pub const View = struct {
     }
 };
 
+const bloat = @import("bloat.zig");
+
+// Health bar just above the body, lock marker on its middle.
+fn markHeights(f: sim.Foe) struct { bar: f32, lock: f32 } {
+    return switch (f.kind) {
+        .pib => .{ .bar = 1.65, .lock = 0.85 },
+        .slime, .slime_half, .slime_quarter => .{ .bar = 0.8 * f.tune().size + 0.4, .lock = 0.4 * f.tune().size },
+        .bloat => .{ .bar = bloat.lift + 2.0 * bloat.scale, .lock = bloat.lift + 1.18 * bloat.scale },
+    };
+}
+
 pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, settings: *const Settings) void {
     const view = View.begin();
     defer rl.endMode2D();
     const w = view.w;
     const h = view.h;
     const scale = view.scale;
-    bar(25, 27, 194, 10, @as(f32, @floatFromInt(g.hp)) / @as(f32, sim.max_hp), col(179, 72, 66, 255));
+    bar(25, 27, 194, 10, @as(f32, @floatFromInt(g.hp)) / @as(f32, sim.max_hp), if (g.poisoned()) col(118, 166, 84, 255) else col(179, 72, 66, 255));
     bar(25, 44, 150, 7, g.stamina / sim.max_stamina, col(124, 152, 104, 255));
     if (g.stamina_flash > 0) {
         const fade = std.math.clamp(g.stamina_flash / sim.stamina_flash_time, 0, 1);
@@ -65,8 +76,9 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
         rect(25, 44, 150, 7, col(234, 146, 74, @intFromFloat(80 * fade)));
     }
     var buf: [64]u8 = undefined;
-    const objective = std.fmt.bufPrintZ(&buf, "Wardens   {d} / {d}", .{ g.defeatedCount(), g.foes.len }) catch unreachable;
-    right(font, objective, w - 25, 24, 21, 0.2, ivory);
+    const fps = rl.getFPS();
+    const perf = std.fmt.bufPrintZ(&buf, "{d} fps   {d:.1} ms", .{ fps, 1000 / @as(f32, @floatFromInt(@max(1, fps))) }) catch unreachable;
+    right(font, perf, w - 20, 16, 15, 0, col(194, 190, 179, 200));
     const charges = std.fmt.bufPrintZ(&buf, "[{s}]  Flask   {d}", .{ bindings.heal.hint(pad), g.flasks }) catch unreachable;
     label(font, charges, 24, h - 44, 20, 0, ivory);
     const souls = std.fmt.bufPrintZ(&buf, "Souls   {d}", .{g.souls}) catch unreachable;
@@ -80,19 +92,20 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
         for (g.foes, 0..) |f, i| {
             const locked = g.target == i;
             const visibility = g.vision.visibility(g.pos, f.pos);
-            if (f.hp == 0 or visibility == 0 or (!locked and f.hp == sim.foe_hp and f.state != .stagger and f.state != .parried)) continue;
-            const screen = settings.curveProjection(rl.getWorldToScreen(sim.v(f.pos.x, 2.0, f.pos.z), camera), w * scale, h * scale);
+            if (f.hp == 0 or visibility == 0 or (!locked and f.hp == f.tune().hp and f.state != .stagger and f.state != .parried and f.state != .fallen)) continue;
+            const marks = markHeights(f);
+            const screen = settings.curveProjection(rl.getWorldToScreen(sim.v(f.pos.x, marks.bar, f.pos.z), camera), w * scale, h * scale);
             const x = screen.x / scale - 19;
             const y = screen.y / scale;
             if (locked) {
-                const p = settings.curveProjection(rl.getWorldToScreen(sim.v(f.pos.x, 1.18, f.pos.z), camera), w * scale, h * scale);
+                const p = settings.curveProjection(rl.getWorldToScreen(sim.v(f.pos.x, marks.lock, f.pos.z), camera), w * scale, h * scale);
                 const center_pt = v2(p.x / scale, p.y / scale);
                 rl.drawCircleGradient(@intFromFloat(@round(center_pt.x)), @intFromFloat(@round(center_pt.y)), 9,
                     rl.Color.white.fade(0.48 * visibility), rl.Color.white.fade(0));
                 rl.drawCircleV(center_pt, 3.1, rl.Color.white.fade(visibility));
             }
             rect(x, y, 38, 4, ink.fade(visibility));
-            rect(x + 1, y + 1, 36 * @as(f32, @floatFromInt(f.hp)) / @as(f32, sim.foe_hp), 2, (if (f.state == .parried) gild else col(206, 100, 77, 255)).fade(visibility));
+            rect(x + 1, y + 1, 36 * @as(f32, @floatFromInt(f.hp)) / @as(f32, @floatFromInt(f.tune().hp)), 2, (if (f.state == .parried) gild else col(206, 100, 77, 255)).fade(visibility));
         }
         if (g.feedback_time > 0) {
             const s: [:0]const u8 = switch (g.feedback) {

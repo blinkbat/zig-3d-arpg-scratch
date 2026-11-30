@@ -12,23 +12,70 @@ const vec = rl.math;
 const gen = @import("generation.zig");
 const wardrobe = @import("wardrobe.zig");
 const Part = wardrobe.Part;
-const Vertex = struct { p: V, c: Color, band: u8, sample: [2]u8 };
+const gl = rl.gl;
+const Vertex = extern struct { p: V, c: Color, uv: rl.Vector2 };
 const Item = struct { center: V, radius: f32, first: u32, count: u32 };
 pub const patch_size: f32 = 4;
+
+const View = union(enum) {
+    circle: struct { focus: V, reach: f32 },
+    lamp: LampFace,
+
+    fn sees(view: View, item: Item) bool {
+        return switch (view) {
+            .circle => |c| arena.distSquaredXZ(item.center, c.focus) < (c.reach + item.radius) * (c.reach + item.radius),
+            .lamp => |face| face.sees(item.center, item.radius),
+        };
+    }
+};
 
 const Batch = struct {
     vertices: []Vertex,
     items: []Item,
+    vao: u32 = 0,
+    vbo: u32 = 0,
+
+    fn upload(batch: *Batch) !void {
+        if (batch.vertices.len == 0) return;
+        batch.vao = gl.rlLoadVertexArray();
+        if (batch.vao == 0 or !gl.rlEnableVertexArray(batch.vao)) return error.GroveVertexArrayFailed;
+        defer gl.rlDisableVertexArray();
+        batch.vbo = gl.rlLoadVertexBuffer(batch.vertices.ptr, @intCast(batch.vertices.len * @sizeOf(Vertex)), false);
+        if (batch.vbo == 0) return error.GroveVertexBufferFailed;
+        defer gl.rlDisableVertexBuffer();
+        gl.rlSetVertexAttribute(gl.rl_default_shader_attrib_location_position, 3, gl.rl_float, false, @sizeOf(Vertex), @offsetOf(Vertex, "p"));
+        gl.rlEnableVertexAttribute(gl.rl_default_shader_attrib_location_position);
+        gl.rlSetVertexAttribute(gl.rl_default_shader_attrib_location_texcoord, 2, gl.rl_float, false, @sizeOf(Vertex), @offsetOf(Vertex, "uv"));
+        gl.rlEnableVertexAttribute(gl.rl_default_shader_attrib_location_texcoord);
+        gl.rlSetVertexAttribute(gl.rl_default_shader_attrib_location_color, 4, gl.rl_unsigned_byte, true, @sizeOf(Vertex), @offsetOf(Vertex, "c"));
+        gl.rlEnableVertexAttribute(gl.rl_default_shader_attrib_location_color);
+        std.heap.page_allocator.free(batch.vertices);
+        batch.vertices = &.{};
+    }
 
     fn deinit(batch: Batch) void {
+        if (batch.vao != 0) gl.rlUnloadVertexArray(batch.vao);
+        if (batch.vbo != 0) gl.rlUnloadVertexBuffer(batch.vbo);
         std.heap.page_allocator.free(batch.vertices);
         std.heap.page_allocator.free(batch.items);
     }
 
-    fn visible(batch: Batch, focus: V, reach: f32) void {
+    fn draw(batch: Batch, view: View) void {
+        if (batch.vao == 0) return;
+        _ = gl.rlEnableVertexArray(batch.vao);
+        var first: u32 = 0;
+        var count: u32 = 0;
         for (batch.items) |item| {
-            if (arena.distXZ(item.center, focus) < reach + item.radius) emit(batch.vertices[item.first..][0..item.count]);
+            if (view.sees(item)) {
+                if (count == 0) first = item.first;
+                count += item.count;
+            } else if (count != 0) {
+                gl.rlDrawVertexArray(@intCast(first), @intCast(count));
+                count = 0;
+            }
         }
+        if (count != 0) gl.rlDrawVertexArray(@intCast(first), @intCast(count));
+        gl.rlDisableVertexArray();
     }
 };
 
@@ -72,18 +119,29 @@ pub const Mesh = struct {
         return .{ .vertices = try b.list.toOwnedSlice(gpa), .items = items };
     }
 
-    pub fn init() !Mesh {
-        const trees = try buildTrees(.{});
+    fn generate(recipes: gen.Recipes) !Mesh {
+        const trees = try buildTrees(recipes);
         errdefer trees.deinit();
-        return .{ .trees = trees, .grass = try buildGrass(.{}) };
+        return .{ .trees = trees, .grass = try buildGrass(recipes.grass), .recipes = recipes };
+    }
+
+    pub fn init(recipes: gen.Recipes) !Mesh {
+        var mesh = try generate(recipes);
+        errdefer mesh.deinit();
+        try mesh.trees.upload();
+        try mesh.grass.upload();
+        return mesh;
     }
 
     pub fn apply(m: *Mesh, recipes: gen.Recipes) !bool {
         if (std.meta.eql(m.recipes, recipes)) return false;
-        const trees = if (!recipes.matches(m.recipes, .tree) or !recipes.matches(m.recipes, .snag)) try buildTrees(recipes) else null;
+        var trees = if (!recipes.matches(m.recipes, .tree) or !recipes.matches(m.recipes, .snag)) try buildTrees(recipes) else null;
         errdefer if (trees) |batch| batch.deinit();
+        if (trees) |*batch| try batch.upload();
         if (!recipes.matches(m.recipes, .grass)) {
-            const grass = try buildGrass(recipes.grass);
+            var grass = try buildGrass(recipes.grass);
+            errdefer grass.deinit();
+            try grass.upload();
             m.grass.deinit();
             m.grass = grass;
         }
@@ -100,27 +158,25 @@ pub const Mesh = struct {
         m.grass.deinit();
     }
 
-    pub fn draw(m: *const Mesh, focus: V, reach: f32, grass: bool) void {
-        m.trees.visible(focus, reach);
-        if (grass) m.grass.visible(focus, reach);
-    }
-
-    pub fn drawLamp(m: *const Mesh, face: LampFace) void {
-        for (m.trees.items) |item| if (face.sees(item.center, item.radius)) emit(m.trees.vertices[item.first..][0..item.count]);
+    pub fn draw(m: *const Mesh, shader: rl.Shader, view: View, grass: bool) void {
+        // Direct VAO draws share the scene depth and uniforms with the surrounding rlgl batch.
+        gl.rlDrawRenderBatchActive();
+        gl.rlEnableShader(shader.id);
+        defer gl.rlDisableShader();
+        const mvp = vec.matrixMultiply(gl.rlGetMatrixModelview(), gl.rlGetMatrixProjection());
+        gl.rlSetUniformMatrix(shader.locs[@intFromEnum(rl.ShaderLocationIndex.matrix_mvp)], mvp);
+        gl.rlActiveTextureSlot(0);
+        gl.rlEnableTexture(gl.rlGetTextureIdDefault());
+        defer gl.rlDisableTexture();
+        m.trees.draw(view);
+        if (grass) m.grass.draw(view);
     }
 };
 
 fn emit(vertices: []const Vertex) void {
     rl.gl.rlBegin(rl.gl.rl_triangles);
-    var current: u8 = 0;
-    var sample: [2]u8 = .{0, 0};
     for (vertices) |vertex| {
-        if (current != vertex.band or !std.mem.eql(u8, &sample, &vertex.sample)) {
-            sample = vertex.sample;
-            current = vertex.band;
-            const band: f32 = @floatFromInt(@as(u16, current) * wardrobe.band_stride);
-            rl.gl.rlTexCoord2f(band + wardrobe.unit(sample[0]), wardrobe.unit(sample[1]));
-        }
+        rl.gl.rlTexCoord2f(vertex.uv.x, vertex.uv.y);
         rl.gl.rlColor4ub(vertex.c.r, vertex.c.g, vertex.c.b, vertex.c.a);
         rl.gl.rlVertex3f(vertex.p.x, vertex.p.y, vertex.p.z);
     }
@@ -129,20 +185,20 @@ fn emit(vertices: []const Vertex) void {
 }
 
 pub const Specimen = struct {
-    model: wardrobe.Model,
+    kind: gen.Kind,
     vertices: []Vertex,
 
     recipes: gen.Recipes,
     shoot: ?Item,
     bounds: Item,
 
-    pub fn init(model: wardrobe.Model, recipes: gen.Recipes) !Specimen {
+    pub fn init(kind: gen.Kind, recipes: gen.Recipes) !Specimen {
         var b = Builder{ .recipes = recipes };
         const gpa = std.heap.page_allocator;
         errdefer b.list.deinit(gpa);
-        switch (model) {
+        switch (kind) {
             .tree, .snag => {
-                var t = if (model == .snag) arena.snags[0] else arena.trees[0];
+                var t = if (kind == .snag) arena.snags[0] else arena.trees[0];
                 t.x = 0;
                 t.z = 0;
                 try b.tree(t);
@@ -154,10 +210,9 @@ pub const Specimen = struct {
                     try tuft(&b, &prng, p, rgb(Part.blades.pigment()));
                 }
             },
-            else => unreachable,
         }
         const bounds = b.close(0);
-        return .{ .model = model, .recipes = recipes, .bounds = bounds, .shoot = b.detail, .vertices = try b.list.toOwnedSlice(gpa) };
+        return .{ .kind = kind, .recipes = recipes, .bounds = bounds, .shoot = b.detail, .vertices = try b.list.toOwnedSlice(gpa) };
     }
 
     pub fn deinit(s: Specimen) void {
@@ -193,7 +248,8 @@ const Builder = struct {
 
     fn tri(b: *Builder, p: V, q: V, r: V, c: Color) !void {
         const sample = if (b.part == .leaves) b.leaf_sample else b.sample;
-        try b.list.appendSlice(std.heap.page_allocator, &.{ .{ .p = p, .c = c, .band = b.part.band(), .sample = sample }, .{ .p = q, .c = c, .band = b.part.band(), .sample = sample }, .{ .p = r, .c = c, .band = b.part.band(), .sample = sample } });
+        const uv = rl.Vector2.init(b.part.texCoord() + wardrobe.unit(sample[0]), wardrobe.unit(sample[1]));
+        try b.list.appendSlice(std.heap.page_allocator, &.{ .{ .p = p, .c = c, .uv = uv }, .{ .p = q, .c = c, .uv = uv }, .{ .p = r, .c = c, .uv = uv } });
     }
 
     fn quad(b: *Builder, p: V, q: V, r: V, s: V, c: Color) !void {
@@ -316,19 +372,23 @@ fn sampleByte(value: f32) u8 {
     return @intFromFloat(@round(255 * value));
 }
 
-fn lump(b: *Builder, r: Random, center: V, radius: f32, height: f32, color: Color) !void {
+fn lump(comptime build_mesh: bool, b: *Builder, r: Random, center: V, radius: f32, height: f32, color: Color) !void {
     const sides = 6;
     const phase = r.float(f32) * tau;
     var rings: [3][sides]V = undefined;
     const levels = [3][2]f32{ .{ 0.82, 0 }, .{ 1.0, 0.32 }, .{ 0.62, 0.74 } };
     for (&rings, levels) |*ring, level| {
         for (ring, 0..) |*p, k| {
-            const a = phase + tau * @as(f32, @floatFromInt(k)) / sides;
             const wobble = radius * level[0] * between(r, 0.84, 1.14);
-            p.* = v(center.x + @cos(a) * wobble, center.y + height * level[1] + between(r, -0.04, 0.04) * height, center.z + @sin(a) * wobble);
+            const jitter = between(r, -0.04, 0.04);
+            if (build_mesh) {
+                const a = phase + tau * @as(f32, @floatFromInt(k)) / sides;
+                p.* = v(center.x + @cos(a) * wobble, center.y + height * level[1] + jitter * height, center.z + @sin(a) * wobble);
+            }
         }
     }
     const top = v(center.x + between(r, -0.15, 0.15) * radius, center.y + height, center.z + between(r, -0.15, 0.15) * radius);
+    if (!build_mesh) return;
     const bottom = v(center.x, center.y - 0.02, center.z);
     for (0..sides) |k| {
         const n = (k + 1) % sides;
@@ -339,7 +399,7 @@ fn lump(b: *Builder, r: Random, center: V, radius: f32, height: f32, color: Colo
     }
 }
 
-fn pad(b: *Builder, r: Random, at: V, size: f32, leaves: Color) !void {
+fn pad(comptime build_mesh: bool, b: *Builder, r: Random, at: V, size: f32, leaves: Color) !void {
     b.part = .leaves;
     defer b.part = .bark;
     const count = 2 + r.uintLessThan(u32, 2);
@@ -349,8 +409,9 @@ fn pad(b: *Builder, r: Random, at: V, size: f32, leaves: Color) !void {
         const radius = size * between(r, 0.55, 0.82);
         const height = radius * between(r, 0.38, 0.52);
         const jitter = between(r, -0.08, 0.1);
-        const center = v(at.x + @cos(angle) * offset, at.y - 0.18 * height + (if (i == 0) 0 else jitter), at.z + @sin(angle) * offset);
-        try lump(b, r, center, radius, height, shade(leaves, between(r, 0.9, 1.07)));
+        const tint = between(r, 0.9, 1.07);
+        const center = if (build_mesh) v(at.x + @cos(angle) * offset, at.y - 0.18 * height + (if (i == 0) 0 else jitter), at.z + @sin(angle) * offset) else at;
+        try lump(build_mesh, b, r, center, radius, height, if (build_mesh) shade(leaves, tint) else leaves);
     }
 }
 
@@ -360,7 +421,7 @@ fn leaf(b: *Builder, at: V, angle: f32, length: f32, lift: f32, color: Color, r:
     const shape = b.recipes.tree.leaf_shape;
     if (shape == .pads) {
         const center = vec.vector3Add(at, vec.vector3Scale(heading(angle, lift), length * 0.43));
-        return lump(b, r, center, length * 0.47, length * 0.20, color);
+        return lump(true, b, r, center, length * 0.47, length * 0.20, color);
     }
     const outline: []const Profile = switch (shape) {
         .oval => &.{ .{ .along = 0.18, .width = 0.21 }, .{ .along = 0.47, .width = 0.33 }, .{ .along = 0.77, .width = 0.23 } },
@@ -405,12 +466,10 @@ fn foliage(b: *Builder, r: Random, at: V, direction: V, base_size: f32, leaves: 
         .medium => 1,
         .large => 1.45,
     };
-    const first = b.list.items.len;
-    // The original pad consumes the branch generator's random stream. Keep its
-    // progression identical so a leaf edit cannot move subsequent limbs.
-    try pad(b, r, at, size, leaves);
-    if (style.leaf_shape == .pads and style.arrangement == .tip_cluster and style.fullness == .natural) return;
-    b.list.shrinkRetainingCapacity(first);
+    if (style.leaf_shape == .pads and style.arrangement == .tip_cluster and style.fullness == .natural)
+        return pad(true, b, r, at, size, leaves);
+    // Advance the original pad's random stream so leaf edits cannot move later limbs.
+    try pad(false, b, r, at, size, leaves);
     b.shoot_seed +%= 0x9e3779b97f4a7c15;
     var prng = Random.DefaultPrng.init(b.shoot_seed);
     const rng = prng.random();
@@ -682,17 +741,15 @@ fn meadow(b: *Builder, cx: i32, cz: i32) !void {
 
 fn tuft(b: *Builder, layout_rng: *Random.DefaultPrng, at: V, color: Color) !void {
     const style = b.recipes.grass;
-    const first = b.list.items.len;
+    if (std.meta.eql(style, gen.Grass{})) return grassBlades(true, b, layout_rng.random(), at, color, style);
     var variant = layout_rng.*;
-    try grassBlades(b, layout_rng.random(), at, color, .{});
-    if (std.meta.eql(style, gen.Grass{})) return;
     // Keep meadow placement on its original random stream even when blade counts change.
-    b.list.shrinkRetainingCapacity(first);
+    try grassBlades(false, b, layout_rng.random(), at, color, .{});
     if (style.seed_variation != 0) variant = Random.DefaultPrng.init(variant.random().int(u64) ^ style.seed_variation);
-    try grassBlades(b, variant.random(), at, color, style);
+    try grassBlades(true, b, variant.random(), at, color, style);
 }
 
-fn grassBlades(b: *Builder, r: Random, at: V, color: Color, style: gen.Grass) !void {
+fn grassBlades(comptime build_mesh: bool, b: *Builder, r: Random, at: V, color: Color, style: gen.Grass) !void {
     b.part = .blades;
     const big = switch (style.tuft) {
         .mixed => r.float(f32) < 0.32,
@@ -723,22 +780,30 @@ fn grassBlades(b: *Builder, r: Random, at: V, color: Color, style: gen.Grass) !v
             .arching => lean += 0.55,
         }
         const length = tall * std.math.lerp(1.0, 0.6, offcenter) * between(r, 0.85, 1.1);
+        const root_offset = between(r, 0.01, 0.05);
+        const tint = between(r, 0.92, 1.05);
+        if (!build_mesh) continue;
         const out = v(@cos(azimuth), 0, @sin(azimuth));
         const side = v(-out.z * width, 0, out.x * width);
         const dir = v(out.x * @sin(lean), @cos(lean), out.z * @sin(lean));
-        const root = vec.vector3Add(at, vec.vector3Scale(out, between(r, 0.01, 0.05)));
+        const root = vec.vector3Add(at, vec.vector3Scale(out, root_offset));
         const mid = vec.vector3Add(vec.vector3Add(root, vec.vector3Scale(dir, length * 0.5)), vec.vector3Scale(out, 0.06 * length));
         const tip = vec.vector3Add(vec.vector3Add(root, vec.vector3Scale(dir, length)), v(out.x * 0.22 * length, -0.06 * length, out.z * 0.22 * length));
         const narrow = vec.vector3Scale(side, 0.6);
-        const blade = shade(color, between(r, 0.92, 1.05));
+        const blade = shade(color, tint);
         try b.quad(vec.vector3Subtract(root, side), vec.vector3Add(root, side), vec.vector3Add(mid, narrow), vec.vector3Subtract(mid, narrow), shade(blade, 0.86));
         try b.tri(vec.vector3Subtract(mid, narrow), vec.vector3Add(mid, narrow), tip, blade);
     }
 }
 
 test "every tree and snag has geometry around its trunk and every tuft stays on open floor" {
-    var mesh = try Mesh.init();
+    const recipes = gen.Recipes{ .tree = .{ .leaf_shape = .oval } };
+    var mesh = try Mesh.generate(recipes);
     defer mesh.deinit();
+    try std.testing.expect(!try mesh.apply(recipes));
+    const preview = try Specimen.init(.tree, recipes);
+    defer preview.deinit();
+    try std.testing.expectEqual(preview.vertices.len, mesh.trees.items[0].count);
     for (arena.trees, mesh.trees.items) |t, item| {
         try std.testing.expect(item.count > 0 and item.count % 3 == 0);
         try std.testing.expect(arena.distXZ(item.center, v(t.x, 0, t.z)) < item.radius);
@@ -757,16 +822,18 @@ test "every tree and snag has geometry around its trunk and every tuft stays on 
 }
 
 test "plant specimens tag whole triangles and include every editable part" {
-    for ([_]wardrobe.Model{ .tree, .snag, .grass }) |model| {
-        const plant = try Specimen.init(model, .{});
+    for (std.enums.values(wardrobe.Model)) |model| {
+        const kind = model.generator() orelse continue;
+        const plant = try Specimen.init(kind, .{});
         defer plant.deinit();
         var found = std.EnumSet(Part).initEmpty();
         var triangles = std.mem.window(Vertex, plant.vertices, 3, 3);
         while (triangles.next()) |tri| {
             try std.testing.expectEqual(@as(usize, 3), tri.len);
-            try std.testing.expect(tri[0].band == tri[1].band and tri[1].band == tri[2].band);
+            try std.testing.expectEqual(tri[0].uv, tri[1].uv);
+            try std.testing.expectEqual(tri[1].uv, tri[2].uv);
             for (model.parts()) |p| {
-                if (p.band() == tri[0].band) {
+                if (tri[0].uv.x >= p.texCoord() and tri[0].uv.x <= p.texCoord() + 1) {
                     found.insert(p);
                     break;
                 }
@@ -777,16 +844,15 @@ test "plant specimens tag whole triangles and include every editable part" {
 }
 
 test "generator rules change model geometry reproducibly" {
-    for ([_]wardrobe.Model{ .tree, .snag, .grass }) |model| {
-        const base = try Specimen.init(model, .{});
+    for (std.enums.values(gen.Kind)) |kind| {
+        const base = try Specimen.init(kind, .{});
         defer base.deinit();
-        const kind = model.generator().?;
         for (gen.rows(kind), 0..) |_, i| {
             var recipes = gen.Recipes{};
             recipes.step(kind, i, true);
-            const edited = try Specimen.init(model, recipes);
+            const edited = try Specimen.init(kind, recipes);
             defer edited.deinit();
-            const repeat = try Specimen.init(model, recipes);
+            const repeat = try Specimen.init(kind, recipes);
             defer repeat.deinit();
             const changed = base.vertices.len != edited.vertices.len or changed: {
                 for (base.vertices, edited.vertices) |a, b| if (!std.meta.eql(a, b)) break :changed true;

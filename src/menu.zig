@@ -1,8 +1,10 @@
 const std = @import("std");
 const rl = @import("raylib");
 const hud = @import("hud.zig");
-const MenuInput = @import("controls.zig").MenuInput;
-const bindings = @import("controls.zig").bindings;
+const controls = @import("controls.zig");
+const hero_view = @import("hero_view.zig");
+const MenuInput = controls.MenuInput;
+const bindings = controls.bindings;
 const retro = @import("retro.zig");
 const Filter = retro.Filter;
 
@@ -51,11 +53,16 @@ fn modelButton(model: Model) rl.Rectangle {
 fn nextSlot(model: Model, slot: Slot) Slot {
     const slots = model.parts();
     const i = std.mem.indexOfScalar(Slot, slots, slot) orelse 0;
-    return slots[(i + 1) % slots.len];
+    return slots[gen.wrapStep(i, slots.len, true)];
 }
 
+const models_bottom = blk: {
+    const last = modelButton(@enumFromInt(std.meta.fields(Model).len - 1));
+    break :blk last.y + last.height;
+};
+
 fn partButton(index: usize) rl.Rectangle {
-    return rl.Rectangle.init(16, 302 + 37 * @as(f32, @floatFromInt(index)), 209, 33);
+    return rl.Rectangle.init(16, models_bottom + 50 + 37 * @as(f32, @floatFromInt(index)), 209, 33);
 }
 
 fn generatorTab(model: Model) rl.Rectangle {
@@ -72,7 +79,7 @@ fn saveButton(view: hud.View) rl.Rectangle {
     return rl.Rectangle.init(16, view.h - 101, 209, 41);
 }
 
-const preview_action = rl.Rectangle.init(16, 460, 209, 35);
+const preview_action = rl.Rectangle.init(16, models_bottom + 208, 209, 35);
 
 fn panelButton(view: hud.View, p: Panel, slot: Slot) rl.Rectangle {
     const width: f32 = if (slot.procedural()) 79 else 119;
@@ -120,7 +127,13 @@ fn button(font: rl.Font, box: rl.Rectangle, label: [:0]const u8, fill: rl.Color,
     hoverOutline(box);
 }
 
-const Clip = @import("hero_view.zig").Clip;
+fn boundLabel(comptime binding: controls.Binding, pad: bool, comptime action: [:0]const u8) [:0]const u8 {
+    const gamepad = comptime binding.hint(true) ++ "   " ++ action;
+    const keyboard = comptime binding.hint(false) ++ "   " ++ action;
+    return if (pad) gamepad else keyboard;
+}
+
+const Clip = hero_view.Clip;
 const effects = std.enums.values(retro.Effect);
 const presets = [_]Filter{ .ps1, .crt, .vhs, .game_boy, .default };
 const reset_row = effects.len + presets.len;
@@ -200,8 +213,7 @@ const Layout = struct {
 
 fn cycle(comptime T: type, current: T, forward: bool) T {
     const values = std.enums.values(T);
-    const i: usize = @intFromEnum(current);
-    return values[(i + (if (forward) @as(usize, 1) else values.len - 1)) % values.len];
+    return values[gen.wrapStep(@intFromEnum(current), values.len, forward)];
 }
 
 pub const State = struct {
@@ -211,7 +223,7 @@ pub const State = struct {
     return_to: Screen = .title,
     filters_from: Screen = .title,
     model_from: Screen = .title,
-    orbit: @import("hero_view.zig").Orbit = .{},
+    orbit: hero_view.Orbit = .{},
     clip: Clip = .idle,
     looks: wardrobe.Looks = .{},
     store: ?*wardrobe.Store = null,
@@ -261,11 +273,7 @@ pub const State = struct {
     pub fn selectModel(s: *State, model: Model) void {
         s.model = model;
         s.selectSlot(if (model == .hero) .coat else model.parts()[0]);
-        s.orbit = .{ .pitch = switch (model) {
-            .floor => 0.84,
-            .ruins, .brazier, .grass => 0.32,
-            else => 0.12,
-        } };
+        s.orbit = .{ .pitch = hero_view.framing(model).pitch };
     }
 
     pub fn selectPanel(s: *State, panel: Panel) void {
@@ -301,7 +309,7 @@ pub const State = struct {
         };
         if (!s.tuning) return false;
         const row = s.vertical.step(input.up, input.down, input.up_held, input.down_held, dt);
-        if (row != 0) s.generator_row = (s.generator_row + (if (row > 0) @as(usize, 1) else fields.len - 1)) % fields.len;
+        if (row != 0) s.generator_row = gen.wrapStep(s.generator_row, fields.len, row > 0);
         const dir = s.finish_repeat.step(input.left, input.right, input.left_held, input.right_held, dt);
         if (dir != 0) {
             s.draft_looks.generators.step(kind, s.generator_row, dir > 0);
@@ -313,15 +321,7 @@ pub const State = struct {
     fn saveMessage(s: *const State) [:0]const u8 {
         if (s.save_status == .failed) return "Save failed. Try again.";
         if (!std.meta.eql(s.looks, s.draft_looks)) return "Unsaved changes";
-        if (s.save_status != .saved) return "";
-        return switch (s.store.?.publisher.state.load(.acquire)) {
-            .local => "Saved",
-            .publishing => "Saved. Pushing...",
-            .pushed => "Saved and pushed",
-            .commit_failed => "Saved locally. Commit failed.",
-            .push_failed => "Saved locally. Push failed.",
-            .other_commits => "Saved. Push pending commits.",
-        };
+        return if (s.save_status == .saved) "Saved" else "";
     }
 
     fn saveChanges(s: *State) void {
@@ -473,7 +473,7 @@ pub const State = struct {
         const click = input.mouse_pressed;
         if (input.panel) {
             const panels = Panel.available(s.slot);
-            s.selectPanel(panels[(@as(usize,@intFromEnum(s.panel)) + 1) % panels.len]);
+            s.selectPanel(panels[gen.wrapStep(@intFromEnum(s.panel), panels.len, true)]);
             return true;
         }
         if (click) for (Panel.available(s.slot)) |p| {
@@ -484,10 +484,7 @@ pub const State = struct {
         };
         const m = wardrobe.material(&s.draft_looks, s.slot);
         if (s.panel == .color and (input.reset_color or (click and rl.checkCollisionPointRec(mouse, resetButton(view))))) {
-            m.hue = 128;
-            m.saturation = 128;
-            m.contrast = 128;
-            m.brightness = 128;
+            m.resetGrade();
             s.save_status = .idle;
             s.cancelInteraction();
             return true;
@@ -538,13 +535,17 @@ pub const State = struct {
         if (move != 0) {
             const sliders = s.panel.sliders();
             const i = std.mem.indexOfScalar(Slider, sliders, s.finish_slider).?;
-            s.finish_slider = sliders[(i + (if (move > 0) @as(usize, 1) else sliders.len - 1)) % sliders.len];
+            s.finish_slider = sliders[gen.wrapStep(i, sliders.len, move > 0)];
         }
         const dir = s.finish_repeat.step(input.left, input.right, input.left_held, input.right_held, dt);
         if (dir != 0) {
             const m = wardrobe.material(&s.draft_looks, s.slot);
             const value = m.channel(s.finish_slider).*;
-            m.setChannel(s.finish_slider, @intCast(std.math.clamp(@as(i16, value) + @as(i16, dir) * (if (s.finish_slider.isRgb()) @as(i16, 1) else 3), 0, 255)));
+            const step: i16 = if (s.finish_slider.isRgb()) 1 else 3;
+            const next: u8 = @intCast(std.math.clamp(@as(i16, value) + dir * step, 0, 255));
+            const neutral = wardrobe.neutral;
+            const crosses_zero = (value < neutral and next > neutral) or (value > neutral and next < neutral);
+            m.setChannel(s.finish_slider, if (s.panel != .texture and crosses_zero) neutral else next);
             s.save_status = .idle;
         }
         return true;
@@ -580,7 +581,7 @@ pub const State = struct {
         }
         const vertical = s.vertical.step(input.up, input.down, input.up_held, input.down_held, dt);
         if (vertical != 0) {
-            s.filter_row = (s.filter_row + (if (vertical > 0) @as(usize, 1) else filter_rows - 1)) % filter_rows;
+            s.filter_row = gen.wrapStep(s.filter_row, filter_rows, vertical > 0);
             s.dial_dir = 0;
             s.dial_held = 0;
         }
@@ -675,11 +676,11 @@ pub const State = struct {
         for (std.enums.values(Model)) |model| {
             const selected = model == s.model;
             const box = modelButton(model);
-            button(font, box, model.name(), if (selected) pale else tile, if (selected) forest else pale, 20);
+            button(font, box, if (model == .bloat) "Bloat" else model.name(), if (selected) pale else tile, if (selected) forest else pale, 20);
         }
-        hud.rect(16, 266, 209, 1, moss_ink);
-        rl.drawTextEx(font, "Parts", v2(16, 274), 22, 0, pale);
-        rl.drawTextEx(font, bindings.part.hint(pad), v2(194, 278), 17, 0, muted);
+        hud.rect(16, models_bottom + 14, 209, 1, moss_ink);
+        rl.drawTextEx(font, "Parts", v2(16, models_bottom + 22), 22, 0, pale);
+        rl.drawTextEx(font, bindings.part.hint(pad), v2(194, models_bottom + 26), 17, 0, muted);
         for (s.model.parts(), 0..) |slot, i| {
             const box = partButton(i);
             const selected = !s.generating and s.slot == slot;
@@ -698,12 +699,12 @@ pub const State = struct {
         const title = if (s.generating) "Generator" else std.fmt.bufPrintZ(&title_buf, "{s} material", .{s.slot.name()}) catch unreachable;
         rl.drawTextEx(font, title, v2(ix, 39), 29, 0, pen);
         if (s.generating) s.drawGenerator(font, view) else s.drawMaterial(font, view, pad);
-        const toggle = if (s.tuning) (if (pad) "LB   Orbit" else "G   Orbit") else (if (pad) "LB   Adjust" else "G   Adjust");
+        const toggle = if (s.tuning) boundLabel(bindings.tune, pad, "Orbit") else boundLabel(bindings.tune, pad, "Adjust");
         hud.rect(ix, view.h - 85, 237, 1, rule);
         rl.drawTextEx(font, toggle, v2(ix, view.h - 72), 20, 0, pen);
         rl.drawTextEx(font, if (s.tuning) "Up/down select   Left/right edit" else if (pad) "D-pad or stick to rotate" else "Drag the preview to rotate", v2(ix, view.h - 44), 17, 0, moss_ink);
         rl.drawTextEx(font, s.saveMessage(), v2(16, view.h - 129), 17, 0, pale);
-        const save = if (s.store != null and s.store.?.root != null) (if (pad) "Y   Save & push" else "F   Save & push") else (if (pad) "Y   Save" else "F   Save");
+        const save = boundLabel(bindings.save, pad, bindings.save.name);
         button(font, saveButton(view), save, rl.Color.init(210, 222, 167, 255), forest, 23);
         button(font, modelBack(view), if (pad) "B   Back" else "Esc   Back", tile, pale, 19);
         if (s.model == .hero or (s.generating and s.model == .tree)) {
@@ -745,7 +746,7 @@ pub const State = struct {
             rl.drawTextEx(font, "Base dye", v2(x, 357), 23, 0, pen);
             hud.rect(x + 200, 359, 33, 20, rl.Color.init(finish.red, finish.green, finish.blue, 255));
             hud.rect(x + 202, 43, 31, 23, finish.colorChip());
-            button(font, resetButton(view), if (pad) "L3   Reset adjustments" else "R   Reset adjustments", rl.Color.init(228, 222, 202, 255), pen, 18);
+            button(font, resetButton(view), boundLabel(bindings.reset_color, pad, bindings.reset_color.name), rl.Color.init(228, 222, 202, 255), pen, 18);
         } else if (s.panel == .variation) {
             const label: [:0]const u8 = switch (s.model) { .grass => "Across tufts", .snag => "Across snags", else => "Across trees" };
             rl.drawTextEx(font, label, v2(x, 132), 23, 0, pen);
@@ -798,7 +799,7 @@ pub const State = struct {
                 }
             } else hud.rect(track.x, track.y, end, track.height, color);
             if (@intFromEnum(slider) <= @intFromEnum(Slider.brightness))
-                hud.rect(track.x + track.width * wardrobe.unit(128), track.y - 2, 1, 9, pen);
+                hud.rect(track.x + track.width * wardrobe.unit(wardrobe.neutral), track.y - 2, 1, 9, pen);
             hud.rect(track.x + end - 3, track.y - 4, 6, 13, pen);
         }
         rl.drawTextEx(font, if (pad) "R3   Switch panel" else "C   Switch panel", v2(x, 595), 17, 0, moss_ink);
@@ -855,8 +856,8 @@ test "Cinder startup and reset restore the selected filter mix" {
     for (effects) |effect| {
         const percent: f32 = switch (effect) {
             .bloom => 50, .scanlines, .vignette => 30, .pixelate, .chroma, .depth_blur => 20, .dither => 15,
-            .cga, .palette, .curve => 5, .sepia => 3, .gameboy => 2,
-            .posterize, .mono, .amber, .edges, .vhs, .grain => 0,
+            .edges => 10, .cga, .palette, .curve => 5, .sepia => 3, .gameboy => 2,
+            .posterize, .mono, .amber, .vhs, .grain => 0,
         };
         try std.testing.expectApproxEqAbs(percent, startup.value(effect) * 100, 0.001);
     }
@@ -1134,4 +1135,26 @@ test "plant variation ranges edit and save independently for the selected part" 
     try std.testing.expectEqual((wardrobe.Looks{}).bark, saved.bark);
     s.selectModel(.hero);
     try std.testing.expectEqual(Panel.color, s.panel);
+}
+
+test "directional variation edits reach neutral in either direction" {
+    var s = State{ .screen = .model };
+    s.selectModel(.tree);
+    s.selectSlot(.leaves);
+    s.selectPanel(.variation);
+    s.tuning = true;
+    const pos = v2(0, 0);
+    const size = v2(1000, 720);
+    for (s.panel.sliders()) |slider| {
+        s.finish_slider = slider;
+        const lower = slider == .hue_low or slider == .value_low;
+        s.draft_looks.leaves.hue_low = 0;
+        s.draft_looks.leaves.hue_high = 255;
+        s.draft_looks.leaves.value_low = 0;
+        s.draft_looks.leaves.value_high = 255;
+        for (0..43) |_| {
+            _ = s.update(.{ .right = lower, .left = !lower }, true, pos, size, 0);
+        }
+        try std.testing.expectEqual(@as(u8, 128), s.draft_looks.leaves.channel(slider).*);
+    }
 }

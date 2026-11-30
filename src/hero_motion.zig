@@ -2,6 +2,8 @@ const std = @import("std");
 const V = @import("raylib").Vector3;
 pub const walk_speed: f32 = 3.0;
 pub const sprint_speed: f32 = 5.6;
+pub const guard_speed: f32 = 2.15;
+const jog_speed = walk_speed - 0.25;
 pub const reaction_time: f32 = 0.32;
 
 const Spring = struct {
@@ -40,7 +42,11 @@ pub const Motion = struct {
     pub const stance: f32 = 0.52;
 
     pub fn run(m: *const Motion) f32 {
-        return std.math.clamp((m.speed - (walk_speed - 0.25)) / (sprint_speed - (walk_speed - 0.25)), 0, 1) * @max(0, m.forward);
+        return std.math.clamp((m.speed - jog_speed) / (sprint_speed - jog_speed), 0, 1) * @max(0, m.forward);
+    }
+
+    pub fn runLean(m: *const Motion) f32 {
+        return 0.157 * m.run() * m.moving;
     }
 
     pub fn armSwing(m: *const Motion) f32 {
@@ -67,7 +73,7 @@ pub const Motion = struct {
         const distance = @sqrt(dx * dx + dz * dz);
         const vx = std.math.clamp(dx / dt, -10, 10);
         const vz = std.math.clamp(dz / dt, -10, 10);
-        const turn = std.math.clamp(std.math.atan2(old_face.x * face.z - old_face.z * face.x, old_face.x * face.x + old_face.z * face.z) / dt, -16, 16);
+        const turn = std.math.clamp(@import("arena.zig").angleXZ(old_face, face) / dt, -16, 16);
         const stepping = walk and distance > dt * 0.05;
         const speed = if (stepping) distance / dt else 0;
         m.speed += std.math.clamp(speed - m.speed, -80 * dt, 80 * dt);
@@ -76,7 +82,7 @@ pub const Motion = struct {
         m.forward += std.math.clamp((if (stepping) dz / distance else 1) - m.forward, -22 * dt, 22 * dt);
         m.lateral += std.math.clamp((if (stepping) dx / distance else 0) - m.lateral, -22 * dt, 22 * dt);
         if (stepping) {
-            const sagittal = 1.56 * std.math.clamp(0.55 + 0.45 * distance / (dt * 2.15), 0.8, 2.0) * (1 - 0.15 * @max(0, -m.forward));
+            const sagittal = 1.56 * std.math.clamp(0.55 + 0.45 * distance / (dt * guard_speed), 0.8, 2.0) * (1 - 0.15 * @max(0, -m.forward));
             const stride = std.math.lerp(sagittal, 2 * strafe_reach / stance, @abs(m.lateral));
             m.gait = @mod(m.gait + distance / stride, 1);
         }

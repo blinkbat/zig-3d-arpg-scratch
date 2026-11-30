@@ -19,7 +19,7 @@ fn cameraFor(g: *const sim.Game) rl.Camera3D {
 }
 
 fn heroCamera(g: *const sim.Game, aspect: f32) rl.Camera3D {
-    const target = sim.v(g.pos.x, g.pos.y + 0.9, g.pos.z);
+    const target = g.focusPoint();
     return .{ .position = rl.math.vector3Add(target, sim.v(0, 17.05, 15.35)), .target = target, .up = sim.v(0, 1, 0),
         .projection = .orthographic, .fovy = @max(11.2, 12.76 / aspect) + 0.12 * g.shake };
 }
@@ -98,15 +98,22 @@ pub fn main() !void {
     var args = try std.process.argsWithAllocator(std.heap.page_allocator);
     defer args.deinit();
     _ = args.next();
-    const shots = if (args.next()) |a| blk: {
-        if (!std.mem.eql(u8, a, "--shot") or args.next() != null) return error.UnknownArgument;
-        break :blk true;
-    } else false;
+    const Mode = enum { play, shot, bench };
+    const run: Mode = if (args.next()) |a| blk: {
+        if (args.next() != null) return error.UnknownArgument;
+        if (std.mem.eql(u8, a, "--shot")) break :blk .shot;
+        if (std.mem.eql(u8, a, "--bench")) break :blk .bench;
+        return error.UnknownArgument;
+    } else .play;
+    const shots = run != .play;
     rl.setConfigFlags(.{ .window_hidden = shots, .window_unfocused = shots, .window_resizable = !shots, .vsync_hint = !shots, .msaa_4x_hint = true });
     rl.initWindow(1280, 720, "Cinder Court");
     if (!rl.isWindowReady()) return error.WindowInit;
     defer rl.closeWindow();
-    var renderer = try lighting.Renderer.init();
+    var store = try wardrobe_module.Store.init();
+    defer store.deinit();
+    const looks = try store.load();
+    var renderer = try lighting.Renderer.init(looks.generators);
     defer renderer.deinit();
     var font = try rl.loadFontFromMemory(".ttf", @embedFile("assets/Balthazar-Regular.ttf"), 64, null);
     defer rl.unloadFont(font);
@@ -114,9 +121,7 @@ pub fn main() !void {
     rl.setTextureFilter(font.texture, .trilinear);
     var viewer = Viewer{};
     defer viewer.deinit();
-    var store = try @import("wardrobe.zig").Store.init();
-    defer store.deinit();
-    const looks = try store.load();
+    if (run == .bench) return bench(&renderer, font, looks);
     if (shots) {
         try captures(&renderer, font, looks);
         try captureEditors(&viewer, font, looks, &store);
@@ -187,6 +192,67 @@ pub fn main() !void {
 
 const SceneDraw = enum { live, freeze, reuse };
 
+extern var glad_glFinish: *const fn () callconv(if (@import("builtin").os.tag == .windows) .winapi else .c) void;
+
+// Frame-cost measurement only: scripted inputs exercise each rendering path, not play quality.
+fn bench(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
+    const Scenario = struct { name: []const u8, phase: f32, walk: bool, start: sim.V, crowd: bool = false };
+    const scenarios = [_]Scenario{
+        .{ .name = "night, pibs closing in", .phase = 0.75, .walk = false, .start = sim.v(9, 0, -7.5), .crowd = true },
+        .{ .name = "day, standing", .phase = 0.3, .walk = false, .start = sim.v(0, 0, 3.5) },
+        .{ .name = "day, walking in the grove", .phase = 0.3, .walk = true, .start = sim.v(-11, 0, 9) },
+        .{ .name = "dusk, standing", .phase = 0.49, .walk = false, .start = sim.v(0, 0, 3.5) },
+        .{ .name = "night, walking", .phase = 0.75, .walk = true, .start = sim.v(-11, 0, 9) },
+    };
+    const frames = 360;
+    const ui = menu.State{ .screen = .playing, .looks = looks };
+    for (scenarios) |s| {
+        var g = sim.Game{ .pos = s.start };
+        if (s.crowd) {
+            var k: f32 = 0;
+            for (&g.foes) |*f| if (f.kind == .pib) {
+                f.pos = sim.v(s.start.x - 2 + 2 * k, 0, s.start.z - 2.5);
+                k += 1;
+            };
+        }
+        var driver = Driver{};
+        var phase = s.phase;
+        g.vision.setPhase(phase, null);
+        g.vision.reveal(g.pos);
+        var sim_ns: u64 = 0;
+        var fog_ns: u64 = 0;
+        var draw_ns: u64 = 0;
+        for (0..frames + 30) |i| {
+            const dt: f32 = 1.0 / 60.0;
+            const angle = @as(f32, @floatFromInt(i)) * 0.012;
+            const input = sim.Input{ .move = if (s.walk) sim.v(@cos(angle), 0, @sin(angle)) else sim.zero };
+            const t0 = std.time.nanoTimestamp();
+            phase = @mod(phase + dt / cycle_seconds, 1);
+            g.vision.setPhase(phase, dt);
+            driver.advance(&g, dt, input);
+            const tf = std.time.nanoTimestamp();
+            g.vision.reveal(g.pos);
+            const t1 = std.time.nanoTimestamp();
+            rl.beginDrawing();
+            _ = try draw(renderer, font, &g, phase, false, &ui, g.time, .live);
+            glad_glFinish();
+            const t2 = std.time.nanoTimestamp();
+            rl.endDrawing();
+            if (i >= 30) {
+                sim_ns += @intCast(tf - t0);
+                fog_ns += @intCast(t1 - tf);
+                draw_ns += @intCast(t2 - t1);
+            }
+        }
+        const ms = struct {
+            fn of(ns: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / frames / 1e6;
+            }
+        }.of;
+        std.debug.print("{s:<28} sim {d:>6.3} ms   fog {d:>6.3} ms   draw {d:>6.3} ms\n", .{ s.name, ms(sim_ns), ms(fog_ns), ms(draw_ns) });
+    }
+}
+
 fn draw(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, pad: bool, ui: *const menu.State, fx_time: f32, mode: SceneDraw) !bool {
     rl.clearBackground(.black);
     if (mode == .reuse and !ui.filter.active()) {
@@ -217,11 +283,7 @@ fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phas
 fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe_module.Store) !void {
     const wardrobe = @import("wardrobe.zig");
     const models = std.enums.values(wardrobe.Model);
-    const w = rl.getScreenWidth();
-    const h = rl.getScreenHeight();
-    const width: f32 = @floatFromInt(w);
-    const height: f32 = @floatFromInt(h);
-    var sheet = rl.genImageColor(w, @divTrunc(h, 2) * @as(i32, @intCast((models.len + 1) / 2)), .blank);
+    var sheet = capture_image.thumbnailSheet(models.len);
     defer rl.unloadImage(sheet);
     var editor = menu.State{ .store = store, .screen = .model, .looks = looks, .draft_looks = looks };
     for (models, 0..) |model, i| {
@@ -229,14 +291,12 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe
         rl.beginDrawing();
         defer rl.endDrawing();
         try viewer.draw(model, editor.orbit, editor.draft_looks, editor.shoot_detail);
-        const normal = try screenHash();
         editor.draw(font, false, 0);
         const frame = try capture_image.readScreen();
         defer rl.unloadImage(frame);
         if (model == .hero and !rl.exportImage(frame, "shots/hero-editor.png")) return error.CaptureFailed;
-        const x = @as(f32, @floatFromInt(i % 2)) * width / 2;
-        const y = @as(f32, @floatFromInt(i / 2)) * height / 2;
-        rl.imageDraw(&sheet, frame, rl.Rectangle.init(0, 0, width, height), rl.Rectangle.init(x, y, width / 2, height / 2), .white);
+        if (model == .bloat and !rl.exportImage(frame, "shots/caustic-bloat-editor.png")) return error.CaptureFailed;
+        capture_image.addThumbnail(&sheet, frame, i);
         if (model == .tree) {
             editor.slot = .leaves;
             editor.selectPanel(.texture);
@@ -247,15 +307,22 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe
             try viewer.draw(model, editor.orbit, looks, false);
             editor.draw(font, false, 0);
             try capture_image.saveScreen("shots/material-variation.png");
-            var varied = looks;
+            editor.selectPanel(.color);
+        }
+        // Authors can legitimately choose grayscale or flatten all contrast.
+        // Probe the shader with a known responsive dye after capturing their work.
+        const probe = Looks{};
+        try viewer.draw(model, editor.orbit, probe, false);
+        const normal = try screenHash();
+        if (model == .tree) {
+            var varied = probe;
             varied.leaves.hue_low = 224;
             varied.leaves.hue_high = 224;
             try viewer.draw(model, editor.orbit, varied, false);
             if (normal == try screenHash()) return error.InactiveLeafVariation;
-            editor.selectPanel(.color);
         }
         for (model.parts()) |part| {
-            var changed = editor.draft_looks;
+            var changed = probe;
             wardrobe.material(&changed, part).red ^= 255;
             try viewer.draw(model, editor.orbit, changed, false);
             if (normal == try screenHash()) {
@@ -279,11 +346,7 @@ fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
         .{ .model = .snag, .recipes = .{ .snag = .{ .crown = .splintered, .limbs = .reaching, .trunk = .leaning, .roots = .buttressed } } },
         .{ .model = .grass, .recipes = .{ .grass = .{ .tuft = .clumps, .blade = .broad, .bend = .arching, .arrangement = .swept } } },
     };
-    const w = rl.getScreenWidth();
-    const h = rl.getScreenHeight();
-    const width: f32 = @floatFromInt(w);
-    const height: f32 = @floatFromInt(h);
-    var sheet = rl.genImageColor(w, @divTrunc(h, 2) * 3, .blank);
+    var sheet = capture_image.thumbnailSheet(samples.len);
     defer rl.unloadImage(sheet);
     var editor = menu.State{ .screen = .model, .looks = looks, .draft_looks = looks };
     for (samples, 0..) |sample, i| {
@@ -298,9 +361,7 @@ fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
         editor.draw(font, false, 0);
         const frame = try capture_image.readScreen();
         defer rl.unloadImage(frame);
-        const x = @as(f32, @floatFromInt(i % 2)) * width / 2;
-        const y = @as(f32, @floatFromInt(i / 2)) * height / 2;
-        rl.imageDraw(&sheet, frame, rl.Rectangle.init(0, 0, width, height), rl.Rectangle.init(x, y, width / 2, height / 2), .white);
+        capture_image.addThumbnail(&sheet, frame, i);
     }
     if (!rl.exportImage(sheet, "shots/model-generators.png")) return error.CaptureFailed;
 }
@@ -325,7 +386,13 @@ fn checkCourtMaterials(renderer: *lighting.Renderer) !void {
             .brazier => sim.v(arena.braziers[0].x, 0, arena.braziers[0].z + 2),
             else => arena.hero_start,
         };
-        g.foes[0].pos = sim.v(g.pos.x + 1.5, 0, g.pos.z - 1);
+        g.foes[arena.firstSpawn(.slime).?].pos = sim.v(g.pos.x + 1.5, 0, g.pos.z - 1);
+        g.foes[arena.firstSpawn(.pib).?].pos = sim.v(g.pos.x - 1.5, 0, g.pos.z - 1);
+        if (model == .bloat) {
+            const b = &g.foes[arena.firstSpawn(.bloat).?];
+            b.pos = sim.v(g.pos.x + 2.2, 0, g.pos.z + 1);
+            b.face = sim.v(0, 0, 1);
+        }
         g.vision.reveal(g.pos);
         const parts = model.parts();
         var baseline: u64 = 0;
@@ -347,6 +414,14 @@ fn checkCourtMaterials(renderer: *lighting.Renderer) !void {
     }
 }
 
+fn captureCourt(renderer: *lighting.Renderer, g: *const sim.Game, camera: rl.Camera3D, looks: Looks) !rl.Image {
+    rl.beginDrawing();
+    defer rl.endDrawing();
+    rl.clearBackground(.black);
+    try renderer.draw(g, camera, 0.25, &.{}, 0, looks);
+    return capture_image.readScreen();
+}
+
 // Change only the leaf dye across a known horizontal fog boundary. Visible leaf
 // pixels must stop at the projected floor edge, even high above the trunk.
 fn checkCanopyFog(renderer: *lighting.Renderer) !void {
@@ -359,7 +434,7 @@ fn checkCanopyFog(renderer: *lighting.Renderer) !void {
     for (0..vision.side) |row| {
         const z = (@as(f32, @floatFromInt(row)) + 0.5) * vision.cell_size - vision.span / 2;
         const level: u8 = if (z < edge_z) 255 else 0;
-        @memset(g.vision.pixels[row * vision.side..][0..vision.side], rl.Color.init(level, level, 0, 0));
+        g.vision.fillRows(row, row + 1, rl.Color.init(level, level, 0, 0));
     }
     const edge = rl.getWorldToScreen(sim.v(tree.x, arena.floor_y, edge_z), camera).y;
     var frames: [2]rl.Image = undefined;
@@ -368,11 +443,7 @@ fn checkCanopyFog(renderer: *lighting.Renderer) !void {
     for (&frames, 0..) |*frame, i| {
         var looks = Looks{};
         looks.leaves.red = if (i == 0) 0 else 255;
-        rl.beginDrawing();
-        defer rl.endDrawing();
-        rl.clearBackground(.black);
-        try renderer.draw(&g, camera, 0.25, &.{}, 0, looks);
-        frame.* = try capture_image.readScreen();
+        frame.* = try captureCourt(renderer, &g, camera, looks);
         count += 1;
     }
     var revealed: usize = 0;
@@ -389,6 +460,44 @@ fn checkCanopyFog(renderer: *lighting.Renderer) !void {
         }
     }
     if (revealed < 50) return error.CanopyMissingInsideFloorFog;
+}
+
+// Hide the floor beneath a visible ruin. Its foreground leaf silhouette should
+// exactly match the fully revealed scene, where only the depth buffer occludes leaves.
+fn checkCanopyOverRuin(renderer: *lighting.Renderer) !void {
+    const arena = @import("arena.zig");
+    var g = sim.Game{};
+    const camera = cameraFor(&g);
+    const ruin = arena.ruins[1];
+    const top = rl.getWorldToScreen(sim.v(ruin.x - ruin.w, ruin.top, ruin.z - ruin.d), camera);
+    const bottom = rl.getWorldToScreen(sim.v(ruin.x + ruin.w, arena.floor_y, ruin.z + ruin.d), camera);
+    const x0: i32 = @intFromFloat(@ceil(top.x) + 2);
+    const y0: i32 = @intFromFloat(@ceil(top.y) + 2);
+    const x1: i32 = @intFromFloat(@floor(bottom.x) - 2);
+    const y1: i32 = @intFromFloat(@floor(bottom.y) - 2);
+    var frames: [4]rl.Image = undefined;
+    var count: usize = 0;
+    defer for (frames[0..count]) |frame| rl.unloadImage(frame);
+    for (&frames, 0..) |*frame, i| {
+        const floor: u8 = if (i < 2) 255 else 0;
+        g.vision.fillRows(0, @import("vision.zig").side, rl.Color.init(floor, floor, 255, 255));
+        var looks = Looks{};
+        looks.leaves.red = if (i % 2 == 0) 0 else 255;
+        frame.* = try captureCourt(renderer, &g, camera, looks);
+        count += 1;
+    }
+    var leaves: usize = 0;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const expected = rl.getImageColor(frames[0], x, y).r != rl.getImageColor(frames[1], x, y).r;
+            const visible = rl.getImageColor(frames[2], x, y).r != rl.getImageColor(frames[3], x, y).r;
+            if (expected != visible) return error.RuinClipsForegroundCanopy;
+            leaves += @intFromBool(expected);
+        }
+    }
+    if (leaves < 50) return error.MissingRuinCanopyOverlap;
 }
 
 // An isolated model render cannot detect a primitive-mode change after court geometry.
@@ -408,7 +517,7 @@ fn checkHeroBatch(renderer: *const lighting.Renderer, g: *const sim.Game) !void 
         rl.clearBackground(.black);
         rl.beginMode3D(camera);
         rl.gl.rlDisableBackfaceCulling();
-        art.world(&renderer.grove, g.pos, .view);
+        art.world(&renderer.grove, g.pos, .view, .{ .id = rl.gl.rlGetShaderIdDefault(), .locs = rl.gl.rlGetShaderLocsDefault() });
         if (pass == .flushed) rl.gl.rlDrawRenderBatchActive();
         if (pass != .court_only) @import("hero.zig").draw(&actors.rig, renderer.paper.id, false);
         rl.endMode3D();
@@ -506,55 +615,115 @@ fn checkMovingShadows(renderer: *lighting.Renderer, looks: Looks) !void {
     defer rl.unloadImage(last);
 }
 
+noinline fn captureBloat(renderer: *lighting.Renderer, font: rl.Font, play: menu.State) !void {
+    var scene = sim.Game{};
+    for (&scene.foes) |*foe| foe.hp = 0;
+    scene.foes[0] = .spawn(.bloat, sim.v(scene.pos.x, 0, scene.pos.z - 1.15));
+    scene.foes[1] = .spawn(.bloat, sim.v(scene.pos.x + 3.25, 0, scene.pos.z - 1));
+    try capture(renderer, font, &scene, 0.18, play, "shots/caustic-bloat.png");
+    scene.update(.{ .attack = true, .aim = sim.v(0, 0, -1) });
+    for (0..110) |_| scene.update(.{});
+    if (scene.foes[0].hp != 0 or scene.gas[0].remaining == 0) return error.MissingBloatBurst;
+    try capture(renderer, font, &scene, 0.18, play, "shots/caustic-gas.png");
+    scene = sim.Game{};
+    for (&scene.foes) |*foe| foe.hp = 0;
+    scene.foes[0] = .spawn(.bloat, sim.v(-1.8, 0, scene.pos.z - 0.6));
+    scene.foes[1] = .spawn(.bloat, sim.v(1.8, 0, scene.pos.z - 4.55));
+    scene.vision.setPhase(0.75, null);
+    const edge_opacity = scene.vision.visibility(scene.pos, scene.foes[1].pos);
+    if (edge_opacity <= 0 or edge_opacity >= 1) return error.ExpectedBloatAtFogEdge;
+    try capture(renderer, font, &scene, 0.75, play, "shots/caustic-bloat-night.png");
+}
+
 fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     try std.fs.cwd().makePath("shots");
     var g = sim.Game{};
     g.vision.reveal(g.pos);
     const play = menu.State{ .screen = .playing, .looks = looks };
+    try captureBloat(renderer, font, play);
     try checkHeroBatch(renderer, &g);
     try checkCourtMaterials(renderer);
     try checkCanopyFog(renderer);
-    try lighting.checkWardenLayers(renderer);
+    try checkCanopyOverRuin(renderer);
+    try lighting.checkFoeLayers(renderer);
     try checkFrozenFrame(renderer, font, &g);
     try checkLensEffects();
     try checkSlashExposure(renderer, font);
     try checkMovingShadows(renderer, looks);
-    var tired = g;
-    tired.stamina = 0;
-    tired.update(.{ .attack = true });
-    try capture(renderer, font, &tired, 0.18, play, "shots/stamina-denied.png");
-    var locked = g;
-    locked.update(.{ .toggle_lock = true });
-    for (0..45) |_| locked.update(.{ .move = sim.v(-1, 0, 0) });
-    try capture(renderer, font, &locked, 0.18, play, "shots/lock-on.png");
-    var slash = g;
-    slash.update(.{ .attack = true, .aim = sim.v(1, 0, 0) });
-    while (slash.action == .swing and slash.actionProgress() < 0.43) slash.update(.{});
-    try capture(renderer, font, &slash, 0.18, play, "shots/slash.png");
-    var explored = g;
-    for (0..150) |_| explored.update(.{ .move = sim.v(1, 0, 0), .run = true });
-    try capture(renderer, font, &explored, 0.18, play, "shots/fog-of-war.png");
-    var edge = g;
-    edge.pos = sim.v(0, 0, 0);
-    edge.foes[0].pos = sim.v(4.84, 0, 0);
-    edge.vision.reveal(edge.pos);
-    try capture(renderer, font, &edge, 0.75, play, "shots/fog-edge-night.png");
-    var perimeter = sim.Game{ .pos = sim.v(6.8, 0, 2.2) };
-    for (0..18) |_| perimeter.update(.{ .move = sim.v(-0.55, 0, 0.75) });
-    try capture(renderer, font, &perimeter, 0.18, play, "shots/hero-in-game.png");
-    var grove = sim.Game{ .pos = sim.v(-11.0, 0, 9.4) };
-    for (&grove.foes) |*foe| foe.hp = 0;
-    try capture(renderer, font, &grove, 0.18, play, "shots/grove.png");
-    var approach = g;
-    try capture(renderer, font, &approach, 0.18, play, "shots/tree-fog-edge.png");
-    for (0..78) |_| approach.update(.{ .move = sim.v(-0.9, 0, 0.42) });
-    try capture(renderer, font, &approach, 0.18, play, "shots/tree-fog-reveal.png");
+    var scene = g;
+    scene.stamina = 0;
+    scene.update(.{ .attack = true });
+    try capture(renderer, font, &scene, 0.18, play, "shots/stamina-denied.png");
+    scene = g;
+    scene.update(.{ .toggle_lock = true });
+    for (0..45) |_| scene.update(.{ .move = sim.v(-1, 0, 0) });
+    try capture(renderer, font, &scene, 0.18, play, "shots/lock-on.png");
+    scene = g;
+    scene.update(.{ .attack = true, .aim = sim.v(1, 0, 0) });
+    while (scene.action == .swing and scene.actionProgress() < 0.43) scene.update(.{});
+    try capture(renderer, font, &scene, 0.18, play, "shots/slash.png");
+    scene = g;
+    for (0..150) |_| scene.update(.{ .move = sim.v(1, 0, 0), .run = true });
+    try capture(renderer, font, &scene, 0.18, play, "shots/fog-of-war.png");
+    scene = g;
+    scene.pos = sim.v(0, 0, 0);
+    scene.foes[0].pos = sim.v(4.84, 0, 0);
+    scene.vision.reveal(scene.pos);
+    try capture(renderer, font, &scene, 0.75, play, "shots/fog-edge-night.png");
+    var lens = play;
+    lens.filter = .{};
+    lens.filter.set(.depth_blur, 0.8);
+    lens.filter.set(.bloom, 0.75);
+    lens.filter.set(.vignette, 0.45);
+    try capture(renderer, font, &scene, 0.43, lens, "shots/court-lens.png");
+    scene = sim.Game{ .pos = sim.v(6.8, 0, 2.2) };
+    for (0..18) |_| scene.update(.{ .move = sim.v(-0.55, 0, 0.75) });
+    try capture(renderer, font, &scene, 0.18, play, "shots/hero-in-game.png");
+    scene = sim.Game{ .pos = sim.v(-11.0, 0, 9.4) };
+    for (&scene.foes) |*foe| foe.hp = 0;
+    try capture(renderer, font, &scene, 0.18, play, "shots/grove.png");
     var edited = play;
     edited.looks.generators = .{
         .tree = .{ .branching = .opposite_pairs, .leaf_shape = .lobed, .arrangement = .opposite, .crown = .spreading },
         .grass = .{ .tuft = .clumps, .bend = .arching }, .snag = .{ .trunk = .leaning, .crown = .splintered },
     };
-    try capture(renderer, font, &grove, 0.18, edited, "shots/grove-edited.png");
+    try capture(renderer, font, &scene, 0.18, edited, "shots/grove-edited.png");
+    scene = sim.Game{};
+    for (&scene.foes) |*foe| foe.hp = 0;
+    const attacker = &scene.foes[0];
+    attacker.* = .spawn(.pib, sim.v(1.2, 0, 2.5));
+    attacker.state = .windup;
+    attacker.timer = 0.22;
+    attacker.face = sim.dirXZ(attacker.pos, scene.pos);
+    const walker = &scene.foes[1];
+    walker.* = .spawn(.pib, sim.v(-1.6, 0, 2.6));
+    walker.stride = 0.9;
+    walker.face = sim.v(0.6, 0, 0.8);
+    try capture(renderer, font, &scene, 0.18, play, "shots/pib.png");
+    var ooze = sim.Game{};
+    for (&ooze.foes) |*foe| foe.hp = 0;
+    ooze.foes[0] = .spawn(.slime, sim.v(1.2, 0, 2.3));
+    ooze.foes[0].face = sim.dirXZ(ooze.foes[0].pos, ooze.pos);
+    ooze.foes[0].state = .windup;
+    ooze.foes[0].timer = 0.25;
+    ooze.foes[1] = .spawn(.slime_half, sim.v(-1.5, 0, 2.6));
+    ooze.foes[1].state = .chase;
+    ooze.foes[1].stride = 1.4;
+    ooze.foes[1].face = sim.v(0.6, 0, 0.8);
+    ooze.foes[2] = .spawn(.slime_quarter, sim.v(-0.4, 0, 1.7));
+    ooze.poison = 2;
+    ooze.poison_rate = 1;
+    for (0..6) |_| ooze.fx.burst(.spore, ooze.foes[0].pos, sim.zero, 1, 0.2);
+    ooze.fx.burst(.goo, ooze.foes[2].pos, sim.v(1, 0, 0), 6, 0.6);
+    try capture(renderer, font, &ooze, 0.18, play, "shots/slime.png");
+    const wall = @import("arena.zig").ruins[0];
+    scene = sim.Game{ .pos = sim.v(wall.x - wall.w + 0.3, 0, wall.z - wall.d - 0.45) };
+    for (&scene.foes) |*foe| foe.hp = 0;
+    try capture(renderer, font, &scene, 0.18, play, "shots/hidden-hero.png");
+    scene = g;
+    try capture(renderer, font, &scene, 0.18, play, "shots/tree-fog-edge.png");
+    for (0..78) |_| scene.update(.{ .move = sim.v(-0.9, 0, 0.42) });
+    try capture(renderer, font, &scene, 0.18, play, "shots/tree-fog-reveal.png");
     try capture(renderer, font, &g, 0.18, .{ .looks = looks }, "shots/menu.png");
     inline for (comptime std.enums.values(retro.Filter)) |preset| {
         const suffix = switch (preset) {
@@ -568,21 +737,15 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "shots/filters.png");
     try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .controls, .return_to = .paused }, "shots/controls.png");
     try capture(renderer, font, &g, 0.77, play, "shots/court-night.png");
-    var lens = play;
-    lens.filter = .{};
-    lens.filter.set(.depth_blur, 0.8);
-    lens.filter.set(.bloom, 0.75);
-    lens.filter.set(.vignette, 0.45);
-    try capture(renderer, font, &edge, 0.43, lens, "shots/court-lens.png");
     g.pos = sim.v(-0.5, 0, 0.9);
     g.foes[0].pos = sim.v(0.5, 0, 0);
     const aim = sim.dirXZ(g.pos, g.foes[0].pos);
     g.update(.{ .heavy = true, .aim = aim });
     for (0..120) |_| {
         g.update(.{ .aim = aim });
-        if (g.foes[0].hp < sim.foe_hp) break;
+        if (g.foes[0].hp < g.foes[0].max_hp) break;
     }
-    if (g.foes[0].hp == sim.foe_hp) return error.HeavyCaptureMissed;
+    if (g.foes[0].hp == g.foes[0].max_hp) return error.HeavyCaptureMissed;
     for (0..5) |_| g.update(.{});
     try capture(renderer, font, &g, 0.43, play, "shots/heavy-impact.png");
 

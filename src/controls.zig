@@ -107,10 +107,18 @@ pub const Frame = struct {
 };
 
 fn stick(x: f32, y: f32) sim.V {
+    const deadzone: f32 = 0.23;
     const radius = @sqrt(x * x + y * y);
-    if (radius <= 0.2) return sim.zero;
-    const strength = @min(1, (radius - 0.2) / 0.8);
+    if (radius <= deadzone) return sim.zero;
+    const strength = @min(1, (radius - deadzone) / (1 - deadzone));
     return sim.v(x * strength / radius, 0, y * strength / radius);
+}
+
+test "stick filters radial drift and scales smoothly to full strength" {
+    try std.testing.expectEqual(sim.zero, stick(0.16, -0.16));
+    try std.testing.expectEqual(sim.zero, stick(0.23, 0));
+    try std.testing.expectApproxEqAbs(@as(f32, -0.01 / 0.77), stick(0, -0.24).z, 0.00001);
+    try std.testing.expectEqual(sim.v(1, 0, 0), stick(1, 0));
 }
 
 fn keyAxis(pos: rl.KeyboardKey, neg: rl.KeyboardKey) f32 {
@@ -629,7 +637,10 @@ test "controller-only menu and combat drive the selected XInput motors through i
 
     var g = sim.Game{ .pos = sim.zero };
     for (&g.foes) |*foe| foe.hp = 0;
-    g.foes[0] = .{ .pos = sim.v(0, 0, -1.25), .face = sim.v(0, 0, 1), .state = .windup, .timer = sim.tick };
+    g.foes[0] = .spawn(.pib, sim.v(0, 0, -1.25));
+    g.foes[0].face = sim.v(0, 0, 1);
+    g.foes[0].state = .windup;
+    g.foes[0].timer = sim.tick;
     Pad.raw.right_y = 32767;
     g.update(Pad.sample(&c, 0x0100, 0).input);
     try std.testing.expectEqual(.parry, g.feedback);

@@ -9,9 +9,26 @@ const art = @import("art.zig");
 const capture_image = @import("capture.zig");
 const V = rl.Vector3.init;
 
+pub const Framing = struct { target_y: f32, height: f32, width: f32, pitch: f32 = 0.12 };
+
+pub fn framing(model: wardrobe.Model) Framing {
+    return switch (model) {
+        .hero => .{ .target_y = 0.99, .height = 2.64, .width = 3.12 },
+        .slime => .{ .target_y = 0.32, .height = 1.3, .width = 1.9 },
+        .pib => .{ .target_y = 0.78, .height = 1.95, .width = 2.7 },
+        .bloat => .{ .target_y = 1.26, .height = 2.1, .width = 2.3 },
+        .tree => .{ .target_y = 1.8, .height = 5.3, .width = 7.3 },
+        .snag => .{ .target_y = 1.8, .height = 4.8, .width = 5.8 },
+        .grass => .{ .target_y = 0.23, .height = 1.0, .width = 1.9, .pitch = 0.32 },
+        .ruins => .{ .target_y = arena.ruins[0].top / 2, .height = 3.7, .width = 5.4, .pitch = 0.32 },
+        .brazier => .{ .target_y = 0.32, .height = 1.28, .width = 1.8, .pitch = 0.32 },
+        .floor => .{ .target_y = 0, .height = 4.9, .width = 7.4, .pitch = 0.84 },
+    };
+}
+
 pub const Orbit = struct {
     yaw: f32 = -0.12,
-    pitch: f32 = 0.12,
+    pitch: f32 = framing(.hero).pitch,
 
     pub fn turn(o: *Orbit, horizontal: f32, vertical: f32) void {
         o.yaw = @mod(o.yaw + horizontal, std.math.tau);
@@ -23,16 +40,7 @@ pub const Orbit = struct {
         const c = @cos(o.yaw);
         const h = @cos(o.pitch);
         const y = @sin(o.pitch);
-        const frame: struct { target_y: f32, height: f32, width: f32 } = switch (model) {
-            .hero => .{ .target_y = 0.99, .height = 2.64, .width = 3.12 },
-            .warden => .{ .target_y = 0.85, .height = 2.3, .width = 3.5 },
-            .tree => .{ .target_y = 1.8, .height = 5.3, .width = 7.3 },
-            .snag => .{ .target_y = 1.8, .height = 4.8, .width = 5.8 },
-            .grass => .{ .target_y = 0.23, .height = 1.0, .width = 1.9 },
-            .ruins => .{ .target_y = arena.ruins[0].top / 2, .height = 3.7, .width = 5.4 },
-            .brazier => .{ .target_y = 0.32, .height = 1.28, .width = 1.8 },
-            .floor => .{ .target_y = 0, .height = 4.9, .width = 7.4 },
-        };
+        const frame = framing(model);
         return .{ .position = V(5 * s * h, frame.target_y + 5 * y, 5 * c * h), .target = V(0, frame.target_y, 0), .up = V(-s * y, h, -c * y), .projection = .orthographic, .fovy = @max(frame.height, frame.width / aspect) };
     }
 };
@@ -40,7 +48,7 @@ pub const Orbit = struct {
 const Material = struct {
     texture: rl.Texture2D,
     cloth: rl.Shader,
-    finishes: @import("wardrobe.zig").Uniforms,
+    finishes: wardrobe.Uniforms,
     light: i32,
     eye: i32,
     lantern: i32,
@@ -48,7 +56,7 @@ const Material = struct {
     fn init() !Material {
         const texture = try hero.loadPaper();
         errdefer rl.unloadTexture(texture);
-        const fragment = "#version 330\n" ++ @import("wardrobe.zig").shader_material_data ++ @embedFile("hero_material.glsl") ++ @embedFile("hero.frag");
+        const fragment = "#version 330\n" ++ wardrobe.material_glsl ++ @embedFile("hero.frag");
         const cloth = try rl.loadShaderFromMemory(@embedFile("hero.vert"), fragment);
         if (cloth.id == rl.gl.rlGetShaderIdDefault()) return error.ModelShader;
         return .{ .texture = texture, .cloth = cloth, .eye = rl.getShaderLocation(cloth, "viewDir"), .finishes = .init(cloth), .lantern = rl.getShaderLocation(cloth, "lanternPos"), .light = rl.getShaderLocation(cloth, "keyLight") };
@@ -90,7 +98,7 @@ const preview_origin = V(0, 0, 0);
 const preview_loop_ticks = 168;
 fn mannequin() sim.Game {
     var g = sim.Game{ .pos = preview_origin, .face = V(0, 0, 1) };
-    for (&g.foes) |*foe| foe.hp = 0;
+    g.clearFoes();
     return g;
 }
 
@@ -131,16 +139,17 @@ pub const Viewer = struct {
                 .guard => input.guard = true,
                 .block, .parry => {
                     input.guard = phase >= (if (clip == .block) @as(usize, 8) else 34) and phase < 122;
-                    if (phase == 44) g.foes[0] = .{ .pos = V(0, 0, 1.30), .face = V(0, 0, -1), .state = .windup, .timer = sim.tick };
+                    if (phase == 44) {
+                        g.foes[0] = .spawn(.pib, V(0, 0, 1.30));
+                        g.foes[0].face = V(0, 0, -1);
+                        g.foes[0].state = .windup;
+                        g.foes[0].timer = sim.tick;
+                    }
                 },
                 .slash => input.attack = cue,
                 .heavy => input.heavy = cue,
                 .roll => input.roll = cue,
-                .stagger => if (cue) {
-                    g.action = .stagger;
-                    g.timer = sim.stagger_time;
-                    g.duration = sim.stagger_time;
-                },
+                .stagger => if (cue) g.start(.stagger),
                 .fallen => g.state = .dead,
             }
             g.stamina = sim.max_stamina;
@@ -161,21 +170,18 @@ pub const Viewer = struct {
 
     pub fn draw(viewer: *Viewer, model: wardrobe.Model, orbit: Orbit, looks: wardrobe.Looks, shoot_detail: bool) !void {
         if (viewer.material == null) viewer.material = try Material.init();
-        switch (model) {
-            .tree, .snag, .grass => if (viewer.plant == null or viewer.plant.?.model != model or !viewer.plant.?.recipes.matches(looks.generators, model.generator().?)) {
-                const next = try grove.Specimen.init(model, looks.generators);
-                if (viewer.plant) |p| p.deinit();
-                viewer.plant = next;
-            },
-            else => {},
-        }
-        const m = viewer.material.?;
+        const m = &viewer.material.?;
         const w = @max(1, rl.getScreenWidth());
         const h = @max(1, rl.getScreenHeight());
         const width: f32 = @floatFromInt(w);
         const height: f32 = @floatFromInt(h);
         var camera = orbit.camera(model, width / height);
         if (model.generator()) |kind| {
+            if (viewer.plant == null or viewer.plant.?.kind != kind or !viewer.plant.?.recipes.matches(looks.generators, kind)) {
+                const next = try grove.Specimen.init(kind, looks.generators);
+                if (viewer.plant) |p| p.deinit();
+                viewer.plant = next;
+            }
             const inspecting = shoot_detail and model == .tree;
             if (inspecting or !looks.generators.matches(.{}, kind)) {
                 const plant = viewer.plant.?;
@@ -212,7 +218,9 @@ pub const Viewer = struct {
                 rl.setShaderValue(m.cloth, m.lantern, &lamp, .vec3);
                 hero.draw(&actors.rig, m.texture.id, false);
             },
-            .warden => art.previewWarden(),
+            .slime => art.previewSlime(m.texture.id),
+            .pib => art.previewPib(m.texture.id),
+            .bloat => @import("bloat.zig").preview(m.texture.id),
             .tree, .snag, .grass => viewer.plant.?.draw(model == .tree and shoot_detail),
             .ruins => art.previewRuin(),
             .brazier => art.brazier(V(0, arena.braziers[0].y, 0)),
@@ -254,14 +262,13 @@ pub const Viewer = struct {
             }
         }
         const side = rl.getScreenHeight();
-        const span: f32 = @floatFromInt(side);
-        const left: f32 = @floatFromInt(@divTrunc(rl.getScreenWidth() - side, 2));
+        const square = squareView();
         const tile = 288;
         const frames = 28;
-        var film = rl.genImageColor(tile * studies.len, tile * frames, .blank);
-        defer rl.unloadImage(film);
-        var poses = rl.genImageColor(side * 3, side * @as(i32, (studies.len + 2) / 3), .blank);
-        defer rl.unloadImage(poses);
+        var film = capture_image.Sheet.init(studies.len * frames, studies.len, tile, tile);
+        defer film.deinit();
+        var poses = capture_image.Sheet.init(studies.len, 3, side, side);
+        defer poses.deinit();
         for (studies, 0..) |study, col| {
             const clip = study.clip;
             viewer.reset(clip);
@@ -271,17 +278,15 @@ pub const Viewer = struct {
                 rl.beginDrawing();
                 defer rl.endDrawing();
                 try viewer.draw(.hero, .{ .yaw = study.yaw }, looks, false);
-                rl.drawTextEx(font, clip.name(), rl.Vector2.init(left + 20, span - 48), 30, 0.4, rl.Color.init(74, 61, 54, 255));
+                captionSquare(font, clip.name(), square, 30);
                 const screen = try capture_image.readScreen();
                 defer rl.unloadImage(screen);
-                const src = rl.Rectangle.init(left, 0, span, span);
-                if (frame == study.peak) {
-                    rl.imageDraw(&poses, screen, src, rl.Rectangle.init(span * @as(f32, @floatFromInt(col % 3)), span * @as(f32, @floatFromInt(col / 3)), span, span), .white);
-                }
-                rl.imageDraw(&film, screen, src, rl.Rectangle.init(tile * @as(f32, @floatFromInt(col)), tile * @as(f32, @floatFromInt(frame)), tile, tile), .white);
+                if (frame == study.peak) poses.add(screen, square, col);
+                film.add(screen, square, frame * studies.len + col);
             }
         }
-        if (!rl.exportImage(poses, "shots/hero-actions.png") or !rl.exportImage(film, "shots/hero-motion-strip.png")) return error.CaptureFailed;
+        try poses.save("hero-actions.png");
+        try film.save("hero-motion-strip.png");
     }
 
     pub fn captureSheet(viewer: *Viewer, font: rl.Font, looks: wardrobe.Looks) !void {
@@ -295,22 +300,32 @@ pub const Viewer = struct {
             .{ "Below", .{ .yaw = 0, .pitch = -half_pi } },
         };
         const side = rl.getScreenHeight();
-        const span: f32 = @floatFromInt(side);
-        var sheet = rl.genImageColor(side * 3, side * 2, .blank);
-        defer rl.unloadImage(sheet);
+        const square = squareView();
+        var sheet = capture_image.Sheet.init(views.len, 3, side, side);
+        defer sheet.deinit();
         for (views, 0..) |sample, i| {
             rl.beginDrawing();
             defer rl.endDrawing();
             try viewer.draw(.hero, sample[1], looks, false);
-            const left: f32 = @floatFromInt(@divTrunc(rl.getScreenWidth() - side, 2));
-            rl.drawTextEx(font, sample[0], rl.Vector2.init(left + 20, span - 47), 25, 0.4, rl.Color.init(74, 61, 54, 255));
+            captionSquare(font, sample[0], square, 25);
             const frame = try capture_image.readScreen();
             defer rl.unloadImage(frame);
-            rl.imageDraw(&sheet, frame, .{ .x = left, .y = 0, .width = span, .height = span }, .{ .x = span * @as(f32, @floatFromInt(i % 3)), .y = span * @as(f32, @floatFromInt(i / 3)), .width = span, .height = span }, .white);
+            sheet.add(frame, square, i);
         }
-        if (!rl.exportImage(sheet, "shots/hero-turnaround.png")) return error.CaptureFailed;
+        try sheet.save("hero-turnaround.png");
     }
 };
+
+// The centered square of the window that capture sheets crop to.
+fn squareView() rl.Rectangle {
+    const side = rl.getScreenHeight();
+    const span: f32 = @floatFromInt(side);
+    return .{ .x = @floatFromInt(@divTrunc(rl.getScreenWidth() - side, 2)), .y = 0, .width = span, .height = span };
+}
+
+fn captionSquare(font: rl.Font, text: [:0]const u8, square: rl.Rectangle, size: f32) void {
+    rl.drawTextEx(font, text, rl.Vector2.init(square.x + 20, square.height - 48), size, 0.4, rl.Color.init(74, 61, 54, 255));
+}
 
 test "viewer plays live game actions and advances cloth independently of render rate" {
     var a = Viewer{};
