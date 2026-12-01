@@ -336,14 +336,12 @@ fn slimePose(foe: game.Foe, time: f32) slime.Pose {
     var pose = slime.Pose{ .pos = foe.pos, .face = foe.face, .size = foe.tune().size, .clock = time };
     const t = foe.attackProgress();
     switch (foe.state) {
-        // Each hop bunches up, springs tall in the air, and squashes on landing.
         .chase => {
             pose.hop = foe.hop();
             pose.stretch = 1 + 0.2 * @sin(foe.stride);
             pose.lean = 0.14 * pose.hop;
         },
         .idle => pose.stretch = 1 + 0.045 * @sin(time * 2.6 + foe.pos.x),
-        // Swell and rear back, then throw the whole mass forward.
         .windup => {
             const swell = melee.ease(t, 0, 0.8);
             const throw = melee.ease(t, 0.85, 1);
@@ -377,7 +375,6 @@ fn pibPose(foe: game.Foe) pib.Pose {
     var pose = pib.Pose{ .pos = foe.pos, .face = foe.face, .stride = foe.stride };
     const t = foe.attackProgress();
     switch (foe.state) {
-        // Heave the blade overhead, hang at the top, then let the weight drag it down.
         .windup => {
             const heave = melee.ease(t, 0, 0.55);
             const cock = melee.ease(t, 0.55, 0.84);
@@ -480,7 +477,6 @@ pub const Actors = struct {
             rl.setShaderValue(shader, opacity, &a.visibility[i], .float);
             a.drawFoe(i, figures, shader, rl.gl.rlGetTextureIdDefault());
             if (pose.hasMembrane()) {
-                // The gel casts a thinner, dithered shadow than the eye and veins inside it.
                 const thin = 0.5 * a.visibility[i];
                 rl.gl.rlDrawRenderBatchActive();
                 rl.setShaderValue(shader, opacity, &thin, .float);
@@ -515,7 +511,6 @@ pub const Actors = struct {
     }
 };
 
-// Paper figures are posed once per frame, then every shadow and view pass replays the same buffers.
 pub const Figures = struct {
     hero: paper.Mesh = .{},
     foes: [game.foe_slots]paper.Mesh = @splat(.{}),
@@ -559,7 +554,6 @@ test "lamp face culling keeps straddling geometry, rolled swords and fallen figu
         g.duration = 1;
         for (0..25) |i| {
             g.timer = 1 - f(i) / 24;
-            // Put the cutting tip on a cube-face seam with the body outside.
             g.pos = v(0, 0, 0);
             var hero = Actors.init(&g).hero;
             const tip = hero.body.pt(hero.stroke.localEdge(1));
@@ -766,7 +760,6 @@ pub fn opaqueEffects(g: *const game.Game) void {
                 const end = rl.math.vector3Subtract(p.pos, rl.math.vector3Scale(p.velocity, if (p.kind == .goo) 0.04 else 0.025));
                 rl.drawCylinderEx(p.pos, end, s * (if (p.kind == .goo) @as(f32, 0.8) else 0.55), 0, if (p.kind == .goo) 5 else 3, color);
             },
-            // A bubble swells as it rises, then pops.
             .bubble => rl.drawCube(p.pos, p.size * (1.4 - age), p.size * (1.4 - age), p.size * (1.4 - age), color),
             else => rl.drawCube(p.pos, s, s * 1.23, s, color),
         }

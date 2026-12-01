@@ -22,7 +22,6 @@ pub fn saveScreen(comptime name: []const u8) !void {
     try saveImage(image, name);
 }
 
-// A grid of equal cells, each holding one captured frame scaled to fit.
 pub const Sheet = struct {
     image: rl.Image,
     columns: usize,
@@ -37,7 +36,6 @@ pub const Sheet = struct {
         };
     }
 
-    // Two columns of half-size screens.
     pub fn thumbnails(count: usize) Sheet {
         return init(count, 2, @divTrunc(rl.getScreenWidth(), 2), @divTrunc(rl.getScreenHeight(), 2));
     }

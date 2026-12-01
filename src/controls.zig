@@ -709,7 +709,6 @@ test "controller-only menu and combat drive the selected XInput motors through i
     Pad.connected = true;
     _ = c.readPad(0.8, Pad);
     {
-        // This is the same deferred stop the window loop installs at startup.
         defer c.stop();
         c.rumble(g.motor_low, g.motor_high);
         try Pad.expectMotors(61602, 50461);

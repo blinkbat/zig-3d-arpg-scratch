@@ -312,7 +312,6 @@ fn head(p: Paper) void {
     p.join(&chin, &cheeks, skin);
     p.join(&cheeks, &temple, skin);
     p.fan(v(0, 1.232, 0.043), &chin, leather);
-    // A scalloped fringe shades the eyes and drops into a dark bob at the nape.
     var hairline = ring(7, v(0, 0, 0.018), 0.254, 0.224);
     for (&hairline) |*a| a.y = 1.385 + 0.50 * a.z;
     const roots = ring(7, v(0, 1.56, 0.018), 0.258, 0.224);
@@ -364,7 +363,6 @@ fn clothes(body: Paper) void {
     const inner = ring(8, v(0, 1.09, 0), 0.26, 0.167);
     p.join(&waist, &inner, undershirt);
     var neck: [12]V = undefined;
-    // Shared edge loops close the back and both side seams. A front vent exposes the brown layer.
     var upper: [12]V = undefined;
     var skirt: [12]V = undefined;
     const levels = [_]f32{ 0.925, 0.57, 0.415, 0.52, 0.52, 0.50, 0.49, 0.50, 0.52, 0.52, 0.415, 0.57 };

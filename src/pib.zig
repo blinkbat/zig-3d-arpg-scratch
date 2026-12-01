@@ -56,8 +56,6 @@ pub const Pose = struct {
             .fall_cos = @cos(topple), .fall_sin = @sin(topple) };
     }
 
-    // Legs stay planted; everything above the hips leans and waddles about the hip line.
-    // A trip topples the whole figure forward onto its gut.
     fn point(p: Pose, a: V, grounded: bool, lean_pose: Lean) V {
         var x = a.x;
         var y = a.y;
@@ -80,7 +78,6 @@ pub const Pose = struct {
         return melee.worldPoint(p.pos, p.face, 0, v(-x, y, z));
     }
 
-    // Both hands share one grip, held low in front of the gut and swung over the shoulder.
     fn grip(p: Pose) V {
         const rest = v(0.08, 0.62, 0.36);
         const raised = v(0.06, 1.42, -0.02);
@@ -136,7 +133,6 @@ const Paper = struct {
     }
 };
 
-// Short rigid stumps: each swings whole from the hip with no knee.
 fn legs(p: Paper) void {
     const ground = p.planted();
     const cloth = ground.painted(.trousers);
@@ -159,7 +155,6 @@ fn legs(p: Paper) void {
     }
 }
 
-// Head and body are one squat column; the brow line juts slightly ahead of the gut.
 fn body(p: Paper) void {
     const cloth = p.painted(.trousers);
     const skin = p.painted(.hide);
@@ -197,7 +192,6 @@ fn face(p: Paper) void {
         const n = v(side * 0.05, 0.935, 0.373);
         ink.tri(vm.vector3Add(n, v(-0.014, 0.014, 0)), vm.vector3Add(n, v(0.014, 0.014, 0)), vm.vector3Add(n, v(0, -0.02, 0)), nostril);
 
-        // Heavy brow ridge sloping down toward the snout, with a slit glare beneath it.
         const inner = v(side * 0.04, 1.025, 0.33);
         const outer = v(side * 0.185, 1.105, 0.3);
         const drop = v(0, -0.032, 0);
@@ -223,7 +217,6 @@ fn face(p: Paper) void {
     }
 }
 
-// Straight stubby arms with no elbow, both trotters closed on the grip.
 fn arms(p: Paper, glint: bool) void {
     const skin = p.painted(.hide);
     const ink = p.plain();

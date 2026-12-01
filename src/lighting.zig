@@ -19,7 +19,6 @@ const sun_extent = 46.0;
 const face_size = 512;
 const lamp_near = 0.24;
 const lamp_far = 8.0;
-// Lantern and brazier light stays inside the lantern shadow's far plane.
 const fire_range = 7.5;
 // Each fading foe takes two texture units in a compositing pass.
 const max_layers = @min(game.foe_slots, 6);

@@ -88,7 +88,6 @@ fn veinPhi(step: usize) f32 {
     return 0.5 + @as(f32, @floatFromInt(step)) * 0.32;
 }
 
-// A lumpy dome: flat underside, bulging flanks, a soft crown.
 fn surface(p: Pose, ring: usize, segment: usize) V {
     const phi = std.math.pi * @as(f32, @floatFromInt(ring)) / rows;
     const theta = tau * @as(f32, @floatFromInt(segment % segments)) / segments;
@@ -137,7 +136,6 @@ fn membrane(p: Paper) void {
         for (&above, 0..) |*point, k| point.* = surface(p.pose.*, ring, k);
         for (0..segments) |k| {
             const n = (k + 1) % segments;
-            // The far flank stays in shadow; a pale crown catches light like the reference highlight.
             const side = @cos(tau * @as(f32, @floatFromInt(k)) / segments + 2.6);
             const color: u24 = if (ring >= rows - 1 and side < 0.2) gel_glow else if (side > 0.55 or ring == 1) gel_shade else gel;
             skin.quad(below[k], below[n], above[n], above[k], color);

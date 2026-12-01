@@ -231,7 +231,6 @@ vec3 firelight(vec3 source, vec3 n, float power, bool shadowed) {
 in vec2 paperUV;
 uniform sampler2D texture0;
 
-// Bright cover darkens over a hidden figure; dark cover lightens.
 vec3 veil(vec3 c) {
     float luma = dot(c, vec3(0.299, 0.587, 0.114));
     return mix(c + (1.0 - c) * 0.3, c * 0.45, smoothstep(0.1, 0.25, luma));

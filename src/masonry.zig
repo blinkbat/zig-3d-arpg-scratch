@@ -154,12 +154,10 @@ pub const Fabric = struct {
                         f.course(s, span * flute, span * 0.103, y, y + h * 0.166, d * 0.83, 0);
                     }
                 }
-                // A shattered capital retains one shoulder and exposes its bedding.
                 f.course(s, 0, span * 0.84, h * 0.854, h * 0.92, d * 0.84, 0);
                 f.course(s, -span * 0.28, span * 0.58, h * 0.92, h, d * 0.86, h * 0.06);
             },
             .wall => {
-                // Stagger the vertical joints and leave a stepped, fractured wall head.
                 const ends = [_]f32{ 1, 0.92, 0.53, 0.08, -0.39 };
                 const stones = [ends.len]usize{ 4, 3, 3, 2, 1 };
                 for (ends, stones, 0..) |end, n, row| {

@@ -390,8 +390,7 @@ const SightLine = struct {
     }
 
     fn record(line: *SightLine, penetration: f32, feather: f32, past_face: f32, mx: f32, mz: f32, axial_support: f32) void {
-        // Project the sight origin's width onto the blocker plane. The penumbra
-        // starts at the back face and widens with the receiver's distance behind it.
+        // The penumbra starts at the back face and widens with the receiver's distance behind it.
         const extent = axial_support / line.half_length;
         const mid_offset = (mx * line.hx + mz * line.hz) / line.half_length;
         const behind = @max(0, line.half_length + mid_offset - extent);
@@ -523,7 +522,6 @@ pub fn distXZ(a: V, b: V) f32 {
     return @sqrt(distSquaredXZ(a, b));
 }
 
-// Signed ground-plane angle that turns `from` onto `to`.
 pub fn angleXZ(from: V, to: V) f32 {
     return std.math.atan2(from.x * to.z - from.z * to.x, from.x * to.x + from.z * to.z);
 }
@@ -561,7 +559,6 @@ fn clearWalk(a: V, b: V) bool {
     return true;
 }
 
-// Leave clearance at rectangular corners and along each brazier chord.
 const waypoints = blk: {
     const ring_count = 8;
     const margin = 0.04;
@@ -582,8 +579,7 @@ const waypoints = blk: {
             const theta = @as(f32, @floatFromInt(i)) * (@as(f32, std.math.tau) / ring_count);
             p.* = v(bowl.x + radius * @cos(theta), 0, bowl.z + radius * @sin(theta));
         }
-        // Keep clipped chord ends so an actor touching both bowl and rim can
-        // follow the rim out to the polygon even when the next corner is off it.
+        // Keep clipped chord ends so an actor touching bowl and rim can follow the rim out to the polygon.
         for (ring, 0..) |a, i| {
             const b = ring[(i + 1) % ring.len];
             var edge = Interval{};
@@ -658,7 +654,6 @@ fn skirtTrunks(from: V, target: V) V {
         }
     }
     const t = nearest orelse return target;
-    // Head for the tangent on the side the target lies, slightly wider than contact.
     const cx = t.x - from.x;
     const cz = t.z - from.z;
     const d = distXZ(from, v(t.x, 0, t.z));

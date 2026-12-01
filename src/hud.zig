@@ -66,7 +66,6 @@ const stamina_bar = rl.Rectangle{ .x = 25, .y = 44, .width = 150, .height = 7 };
 
 const bloat = @import("bloat.zig");
 
-// Health bar just above the body, lock marker on its middle.
 fn markHeights(f: sim.Foe) struct { bar: f32, lock: f32 } {
     return switch (f.kind) {
         .pib => .{ .bar = 1.65, .lock = 0.85 },

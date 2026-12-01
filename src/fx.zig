@@ -98,7 +98,6 @@ pub const Effects = struct {
         return lo + (hi - lo) * e.prng.random().float(f32);
     }
 
-    // Mostly small beads with the odd fat glob, each shaken loose at its own speed.
     pub fn drip(e: *Effects, pos: V, height: f32) void {
         const swell = e.between(0, 1);
         e.particles[e.next_particle] = .{

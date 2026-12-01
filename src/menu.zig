@@ -54,7 +54,6 @@ const Panel = enum {
     }
 };
 
-// Each block of sliders stacks from its own top edge at its own pitch.
 const SliderGroup = struct { sliders: []const Slider, top: f32, pitch: f32 };
 const slider_groups = [_]SliderGroup{
     .{ .sliders = &wardrobe.grade_sliders, .top = 161, .pitch = 47 },

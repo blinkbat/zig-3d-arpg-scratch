@@ -305,8 +305,7 @@ fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe
             try capture_image.saveScreen("material-variation.png");
             editor.selectPanel(.color);
         }
-        // Authors can legitimately choose grayscale or flatten all contrast.
-        // Probe the shader with a known responsive dye after capturing their work.
+        // Authors may choose grayscale or zero contrast, so probe the shader with a known responsive dye.
         const probe = Looks{};
         try viewer.draw(model, editor.orbit, probe, false);
         const normal = try screenHash();
@@ -418,8 +417,7 @@ fn captureCourt(renderer: *lighting.Renderer, g: *const sim.Game, camera: rl.Cam
     return capture_image.readScreen();
 }
 
-// Change only the leaf dye across a known horizontal fog boundary. Visible leaf
-// pixels must stop at the projected floor edge, even high above the trunk.
+// Visible leaf pixels must stop at the projected floor edge, even high above the trunk.
 fn checkCanopyFog(renderer: *lighting.Renderer) !void {
     const vision = @import("vision.zig");
     const arena = @import("arena.zig");
@@ -458,8 +456,7 @@ fn checkCanopyFog(renderer: *lighting.Renderer) !void {
     if (revealed < 50) return error.CanopyMissingInsideFloorFog;
 }
 
-// Hide the floor beneath a visible ruin. Its foreground leaf silhouette should
-// exactly match the fully revealed scene, where only the depth buffer occludes leaves.
+// With the floor under a visible ruin hidden, its leaf silhouette must match the fully revealed scene.
 fn checkCanopyOverRuin(renderer: *lighting.Renderer) !void {
     const arena = @import("arena.zig");
     var g = sim.Game{};

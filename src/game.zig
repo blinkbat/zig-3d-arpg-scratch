@@ -159,7 +159,6 @@ pub const Input = struct {
 pub const FoeState = enum { idle, chase, windup, recover, stagger, parried, crouch, dash, fallen };
 pub const FoeKind = arena.FoeKind;
 
-// A running lunge: crouch while tracking the hero, then charge along the locked heading.
 pub const Dash = struct { min_range: f32, max_range: f32, tell: f32, speed: f32, duration: f32, cooldown: f32, contact: f32, damage: u8, trip_chance: f32, fallen_time: f32, skid_time: f32 };
 
 pub const Poison = struct { chance: f32, per_second: f32, duration: f32 };
@@ -252,7 +251,6 @@ pub const Foe = struct {
         return @max(0, @sin(f.stride));
     }
 
-    // Hops cover ground only while airborne.
     pub fn hopDrive(f: Foe) f32 {
         return 1.7 * f.hop() + 0.12;
     }
@@ -811,7 +809,6 @@ pub const Game = struct {
                         f.drip_distance -= distXZ(before, f.pos);
                         if (f.drip_distance <= 0) {
                             g.fx.drip(offset(f.pos, f.face, -0.19 * bloat_scale), bloat_drip_height);
-                            // Gaps between drops range from a quick double drip to a long dry stretch.
                             const gap = g.luck.random().float(f32);
                             f.drip_distance = 0.25 + 1.5 * gap * gap;
                         }

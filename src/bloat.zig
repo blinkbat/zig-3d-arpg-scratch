@@ -13,7 +13,6 @@ pub const lift: f32 = 0.45;
 const sac_center_y: f32 = 1.33;
 const sac_radii = v(0.63, 0.64, 0.58);
 const eye_y: f32 = 0.89;
-// Underside of the gas sac, where drips fall from.
 pub const drip_height: f32 = lift + (sac_center_y - sac_radii.y) * scale;
 const tendril_count = 5;
 const tendril_sides = 5;
@@ -122,7 +121,6 @@ const Figure = struct {
             if (j != 0) for ([_]SkinPoint{ a, b, c }) |point| s.skinVertex(point, breath);
             if (j + 1 != rows) for ([_]SkinPoint{ c, b, d }) |point| s.skinVertex(point, breath);
         };
-        // Light scattered just around the eye stays visible in the unfiltered view.
         const eye = v(0, eye_y, 0.525);
         for (0..16) |k| {
             s.sink.tint(Part.bloat_eye.pigment(), 94);
@@ -147,8 +145,7 @@ const rows = 17;
 const columns = 32;
 const SkinPoint = struct { offset: V, color: u24 };
 
-// Trace the outer surface of the overlapping blisters once so each view ray
-// blends a single skin and can see the dark organs and the court through it.
+// Trace the blisters' outer surface once so each view ray blends a single skin.
 const surface = blk: {
     @setEvalBranchQuota(900_000);
     var grid: [rows + 1][columns]SkinPoint = undefined;

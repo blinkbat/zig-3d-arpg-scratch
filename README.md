@@ -78,8 +78,18 @@ The LTTP sibling supplied the Zig/raylib build, fixed-step approach, camera orie
 | `src/art.zig` | Procedural court and figures, weapon and shield poses, belt lantern lighting, smoke, and sword trails |
 | `src/lighting.zig`, `src/court.vert`, `src/court.frag` | Sun and moon shadows, point-light attenuation, shadowed lantern, braziers, and depth fog |
 | `src/hud.zig` | Health, stamina, healing flasks, souls, controls, and encounter results |
-| `src/menu.zig`, `src/retro.zig` | Title and pause menus, filter selection, and scene post-processing |
+| `src/menu.zig`, `src/retro.zig`, `src/retro.frag` | Title and pause menus, filter selection, and scene post-processing |
+| `src/masonry.zig` | Ruin sites, stone profiles for arches, piers and walls, and their footprints at body height |
+| `src/trunks.zig` | Tree records, trunk growth, and the octagonal trunk foot |
+| `src/generation.zig` | Tree, snag and grass recipes edited in the Model Editor's Generator tab |
+| `src/vision.zig` | Fog-of-war grid, sight from the hero and braziers, and day/night reach |
+| `src/bloat.zig` | Caustic Bloat geometry and motion |
+| `src/paper.zig` | Paper-figure primitives and the uploadable figure mesh |
+| `src/foe_layer.*`, `src/hero.*`, `src/hero_material.glsl`, `src/shadow.frag` | Foe layering, hero material, and shadow shaders |
+| `src/capture.zig`, `src/render_target.zig` | Screen and sheet capture for `--shot`, and depth render targets |
+
+Contributor notes are in [AGENTS.md](AGENTS.md). The planned hand-placement map editor is in [MAP_EDITOR.md](MAP_EDITOR.md).
 
 ## Verify
 
-Run `.\check.cmd` to compile, `.\test.cmd` to execute the tests, and `.\build.cmd -Doptimize=ReleaseFast` to install the executable. Run `.\shot.cmd` to capture the menus, display presets, night lighting, a heavy impact, a parry, the nine-model editor sheet, a Pib encounter, generator close-ups, the edited grove, the six-angle hero sheet, and the sampled animation frames under `shots/` in a hidden window.
+Run `.\check.cmd` to compile, `.\test.cmd` to execute the tests, and `.\build.cmd -Doptimize=ReleaseFast` to install the executable. Run `.\shot.cmd` to capture the menus, display presets, night lighting, a heavy impact, a parry, the ten-model editor sheet, a Pib encounter, generator close-ups, the edited grove, the six-angle hero sheet, and the sampled animation frames under `shots/` in a hidden window.

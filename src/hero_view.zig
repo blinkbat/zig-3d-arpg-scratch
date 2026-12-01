@@ -239,7 +239,6 @@ pub const Viewer = struct {
     }
 
     pub fn captureMotion(viewer: *Viewer, font: rl.Font, looks: wardrobe.Looks) !void {
-        // One complete action loop per column, sampled from the same fixed-step player as the menu.
         const studies = [std.meta.fields(Clip).len]struct { clip: Clip, yaw: f32, peak: usize }{
             .{ .clip = .walk, .yaw = -1.18, .peak = 9 },
             .{ .clip = .run, .yaw = 2.41, .peak = 6 },
@@ -316,7 +315,6 @@ pub const Viewer = struct {
     }
 };
 
-// The centered square of the window that capture sheets crop to.
 fn squareView() rl.Rectangle {
     const side = rl.getScreenHeight();
     const span: f32 = @floatFromInt(side);

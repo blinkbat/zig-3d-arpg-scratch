@@ -99,7 +99,6 @@ pub const Motion = struct {
         const step_sway = @sin(m.gait * std.math.tau) * m.moving;
         m.lamp_side.step(std.math.clamp(lamp_side_rest - 0.045 * vx + 0.018 * turn + 0.28 * step_sway, -0.25, 0.64), 120, dt);
         m.lamp_fore.step(std.math.clamp(lamp_fore_rest - 0.025 * vz + 0.11 * step_sway + 0.67 * tumble, 0.04, 0.92), 96, dt);
-        // Shoulder pins carry the inner fold, which in turn pulls the freer hem.
         for (&m.nodes, 0..) |*strip, row| for (strip, 0..) |*node, col| {
             const j: f32 = @floatFromInt(col);
             const weight: f32 = if (row == 0) 0.35 else 1;
