@@ -303,8 +303,10 @@ fn segmentNear(a: V, b: V, x: f32, z: f32, rx: f32, rz: f32) bool {
         @min(a.z, b.z) <= z + rz and @max(a.z, b.z) >= z - rz;
 }
 
-const feather_ratio: f32 = 0.65;
-const feather_cap: f32 = 0.32;
+pub const ground_feather: f32 = 0.13;
+pub const sight_source_radius: f32 = 1.55;
+pub const feather_ratio: f32 = 0.65;
+pub const feather_cap: f32 = 0.32;
 
 pub fn ease(t: f32, lo: f32, hi: f32) f32 {
     const u = std.math.clamp((t - lo) / (hi - lo), 0, 1);
@@ -315,8 +317,26 @@ fn transmission(occlusion: f32) f32 {
     return ease(1 - occlusion, 0, 1);
 }
 
+pub const SightBlocks = std.StaticBitSet(blocks.len + trees.len);
+
 fn overlapsAxis(midpoint: f32, half: f32, center: f32, extent: f32) bool {
     return @abs(midpoint - center) < extent + @abs(half);
+}
+
+pub fn sightBlocks(comptime axis: enum { x, z }, from: f32, to: f32) SightBlocks {
+    const half = (to - from) * 0.5;
+    const midpoint = from + half;
+    var candidates = SightBlocks.initEmpty();
+    for (blocks, 0..) |box, i| {
+        const center = if (axis == .x) box.x else box.z;
+        const extent = if (axis == .x) box.w else box.d;
+        if (overlapsAxis(midpoint, half, center, extent + sight_source_radius)) candidates.set(i);
+    }
+    for (trees, 0..) |tree, i| {
+        const center = if (axis == .x) tree.x else tree.z;
+        if (overlapsAxis(midpoint, half, center, tree.footRadius() + sight_source_radius)) candidates.set(blocks.len + i);
+    }
+    return candidates;
 }
 
 const SightLine = struct {
@@ -326,6 +346,7 @@ const SightLine = struct {
     mid_x: f32,
     mid_z: f32,
     half_length: f32,
+    ground: f32 = 0,
     object: f32 = 0,
 
     fn init(a: V, b: V) SightLine {
@@ -346,7 +367,8 @@ const SightLine = struct {
         const gap_normal = (@abs(line.hz * mx - line.hx * mz) - w * @abs(line.hz) - d * @abs(line.hx)) / line.half_length;
         const penetration = -@max(gap_x, gap_z, gap_normal);
         const feather = @min(feather_cap, @min(w, d) * feather_ratio);
-        if (past_face > 0) line.object = @max(line.object, penetration / feather);
+        const extent = w * @abs(line.hx) + d * @abs(line.hz);
+        line.record(penetration, feather, past_face, mx, mz, extent);
     }
 
     fn considerTree(line: *SightLine, t: Tree) void {
@@ -364,31 +386,61 @@ const SightLine = struct {
         const support = r * (@max(hx, hz) + wood.corner * @min(hx, hz));
         gap = @max(gap, (@abs(line.hz * mx - line.hx * mz) - support) / line.half_length);
         const feather = @min(feather_cap, r * feather_ratio);
-        if (past_face > 0) line.object = @max(line.object, -gap / feather);
+        line.record(-gap, feather, past_face, mx, mz, support);
     }
 
-    fn coverage(line: SightLine) f32 {
-        return transmission(line.object);
+    fn record(line: *SightLine, penetration: f32, feather: f32, past_face: f32, mx: f32, mz: f32, axial_support: f32) void {
+        // Project the sight origin's width onto the blocker plane. The penumbra
+        // starts at the back face and widens with the receiver's distance behind it.
+        const extent = axial_support / line.half_length;
+        const mid_offset = (mx * line.hx + mz * line.hz) / line.half_length;
+        const behind = @max(0, line.half_length + mid_offset - extent);
+        const in_front = @max(0, line.half_length - mid_offset - extent);
+        const spread = @min(sight_source_radius, in_front) * @min(1, behind / (2 * line.half_length));
+        const occlusion = (penetration + spread) / (@min(ground_feather, feather) + 2 * spread);
+        line.ground = @max(line.ground, occlusion);
+        if (past_face > 0) line.object = @max(line.object, penetration / feather);
+    }
+
+    fn coverage(line: SightLine) Coverage {
+        return .{ .ground = transmission(line.ground), .object = transmission(line.object) };
     }
 };
 
+pub const Coverage = struct { ground: f32 = 1, object: f32 = 1 };
 const clear_sight: f32 = 1;
 const blocked_sight: f32 = 0;
 
-pub fn sightCoverage(a: V, b: V) f32 {
+pub fn gridSightCoverage(a: V, b: V, candidates: SightBlocks) Coverage {
     var line = SightLine.init(a, b);
-    if (line.half_length < 0.001) return clear_sight;
-    for (blocks) |box| {
-        if (!overlapsAxis(line.mid_x, line.hx, box.x, box.w) or !overlapsAxis(line.mid_z, line.hz, box.z, box.d)) continue;
-        line.consider(box);
-        if (line.object >= 1) return blocked_sight;
-    }
-    for (trees) |t| {
-        if (!overlapsAxis(line.mid_x, line.hx, t.x, t.footRadius()) or !overlapsAxis(line.mid_z, line.hz, t.z, t.footRadius())) continue;
-        line.considerTree(t);
-        if (line.object >= 1) return blocked_sight;
+    if (line.half_length < 0.001) return .{};
+    var it = candidates.iterator(.{});
+    while (it.next()) |i| {
+        if (i < blocks.len) line.consider(blocks[i]) else line.considerTree(trees[i - blocks.len]);
+        if (line.object >= 1 and line.ground >= 1) return .{ .ground = 0, .object = 0 };
     }
     return line.coverage();
+}
+
+pub fn sightTransmission(a: V, b: V) Coverage {
+    const candidates = sightBlocks(.x, a.x, b.x).intersectWith(sightBlocks(.z, a.z, b.z));
+    return gridSightCoverage(a, b, candidates);
+}
+
+pub fn sightCoverage(a: V, b: V) f32 {
+    return sightTransmission(a, b).object;
+}
+
+test "a post casts a dense contact shadow and a wider penumbra behind it" {
+    const source = v(0, 0, 0);
+    const post = Block{ .x = 0, .z = 2, .w = 0.30, .d = 0.30, .top = 2 };
+    var near = SightLine.init(source, v(0, 0, 2.5));
+    var far = SightLine.init(source, v(0, 0, 6));
+    near.consider(post);
+    far.consider(post);
+    try std.testing.expectEqual(@as(f32, 0), near.coverage().ground);
+    try std.testing.expect(far.coverage().ground > 0.05 and far.coverage().ground < 0.5);
+    try std.testing.expectEqual(@as(f32, 0), far.coverage().object);
 }
 
 fn hitsStone(a: V, b: V, s: masonry.Stone) bool {

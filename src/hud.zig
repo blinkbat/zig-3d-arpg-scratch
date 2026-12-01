@@ -105,7 +105,8 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
     if (g.state == .playing) {
         for (g.foes, 0..) |f, i| {
             const locked = g.target == i;
-            if (f.hp == 0 or (!locked and f.hp == f.max_hp and f.state != .stagger and f.state != .parried and f.state != .fallen)) continue;
+            const visibility = if (f.hp == 0) 0 else g.vision.visibility(g.pos, f.pos);
+            if (visibility == 0 or (!locked and f.hp == f.max_hp and f.state != .stagger and f.state != .parried and f.state != .fallen)) continue;
             const marks = markHeights(f);
             const top = view.project(settings, camera, sim.v(f.pos.x, marks.bar, f.pos.z));
             const x = top.x - 19;
@@ -113,11 +114,11 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
             if (locked) {
                 const center_pt = view.project(settings, camera, sim.v(f.pos.x, marks.lock, f.pos.z));
                 rl.drawCircleGradient(@intFromFloat(@round(center_pt.x)), @intFromFloat(@round(center_pt.y)), 9,
-                    rl.Color.white.fade(0.48), rl.Color.white.fade(0));
-                rl.drawCircleV(center_pt, 3.1, rl.Color.white);
+                    rl.Color.white.fade(0.48 * visibility), rl.Color.white.fade(0));
+                rl.drawCircleV(center_pt, 3.1, rl.Color.white.fade(visibility));
             }
-            rect(x, y, 38, 4, ink);
-            rect(x + 1, y + 1, 36 * @as(f32, @floatFromInt(f.hp)) / @as(f32, @floatFromInt(f.max_hp)), 2, if (f.state == .parried) gild else col(206, 100, 77, 255));
+            rect(x, y, 38, 4, ink.fade(visibility));
+            rect(x + 1, y + 1, 36 * @as(f32, @floatFromInt(f.hp)) / @as(f32, @floatFromInt(f.max_hp)), 2, (if (f.state == .parried) gild else col(206, 100, 77, 255)).fade(visibility));
         }
         if (g.feedback_time > 0) {
             const s: [:0]const u8 = switch (g.feedback) {

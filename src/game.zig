@@ -329,6 +329,7 @@ pub const Game = struct {
     poison_debt: f32 = 0,
     gassed: f32 = 0,
     target: ?usize = null,
+    vision: @import("vision.zig").Vision = .{},
     hp: u8 = max_hp,
     stamina: f32 = max_stamina,
     stamina_flash: f32 = 0,
@@ -381,7 +382,7 @@ pub const Game = struct {
     fn targetDistance(g: *const Game, foe: *const Foe, range: f32) ?f32 {
         if (foe.hp == 0) return null;
         const distance = distXZ(g.pos, foe.pos);
-        if (distance > range) return null;
+        if (distance > range or !g.vision.canSee(g.pos, foe.pos)) return null;
         return distance;
     }
 
@@ -1178,15 +1179,15 @@ test "gateposts stop player and enemy strikes while a clear stroke beside a post
     }
 }
 
-test "a trunk screens a new encounter from aggro but not from lock-on" {
+test "a trunk screens a new encounter from aggro and lock-on until the hero steps aside" {
     const t = arena.trees[0];
     var g = duel();
     g.pos = v(t.x - 1.5, 0, t.z);
     g.foes[0] = .spawn(.pib, v(t.x + 1.5, 0, t.z));
     g.update(.{ .toggle_lock = true });
-    try std.testing.expect(g.target == 0 and g.foes[0].state == .idle);
+    try std.testing.expect(g.target == null and g.foes[0].state == .idle);
     g.pos.z += 1.8;
-    g.update(.{});
+    g.update(.{ .toggle_lock = true });
     try std.testing.expect(g.target == 0 and g.foes[0].state == .chase);
 }
 
@@ -1527,16 +1528,18 @@ test "lock tracks a living foe through strafes, switches in screen order, and re
     try std.testing.expectEqual(@as(?usize, null), g.target);
 }
 
-test "a foe behind the gatepost stays drawn and locked until out of range" {
-    var g = Game{ .pos = v(arena.pillar_x, 0, arena.gate_z + 1.5) };
+test "remembered ground cannot reveal or lock a foe behind the gatepost" {
+    var g = Game{ .pos = v(0, 0, arena.gate_z - 0.55) };
     g.foes[0].pos = v(arena.pillar_x, 0, arena.gate_z - 0.65);
     for (g.foes[1..]) |*f| f.hp = 0;
+    g.vision.reveal(g.pos);
     g.target = g.nearestTarget();
     try std.testing.expectEqual(@as(?usize, 0), g.target);
-    try std.testing.expect(@import("art.zig").Actors.init(&g).foes[0] != null);
-    g.pos = v(arena.pillar_x, 0, arena.gate_z + 12);
+    g.pos = v(arena.pillar_x, 0, arena.gate_z + 1.5);
+    g.vision.reveal(g.pos);
     g.refreshTarget();
-    try std.testing.expect(g.target == null and @import("art.zig").Actors.init(&g).foes[0] != null);
+    try std.testing.expect(g.target == null and g.nearestTarget() == null);
+    try std.testing.expect(@import("art.zig").Actors.init(&g).foes[0] == null);
 }
 
 test "attack weight controls forward travel through impact" {

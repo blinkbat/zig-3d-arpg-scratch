@@ -69,15 +69,20 @@ pub const LampFace = struct {
     }
 };
 
-// Negative U marks a stone face; its value carries the face's world position for paper grain.
-const stone_span: f32 = 2 * arena.top_radius + 1;
-
-fn stoneUV(x: f32, z: f32) rl.Vector2 {
-    return rl.Vector2.init(x / stone_span - 0.5, z / stone_span + 0.5);
+// Negative U tags stone. Keep its fog sample one cell inside the masonry face.
+fn stoneUV(x: f32, z: f32, box: arena.Block) rl.Vector2 {
+    const fog = @import("vision.zig");
+    const w = @max(0, box.w - fog.cell_size);
+    const d = @max(0, box.d - fog.cell_size);
+    return rl.Vector2.init((box.x + std.math.clamp(x - box.x, -w, w)) / fog.span - 0.5,
+        (box.z + std.math.clamp(z - box.z, -d, d)) / fog.span + 0.5);
 }
 
 fn gateBlock(face: ?LampFace, center: V, size: V, color: Color, preview: bool) void {
     if (face) |view| if (!view.sees(center, 0.5 * rl.math.vector3Length(size))) return;
+    const footprint = arena.Block{
+        .x = center.x, .z = center.z, .w = size.x * 0.5, .d = size.z * 0.5, .top = center.y + size.y * 0.5,
+    };
     const corners = [_][3]f32{ .{ -1,-1,-1 }, .{ 1,-1,-1 }, .{ 1,1,-1 }, .{ -1,1,-1 },
         .{ -1,-1,1 }, .{ 1,-1,1 }, .{ 1,1,1 }, .{ -1,1,1 } };
     const faces = [_][4]usize{ .{ 0,3,2,1 }, .{ 4,5,6,7 }, .{ 0,4,7,3 }, .{ 1,2,6,5 }, .{ 3,7,6,2 }, .{ 0,1,5,4 } };
@@ -88,7 +93,7 @@ fn gateBlock(face: ?LampFace, center: V, size: V, color: Color, preview: bool) v
             const sign = corners[i];
             const x = center.x + sign[0] * size.x * 0.5;
             const z = center.z + sign[2] * size.z * 0.5;
-            const uv = if (preview) rl.Vector2.init(Part.stone.texCoord(), 0) else stoneUV(x, z);
+            const uv = if (preview) rl.Vector2.init(Part.stone.texCoord(), 0) else stoneUV(x, z, footprint);
             rl.gl.rlTexCoord2f(uv.x, uv.y);
             rl.gl.rlVertex3f(x, center.y + sign[1] * size.y * 0.5, z);
         }
@@ -119,7 +124,7 @@ const Ashlar = struct {
 
     fn vertex(s: Ashlar, a: V, c: Color) void {
         if (s.buffer) |buffer| {
-            buffer.appendAssumeCapacity(.{ .p = a, .c = c, .uv = stoneUV(a.x, a.z) });
+            buffer.appendAssumeCapacity(.{ .p = a, .c = c, .uv = stoneUV(a.x, a.z, s.foot) });
             return;
         }
         rl.gl.rlColor4ub(c.r, c.g, c.b, 255);
@@ -443,13 +448,15 @@ pub const Actors = struct {
     hero: Pose,
     rig: hero_model.Rig,
     foes: [game.foe_slots]?FoePose,
+    visibility: [game.foe_slots]f32,
 
     pub fn init(g: *const game.Game) Actors {
         const stroke = heroStroke(g, g.actionProgress());
         const body = heroBody(g, g.actionProgress(), stroke);
-        var result = Actors{ .hero = .{ .body = body, .stroke = stroke }, .rig = hero_model.Rig.init(g, body.tilt, body.bob, stroke), .foes = undefined };
-        for (&result.foes, g.foes) |*pose, foe| {
-            pose.* = if (foe.hp == 0) null else switch (foe.kind) {
+        var result = Actors{ .hero = .{ .body = body, .stroke = stroke }, .rig = hero_model.Rig.init(g, body.tilt, body.bob, stroke), .foes = undefined, .visibility = undefined };
+        for (&result.foes, &result.visibility, g.foes) |*pose, *opacity, foe| {
+            opacity.* = if (foe.hp > 0) g.vision.visibility(g.pos, foe.pos) else 0;
+            pose.* = if (opacity.* == 0) null else switch (foe.kind) {
                 .slime, .slime_half, .slime_quarter => .{ .slime = slimePose(foe, g.time) },
                 .pib => .{ .pib = pibPose(foe) },
                 .bloat => .{ .bloat = .{ .pos = foe.pos, .face = foe.face, .phase = 2.6 * g.time + 0.4 * foe.stride, .swell = foe.attackProgress() } },
@@ -469,10 +476,12 @@ pub const Actors = struct {
         for (a.foes, 0..) |optional, i| {
             const pose = optional orelse continue;
             if (face) |view| if (!pose.inView(view)) continue;
+            rl.gl.rlDrawRenderBatchActive();
+            rl.setShaderValue(shader, opacity, &a.visibility[i], .float);
             a.drawFoe(i, figures, shader, rl.gl.rlGetTextureIdDefault());
             if (pose.hasMembrane()) {
                 // The gel casts a thinner, dithered shadow than the eye and veins inside it.
-                const thin: f32 = 0.5;
+                const thin = 0.5 * a.visibility[i];
                 rl.gl.rlDrawRenderBatchActive();
                 rl.setShaderValue(shader, opacity, &thin, .float);
                 figures.membranes[i].draw(shader, rl.gl.rlGetTextureIdDefault());

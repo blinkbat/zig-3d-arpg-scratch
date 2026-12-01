@@ -6,6 +6,7 @@ const retro = @import("retro.zig");
 const game = @import("game.zig");
 const wardrobe = @import("wardrobe.zig");
 const Game = game.Game;
+const vision = @import("vision.zig");
 
 const V = rl.Vector3;
 const v = V.init;
@@ -20,6 +21,10 @@ const lamp_near = 0.24;
 const lamp_far = 8.0;
 // Lantern and brazier light stays inside the lantern shadow's far plane.
 const fire_range = 7.5;
+// Each fading foe takes two texture units in a compositing pass.
+const max_layers = @min(game.foe_slots, 6);
+// The compositor reuses units 1.. after every court draw; scene samplers are rebound after it.
+const vision_slot: i32 = 5;
 comptime {
     std.debug.assert(fire_range <= lamp_far);
 }
@@ -27,14 +32,37 @@ const sun_slot: i32 = 6;
 const lamp_slot: i32 = 7;
 const figure_slot: i32 = 13;
 
-fn daylight(elevation: f32) f32 {
-    return std.math.clamp(0.5 + elevation * 1.65, 0, 1);
+comptime {
+    std.debug.assert(colorSlot(max_layers - 1) + 1 < 16);
 }
 
-fn sunElevation(phase: f32) f32 {
-    return @sin(phase * std.math.tau);
-}
+// Project onto the active framebuffer in bottom-left OpenGL pixel coordinates.
+const PixelRect = struct {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
 
+    fn edge(ndc: f32, size: i32, upper: bool) i32 {
+        const extent: f32 = @floatFromInt(size);
+        const pixel = (ndc + 1) * (extent * 0.5);
+        const padded = if (upper) @ceil(pixel) + 1 else @floor(pixel) - 1;
+        return @intFromFloat(std.math.clamp(padded, 0, extent));
+    }
+
+    fn forSphere(view_projection: rl.Matrix, center: V, radius: f32, width: i32, height: i32) ?PixelRect {
+        const m = view_projection;
+        const c = rl.math.vector3Transform(center, m);
+        const rx = radius * rl.math.vector3Length(v(m.m0, m.m4, m.m8));
+        const ry = radius * rl.math.vector3Length(v(m.m1, m.m5, m.m9));
+        const x = edge(c.x - rx, width, false);
+        const y = edge(c.y - ry, height, false);
+        const right = edge(c.x + rx, width, true);
+        const top = edge(c.y + ry, height, true);
+        if (x >= right or y >= top) return null;
+        return .{ .x = x, .y = y, .width = right - x, .height = top - y };
+    }
+};
 const Air = struct {
     direction: V,
     direct: V,
@@ -44,8 +72,8 @@ const Air = struct {
 
 fn environment(phase: f32) Air {
     const orbit = phase * std.math.tau;
-    const elevation = sunElevation(phase);
-    const day = daylight(elevation);
+    const elevation = vision.sunElevation(phase);
+    const day = vision.daylight(elevation);
     const dusk = (1.0 - @abs(elevation)) * (1.0 - @abs(elevation));
     const above = if (elevation >= 0) @as(f32, 1) else -1;
     const horizon = std.math.clamp(@abs(elevation) * 5, 0, 1);
@@ -78,7 +106,7 @@ fn sunTarget(direction: V, focus: V) V {
     return rl.math.vector3Add(rl.math.vector3Add(rl.math.vector3Scale(right, x), rl.math.vector3Scale(up, y)), rl.math.vector3Scale(direction, depth));
 }
 
-const Uniform = enum { sunlightVP, lightDirection, directColor, ambientColor, fogColor, lantern, eye, viewSource, terrainPass, figureMask };
+const Uniform = enum { sunlightVP, lightDirection, directColor, ambientColor, fogColor, lantern, sightCircle, solidFoe, premultiply, eye, viewSource, terrainPass, figureMask };
 const Uniforms = std.EnumArray(Uniform, i32);
 
 fn uniformLocations(shader: rl.Shader) Uniforms {
@@ -103,17 +131,55 @@ const cube_faces = [_]struct { direction: V, up: V }{
 const atlas_columns = 3;
 const atlas_rows = std.math.divCeil(usize, cube_faces.len, atlas_columns) catch unreachable;
 
+// GLSL 330 requires constant indices when accessing sampler arrays.
+const layer_fragment = blk: {
+    const fmt = std.fmt.comptimePrint;
+    var samples: []const u8 = "";
+    for (0..max_layers) |i| samples = samples ++ fmt("readLayer({0d}, colors[{0d}], depths[{0d}]);\n", .{i});
+    break :blk "#version 330\n" ++ fmt("#define MAX_LAYERS {d}\n", .{max_layers}) ++
+        @embedFile("foe_layer.frag") ++ "\nvoid main() {\n" ++ samples ++ "writeRank();\n}\n";
+};
+
+fn colorSlot(i: usize) i32 {
+    return @intCast(1 + 2 * i);
+}
+
 const surface_fragment = blk: {
     const source = @embedFile("court.frag");
+    @setEvalBranchQuota(400000);
+    var boxes: []const u8 = "";
+    var heights: []const u8 = "";
+    for (arena.blocks, 0..) |box, i| {
+        if (i > 0) boxes = boxes ++ ",";
+        boxes = boxes ++ std.fmt.comptimePrint("vec4({d},{d},{d},{d})", .{ box.x, box.z, box.w, box.d });
+        heights = heights ++ std.fmt.comptimePrint("{d},", .{box.top});
+    }
+    const lintel = arena.lintel_size;
+    const center = arena.lintel_center;
+    const sight_geometry = "const vec4 stoneFootprints[] = vec4[](" ++ boxes ++
+        std.fmt.comptimePrint(",vec4({d},{d},{d},{d}));\n", .{ center.x, center.z, lintel.x / 2, lintel.z / 2 }) ++
+        "const float stoneTops[] = float[](" ++ heights ++ std.fmt.comptimePrint("{d});\n", .{center.y + lintel.y / 2}) ++
+        std.fmt.comptimePrint("const int groundBlockCount = {d};\nconst float lintelBottom = {d}, visionCell = {d};\n", .{
+            arena.blocks.len, center.y - lintel.y / 2, vision.cell_size,
+        }) ++
+        std.fmt.comptimePrint("const float sightSourceRadius = {d}, groundFeather = {d}, featherRatio = {d}, featherCap = {d}, dayReach = {d}, fireReach = {d}, falloffFraction = {d};\n", .{
+            arena.sight_source_radius, arena.ground_feather, arena.feather_ratio, arena.feather_cap, vision.day_radius, vision.fire_reach, vision.falloff_fraction,
+        });
+    var trunks: []const u8 = "";
+    for (arena.trees, 0..) |tree, i| {
+        if (i > 0) trunks = trunks ++ ",";
+        trunks = trunks ++ std.fmt.comptimePrint("vec3({d},{d},{d})", .{ tree.x, tree.z, tree.footRadius() });
+    }
+    const trunk_geometry = "const vec3 trunks[] = vec3[](" ++ trunks ++ ");\n";
     var fires: []const u8 = "";
     for (arena.braziers, 0..) |fire, i| fires = fires ++ (if (i > 0) "," else "") ++ std.fmt.comptimePrint("vec3({d},{d},{d})", .{ fire.x, fire.y, fire.z });
     const layout = std.fmt.comptimePrint("#define BRAZIER_COUNT {d}\n#define ATLAS_COLUMNS {d}\n#define ATLAS_ROWS {d}\nconst float floorY = {d};\n", .{
         arena.braziers.len, atlas_columns, atlas_rows, arena.floor_y,
     }) ++ (if (arena.braziers.len > 0) "const vec3 braziers[BRAZIER_COUNT] = vec3[](" ++ fires ++ ");\n" else "");
-    const lighting_constants = std.fmt.comptimePrint("const float sunDepthSpan = {d}, fireRange = {d};\nconst vec2 lanternClip = vec2({d}, {d});\n", .{
-        sun_far - sun_near, fire_range, lamp_near, lamp_far,
+    const lighting_constants = std.fmt.comptimePrint("const float sunDepthSpan = {d}, sunExtent = {d}, fireRange = {d}, visionSpan = {d};\nconst vec2 lanternClip = vec2({d}, {d});\n", .{
+        sun_far - sun_near, sun_extent, fire_range, vision.span, lamp_near, lamp_far,
     });
-    break :blk afterVersion(source, layout ++ lighting_constants ++ dither_glsl ++ wardrobe.material_glsl);
+    break :blk afterVersion(source, layout ++ sight_geometry ++ trunk_geometry ++ lighting_constants ++ dither_glsl ++ wardrobe.material_glsl);
 };
 
 const dither_glsl = "float screenDither(vec2 pixel) {\n    return fract(52.9829189 * fract(dot(floor(pixel), vec2(0.06711056, 0.00583715))));\n}\n";
@@ -137,8 +203,16 @@ pub const Renderer = struct {
     surface: rl.Shader,
     shadow: rl.Shader,
     shadow_opacity: i32,
+    composite: rl.Shader,
+    layer_bounds: i32,
+    layer_opacity: i32,
+    layer_count: i32,
+    layer_rank: i32,
+    layers: [max_layers]?rl.RenderTexture2D = @splat(null),
     figure_mask: ?rl.RenderTexture2D = null,
     paper: rl.Texture2D,
+    visibility: rl.Texture2D,
+    uploaded_vision: vision.RowVersions = @splat(0),
     uniforms: Uniforms,
     materials: @import("wardrobe.zig").Uniforms,
     screen: retro.Screen = .{},
@@ -161,18 +235,39 @@ pub const Renderer = struct {
         errdefer rl.unloadShader(surface);
         const shadow = try loadShader(null, shadow_fragment, error.ShadowShaderFailed);
         errdefer rl.unloadShader(shadow);
+        const composite = try loadShader(@embedFile("foe_layer.vert"), layer_fragment, error.LayerShaderFailed);
+        errdefer rl.unloadShader(composite);
+        inline for (0..max_layers) |i| {
+            const color = colorSlot(i);
+            const depth = color + 1;
+            rl.setShaderValue(composite, rl.getShaderLocation(composite, std.fmt.comptimePrint("colors[{d}]", .{i})), &color, .int);
+            rl.setShaderValue(composite, rl.getShaderLocation(composite, std.fmt.comptimePrint("depths[{d}]", .{i})), &depth, .int);
+        }
         const paper = try @import("hero.zig").loadPaper();
         errdefer rl.unloadTexture(paper);
+        const blank = rl.genImageColor(vision.side, vision.side, .blank);
+        defer rl.unloadImage(blank);
+        const visibility = try rl.loadTextureFromImage(blank);
+        errdefer rl.unloadTexture(visibility);
+        rl.setTextureFilter(visibility, .bilinear);
+        rl.setTextureWrap(visibility, .clamp);
+        rl.setShaderValue(surface, rl.getShaderLocation(surface, "visionMask"), &vision_slot, .int);
         rl.setShaderValue(surface, rl.getShaderLocation(surface, "sunlightDepth"), &sun_slot, .int);
         rl.setShaderValue(surface, rl.getShaderLocation(surface, "lanternDepth"), &lamp_slot, .int);
         rl.setShaderValue(surface, rl.getShaderLocation(surface, "figureDepth"), &figure_slot, .int);
-        return .{ .grove = grove, .sun = sun, .sun_static = sun_static, .lamp = lamp, .surface = surface, .paper = paper, .uniforms = uniformLocations(surface), .materials = .init(surface), .shadow = shadow, .shadow_opacity = rl.getShaderLocation(shadow, "opacity") };
+        return .{ .visibility = visibility, .grove = grove, .sun = sun, .sun_static = sun_static, .lamp = lamp, .surface = surface, .paper = paper, .uniforms = uniformLocations(surface), .materials = .init(surface), .shadow = shadow, .shadow_opacity = rl.getShaderLocation(shadow, "opacity"), .composite = composite,
+            .layer_opacity = rl.getShaderLocation(composite, "opacity[0]"), .layer_bounds = rl.getShaderLocation(composite, "bounds[0]"),
+            .layer_count = rl.getShaderLocation(composite, "layerCount"), .layer_rank = rl.getShaderLocation(composite, "rank") };
     }
 
     pub fn deinit(r: *Renderer) void {
         if (r.figure_mask) |mask| rl.unloadRenderTexture(mask);
+        for (r.layers) |optional| if (optional) |layer| rl.unloadRenderTexture(layer);
+        rl.unloadShader(r.composite);
+
         rl.unloadShader(r.shadow);
         rl.unloadTexture(r.paper);
+        rl.unloadTexture(r.visibility);
         r.screen.deinit();
         rl.unloadRenderTexture(r.sun);
         rl.unloadRenderTexture(r.sun_static);
@@ -253,6 +348,19 @@ pub const Renderer = struct {
         return r.sunlight_matrix;
     }
 
+    fn prepareLayers(r: *Renderer, width: i32, height: i32, visibility: []const f32) !void {
+        var needed: usize = 0;
+        for (visibility) |opacity| needed += @intFromBool(opacity > 0 and opacity < 1);
+        for (r.layers[0..@min(needed, max_layers)]) |*optional| {
+            if (optional.*) |layer| {
+                if (layer.texture.width == width and layer.texture.height == height) continue;
+            }
+            const next = try depthTarget(width, height, true);
+            if (optional.*) |old| rl.unloadRenderTexture(old);
+            optional.* = next;
+        }
+    }
+
     fn prepareFigureMask(r: *Renderer, width: i32, height: i32) !void {
         if (r.figure_mask) |mask| {
             if (mask.depth.width == width and mask.depth.height == height) return;
@@ -268,6 +376,8 @@ pub const Renderer = struct {
     }
 
     fn bindSceneSamplers(r: *const Renderer) void {
+        gl.rlActiveTextureSlot(vision_slot);
+        gl.rlEnableTexture(r.visibility.id);
         gl.rlActiveTextureSlot(sun_slot);
         gl.rlEnableTexture(r.sun.depth.id);
         gl.rlActiveTextureSlot(lamp_slot);
@@ -298,16 +408,140 @@ pub const Renderer = struct {
         r.bindSceneSamplers();
     }
 
-    fn drawFoesAndEffects(r: *Renderer, g: *const Game, actors: *const art.Actors, camera: rl.Camera3D) void {
-        for (actors.foes, 0..) |pose, i| {
-            if (pose != null) actors.drawFoe(i, &r.figures, r.surface, r.paper.id);
-        }
-        gl.rlDrawRenderBatchActive();
+    fn drawTranslucent(r: *Renderer, g: *const Game, camera: rl.Camera3D) void {
+        r.setFlag(.solidFoe, false);
+        gl.rlColorMask(true, true, true, false);
         gl.rlDisableDepthMask();
-        for (0..actors.foes.len) |i| actors.drawMembrane(i, &r.figures, r.surface, r.paper.id);
         art.translucentEffects(g, camera);
         gl.rlDrawRenderBatchActive();
         gl.rlEnableDepthMask();
+    }
+
+    fn drawVisibleMembranes(r: *Renderer, actors: *const art.Actors, faded: []const usize) void {
+        for (actors.visibility, 0..) |opacity, i| {
+            if (opacity <= 0 or std.mem.indexOfScalar(usize, faded, i) != null) continue;
+            actors.drawMembrane(i, &r.figures, r.surface, r.paper.id);
+        }
+    }
+
+    fn drawFoesAndEffects(r: *Renderer, g: *const Game, actors: *const art.Actors, camera: rl.Camera3D) void {
+        r.setFlag(.solidFoe, true);
+        var faded: [game.foe_slots]usize = undefined;
+        var fade_count: usize = 0;
+        for (actors.visibility, 0..) |opacity, i| {
+            if (opacity <= 0) continue;
+            if (opacity >= 1) {
+                actors.drawFoe(i, &r.figures, r.surface, r.paper.id);
+            } else {
+                faded[fade_count] = i;
+                fade_count += 1;
+            }
+        }
+        gl.rlDrawRenderBatchActive();
+        gl.rlDisableDepthMask();
+        r.drawVisibleMembranes(actors, faded[0..fade_count]);
+        gl.rlEnableDepthMask();
+        r.drawTranslucent(g, camera);
+        if (fade_count == 0) return;
+
+        const all = faded[0..fade_count];
+        if (all.len > max_layers) {
+            const Order = struct {
+                poses: *const art.Actors,
+                forward: V,
+                fn farther(o: @This(), a: usize, b: usize) bool {
+                    return rl.math.vector3DotProduct(o.poses.foes[a].?.bounds().center, o.forward) >
+                        rl.math.vector3DotProduct(o.poses.foes[b].?.bounds().center, o.forward);
+                }
+            };
+            std.mem.sort(usize, all, Order{ .poses = actors, .forward = rl.math.vector3Subtract(camera.target, camera.position) }, Order.farther);
+        }
+        var batches = std.mem.window(usize, all, max_layers, max_layers);
+        while (batches.next()) |batch| r.compositeFoes(g, actors, camera, all, batch);
+    }
+
+    fn compositeFoes(r: *Renderer, g: *const Game, actors: *const art.Actors, camera: rl.Camera3D, faded: []const usize, batch: []const usize) void {
+        const scene = gl.rlGetActiveFramebuffer();
+        const view_projection = rl.math.matrixMultiply(gl.rlGetMatrixModelview(), gl.rlGetMatrixProjection());
+        var limits: [max_layers][4]i32 = undefined;
+        var opacities: [max_layers]f32 = undefined;
+        var count: usize = 0;
+        var region: [4]i32 = .{ std.math.maxInt(i32), std.math.maxInt(i32), 0, 0 };
+        gl.rlEnableScissorTest();
+        defer gl.rlDisableScissorTest();
+        for (batch) |foe| {
+            const layer = r.layers[count].?;
+            const w = layer.texture.width;
+            const h = layer.texture.height;
+            const bounds = actors.foes[foe].?.bounds();
+            const rect = if (camera.projection == .orthographic)
+                PixelRect.forSphere(view_projection, bounds.center, bounds.radius, w, h) orelse continue
+            else
+                PixelRect{ .x = 0, .y = 0, .width = w, .height = h };
+            limits[count] = .{ rect.x, rect.y, rect.x + rect.width, rect.y + rect.height };
+            opacities[count] = actors.visibility[foe];
+            region = .{ @min(region[0], rect.x), @min(region[1], rect.y), @max(region[2], rect.x + rect.width), @max(region[3], rect.y + rect.height) };
+            count += 1;
+            gl.rlScissor(rect.x, rect.y, rect.width, rect.height);
+            gl.rlEnableFramebuffer(layer.id);
+            gl.rlColorMask(true, true, true, true);
+            rl.clearBackground(.blank);
+            r.setFlag(.solidFoe, true);
+            actors.drawFoe(foe, &r.figures, r.surface, r.paper.id);
+            gl.rlDrawRenderBatchActive();
+            // The isolated shell needs coverage and front-surface depth even where
+            // the background shows through. Store premultiplied RGB and true alpha.
+            gl.rlSetBlendFactorsSeparate(gl.rl_src_alpha, gl.rl_one_minus_src_alpha, gl.rl_one, gl.rl_one_minus_src_alpha, gl.rl_func_add, gl.rl_func_add);
+            rl.beginBlendMode(.custom_separate);
+            actors.drawMembrane(foe, &r.figures, r.surface, r.paper.id);
+            rl.endBlendMode();
+            // Foreground gel and effects belong in both the occupied and empty versions
+            // of this pixel. The isolated foe depth rejects anything behind it, and the
+            // premultiplied blend weights the rest by the layer's own coverage.
+            r.setFlag(.premultiply, true);
+            gl.rlSetBlendFactorsSeparate(gl.rl_dst_alpha, gl.rl_one_minus_src_alpha, gl.rl_zero, gl.rl_one, gl.rl_func_add, gl.rl_func_add);
+            rl.beginBlendMode(.custom_separate);
+            gl.rlColorMask(true, true, true, false);
+            gl.rlDisableDepthMask();
+            r.drawVisibleMembranes(actors, faded);
+            gl.rlEnableDepthMask();
+            r.drawTranslucent(g, camera);
+            rl.endBlendMode();
+            r.setFlag(.premultiply, false);
+        }
+        if (count == 0) return;
+        gl.rlEnableFramebuffer(scene);
+        gl.rlScissor(region[0], region[1], region[2] - region[0], region[3] - region[1]);
+        rl.beginShaderMode(r.composite);
+        const active: i32 = @intCast(count);
+        rl.setShaderValue(r.composite, r.layer_count, &active, .int);
+        rl.setShaderValueV(r.composite, r.layer_opacity, &opacities, .float, active);
+        rl.setShaderValueV(r.composite, r.layer_bounds, &limits, .ivec4, active);
+        for (r.layers[0..count], 0..) |optional, i| {
+            gl.rlActiveTextureSlot(colorSlot(i));
+            gl.rlEnableTexture(optional.?.texture.id);
+            gl.rlActiveTextureSlot(colorSlot(i) + 1);
+            gl.rlEnableTexture(optional.?.depth.id);
+        }
+        gl.rlActiveTextureSlot(0);
+        // Each rank still tests against opaque court geometry. Foe layers
+        // blend back-to-front in the order of their actual surfaces at this pixel.
+        gl.rlDisableDepthMask();
+        for (0..count) |i| {
+            const rank: i32 = @intCast(i);
+            rl.setShaderValue(r.composite, r.layer_rank, &rank, .int);
+            rl.drawTriangle3D(v(-1, -1, 0), v(3, -1, 0), v(-1, 3, 0), .white);
+            gl.rlDrawRenderBatchActive();
+        }
+        gl.rlEnableDepthMask();
+        for (0..count) |i| {
+            gl.rlActiveTextureSlot(colorSlot(i));
+            gl.rlDisableTexture();
+            gl.rlActiveTextureSlot(colorSlot(i) + 1);
+            gl.rlDisableTexture();
+        }
+        r.bindSceneSamplers();
+        rl.beginShaderMode(r.surface);
     }
 
     pub fn presentFrozen(r: *Renderer, settings: *const retro.Settings, fx_time: f32) !void {
@@ -329,6 +563,7 @@ pub const Renderer = struct {
         const w = if (filtered) r.screen.target.?.texture.width else rl.getRenderWidth();
         const h = if (filtered) r.screen.target.?.texture.height else rl.getRenderHeight();
         try r.prepareFigureMask(w, h);
+        try r.prepareLayers(w, h, &actors.visibility);
         const held = actors.lantern();
         gl.rlDisableBackfaceCulling();
         const focus = v(camera.target.x, 0, camera.target.z);
@@ -338,6 +573,11 @@ pub const Renderer = struct {
         if (filtered) {
             r.screen.setFocus(camera, g.focusPoint());
             r.screen.begin(.black);
+        }
+        if (vision.changedRows(&r.uploaded_vision, &g.vision.row_versions)) |rows| {
+            const rect = rl.Rectangle.init(0, @floatFromInt(rows.first), vision.side, @floatFromInt(rows.end - rows.first));
+            rl.updateTextureRec(r.visibility, rect, &g.vision.pixels[rows.first * vision.side]);
+            @memcpy(r.uploaded_vision[rows.first..rows.end], g.vision.row_versions[rows.first..rows.end]);
         }
         r.bindSceneSamplers();
         rl.setShaderValueMatrix(r.surface, r.uniforms.get(.sunlightVP), light_matrix);
@@ -351,6 +591,8 @@ pub const Renderer = struct {
         const toward_eye = if (perspective) camera.position else rl.math.vector3Normalize(rl.math.vector3Subtract(camera.position, camera.target));
         const view_source = rl.Vector4.init(toward_eye.x, toward_eye.y, toward_eye.z, @floatFromInt(@intFromBool(perspective)));
         rl.setShaderValue(r.surface, r.uniforms.get(.viewSource), &view_source, .vec4);
+        const sight_circle = v(g.pos.x, g.pos.z, g.vision.reach);
+        rl.setShaderValue(r.surface, r.uniforms.get(.sightCircle), &sight_circle, .vec3);
         rl.beginMode3D(camera);
         if (filtered) r.screen.matchWindowAspect();
         r.materials.apply(r.surface, looks);
@@ -361,7 +603,9 @@ pub const Renderer = struct {
         gl.rlDrawRenderBatchActive();
         r.setFlag(.terrainPass, false);
         gl.rlColorMask(true, true, true, false);
+        r.setFlag(.solidFoe, true);
         r.figures.hero.draw(r.surface, r.paper.id);
+        r.setFlag(.solidFoe, false);
         art.opaqueEffects(g);
         gl.rlDrawRenderBatchActive();
         r.drawFoesAndEffects(g, &actors, camera);
@@ -375,6 +619,113 @@ pub const Renderer = struct {
         }
     }
 };
+
+pub fn checkFoeLayers(r: *Renderer) !void {
+    const side = 256;
+    const target = try rl.loadRenderTexture(side, side);
+    defer rl.unloadRenderTexture(target);
+    try r.prepareLayers(side, side, &.{ 0.5, 0.5, 0.5 });
+    var probe = r.*;
+    probe.figures = .{};
+    defer probe.figures.deinit();
+    // Isolate compositing from the change in illumination a fading caster produces.
+    probe.surface = try loadShader(null,
+        \\#version 330
+        \\in vec2 fragTexCoord;
+        \\in vec4 fragColor;
+        \\out vec4 finalColor;
+        \\uniform sampler2D texture0;
+        \\uniform bool premultiply;
+        \\void main() {
+        \\    finalColor = texture(texture0, fragTexCoord) * fragColor;
+        \\    if (premultiply) finalColor.rgb *= finalColor.a;
+        \\}
+    , error.FoeLayerProbeShader);
+    defer rl.unloadShader(probe.surface);
+    probe.uniforms = uniformLocations(probe.surface);
+    const at = arena.braziers[0];
+    var g = Game{ .pos = v(at.x, 0, at.z + 2), .time = 1.4 };
+    g.clearFoes();
+    g.foes[0] = .spawn(.pib, v(at.x - 0.20, 0, at.z + 0.03));
+    g.foes[0].flash = 1;
+    g.foes[1] = .spawn(.pib, v(at.x + 0.19, 0, at.z));
+    g.foes[2] = .spawn(.pib, v(at.x + 0.30, 0, at.z + 0.28));
+    g.foes[2].state = .windup;
+    g.foes[2].timer = 0.29;
+    g.fx.stains[0] = .{ .pos = v(at.x, 0, at.z - 0.4), .size = 0.8, .life = @import("fx.zig").Stain.lifetime };
+    const center = v(at.x, 0.9, at.z);
+    const camera = rl.Camera3D{ .position = rl.math.vector3Add(center, v(0, 17.05, 15.35)), .target = center, .up = v(0, 1, 0), .fovy = 2.8, .projection = .orthographic };
+    var actors = art.Actors.init(&g);
+    try probe.figures.build(&actors, &g);
+    const subsets = 1 << 3;
+    const mixed = subsets;
+    const empty_unobstructed = mixed + 1;
+    const full_unobstructed = mixed + 2;
+    var frames: [full_unobstructed + 1][]rl.Color = undefined;
+    var loaded: usize = 0;
+    defer for (frames[0..loaded]) |pixels| rl.unloadImageColors(pixels);
+    for (0..frames.len) |i| {
+        const mask = if (i == full_unobstructed) subsets - 1 else if (i == empty_unobstructed) 0 else i;
+        for (actors.visibility[0..3], 0..) |*opacity, foe| {
+            opacity.* = if (i == mixed) 0.5 else @floatFromInt((mask >> @intCast(foe)) & 1);
+        }
+        rl.beginTextureMode(target);
+        rl.clearBackground(.black);
+        rl.beginMode3D(camera);
+        gl.rlDisableBackfaceCulling();
+        if (i <= mixed) rl.drawCube(v(at.x + 0.30, 0.66, at.z + 0.50), 0.20, 0.85, 0.18, .blue);
+        probe.drawFoesAndEffects(&g, &actors, camera);
+        gl.rlColorMask(true, true, true, true);
+        gl.rlEnableBackfaceCulling();
+        rl.endShaderMode();
+        rl.endMode3D();
+        rl.endTextureMode();
+        const frame = try rl.loadImageFromTexture(target.texture);
+        defer rl.unloadImage(frame);
+        frames[i] = try rl.loadImageColors(frame);
+        loaded += 1;
+    }
+    // Independent 50% opacities give each opaque subset equal weight.
+    var crossing: usize = 0;
+    var triple: usize = 0;
+    var occluded: usize = 0;
+    for (frames[mixed], 0..) |pixel, i| {
+        if (!std.meta.eql(frames[0][i], frames[1][i]) and !std.meta.eql(frames[0][i], frames[2][i])) {
+            if (!std.meta.eql(frames[1][i], frames[2][i]) and std.meta.eql(frames[1][i], frames[3][i])) crossing += 1;
+            if (!std.meta.eql(frames[0][i], frames[4][i])) triple += 1;
+        }
+        if (std.meta.eql(frames[0][i], frames[subsets - 1][i]) and
+            !std.meta.eql(frames[empty_unobstructed][i], frames[full_unobstructed][i])) occluded += 1;
+        inline for (.{ "r", "g", "b" }) |channel| {
+            var sum: i32 = 0;
+            for (frames[0..subsets]) |reference| sum += @field(reference[i], channel);
+            if (@abs(subsets * @as(i32, @field(pixel, channel)) - sum) > subsets * 2) return error.FoeBlendMismatch;
+        }
+    }
+    if (crossing == 0) return error.FoeLayerProbeMissedCrossing;
+    if (triple == 0) return error.FoeLayerProbeMissedTripleOverlap;
+    if (occluded == 0) return error.FoeLayerProbeMissedOccluder;
+}
+
+test "fade layer clips orthographic silhouettes in framebuffer pixels" {
+    const view = rl.math.matrixLookAt(v(1, 2, 3), v(1, 2, 0), v(0, 1, 0));
+    const projection = rl.math.matrixOrtho(-4, 4, -2, 2, 0.1, 20);
+    const m = rl.math.matrixMultiply(view, projection);
+    inline for (.{ .{ 800, 400 }, .{ 320, 144 } }) |size| {
+        const w, const h = size;
+        const rect = PixelRect.forSphere(m, v(3, 1, 0), 0.5, w, h).?;
+        try std.testing.expectEqual(PixelRect{
+            .x = w * 11 / 16 - 1,
+            .y = h / 8 - 1,
+            .width = w / 8 + 2,
+            .height = h / 4 + 2,
+        }, rect);
+        const corner = PixelRect.forSphere(m, v(-3, 4, 0), 0.5, w, h).?;
+        try std.testing.expectEqual(@as(i32, 0), corner.x);
+        try std.testing.expectEqual(@as(i32, h), corner.y + corner.height);
+        try std.testing.expect(PixelRect.forSphere(m, v(7, 2, 0), 0.5, w, h) == null);
+    }
+}
 
 test "shadow maps follow weapon poses and light direction independently of cosmetic effects" {
     var g = Game{};
