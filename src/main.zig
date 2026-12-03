@@ -7,37 +7,93 @@ const lighting = @import("lighting.zig");
 const menu = @import("menu.zig");
 const retro = @import("retro.zig");
 const Viewer = @import("hero_view.zig").Viewer;
+const vision = @import("vision.zig");
 const capture_image = @import("capture.zig");
+const world = @import("world.zig");
+const arena = @import("arena.zig");
+const editor = @import("editor.zig");
+const editor_view = @import("editor_view.zig");
+const editor_panel = @import("editor_panel.zig");
+const editor_look = @import("editor_look.zig");
+const editor_ui = @import("editor_ui.zig");
 
-const wardrobe_module = @import("wardrobe.zig");
-const Looks = wardrobe_module.Looks;
+const wardrobe = @import("wardrobe.zig");
+const Looks = wardrobe.Looks;
 
-const cycle_seconds = 20 * 60;
+const render_target = @import("render_target.zig");
+
+const cycle_seconds = 10 * 60;
+const frames_per_second = 60;
+const frame_dt: f32 = 1.0 / @as(f32, frames_per_second);
+const max_frame_dt: f32 = 0.1;
+const grove_spot = sim.v(-11, 0, 9);
+const grove_view = sim.v(grove_spot.x, 0, grove_spot.z + 0.4);
+
+// Bench and capture spots are hand-placed on the loaded fixture's open floor.
+fn fixtureSpot(at: sim.V) !sim.V {
+    const open = arena.playtestStart(at) orelse return error.FixtureSpotBlocked;
+    if (!std.meta.eql(open, at)) return error.FixtureSpotBlocked;
+    return at;
+}
+
+fn passTime(phase: f32, dt: f32, advance: bool) f32 {
+    const start = if (advance) @mod(phase + vision.six_hours, 1) else phase;
+    return @mod(start + dt / cycle_seconds, 1);
+}
+
+test "the play clock advances by elapsed time and wraps a six-hour jump" {
+    const elapsed = cycle_seconds / 8;
+    const late = passTime(vision.midnight, elapsed, false);
+    try std.testing.expectEqual(@as(f32, 0.875), late);
+    try std.testing.expectEqual(vision.noon, passTime(late, elapsed, true));
+}
+
 fn cameraFor(g: *const sim.Game) rl.Camera3D {
-    const aspect = @as(f32, @floatFromInt(rl.getScreenWidth())) / @as(f32, @floatFromInt(@max(1, rl.getScreenHeight())));
-    return heroCamera(g, aspect);
+    return heroCamera(g, render_target.windowAspect());
 }
 
 fn heroCamera(g: *const sim.Game, aspect: f32) rl.Camera3D {
-    const target = g.focusPoint();
-    return .{ .position = rl.math.vector3Add(target, sim.v(0, 17.05, 15.35)), .target = target, .up = sim.v(0, 1, 0),
-        .projection = .orthographic, .fovy = @max(11.2, 12.76 / aspect) + 0.12 * g.shake };
+    return sim.playCamera(g.focusPoint(), sim.playViewHeight(aspect) + 0.12 * g.shake);
+}
+
+test "the editor opens on the play camera" {
+    var g = sim.Game.with(.{});
+    g.pos = sim.v(4, 0, -3);
+    const play = heroCamera(&g, 16.0 / 9.0);
+    const edit = (editor.Orbit{ .target = play.target }).camera();
+    try std.testing.expectEqual(play.projection, edit.projection);
+    try std.testing.expectApproxEqAbs(play.fovy, edit.fovy, 0.0001);
+    inline for (.{ "x", "y", "z" }) |axis| try std.testing.expectApproxEqAbs(@field(play.position, axis), @field(edit.position, axis), 0.0001);
+}
+
+test "the noon sight pool fades out near the edges of a wide screen" {
+    const aspect = 16.0 / 9.0;
+    const half_width = sim.playViewHeight(aspect) * aspect / 2;
+    const half_light = vision.sightReach(vision.noon) * (1 - vision.falloff_fraction / 2);
+    try std.testing.expect(half_light > 0.8 * half_width and half_light < half_width);
 }
 
 test "the camera centers the hero at the rim, under lock-on and during impacts" {
-    var g = sim.Game{ .target = 0, .shake = 1 };
+    var g = sim.Game.with(.{ .target = 0, .shake = 1 });
     for ([_]sim.V{ sim.v(-26,0,1), sim.v(0,0,0), sim.v(20,0,15) }) |pos| {
         g.pos = pos;
         const camera = heroCamera(&g, 16.0/9.0);
-        try std.testing.expectEqual(sim.v(pos.x, pos.y + 0.9, pos.z), camera.target);
+        try std.testing.expectEqual(sim.v(pos.x, pos.y + sim.focus_y, pos.z), camera.target);
     }
 }
 
 const Driver = struct {
     lag: f32 = 0,
     pending: sim.Input = .{},
+
+    fn run(d: *Driver, g: *sim.Game, phase: *f32, elapsed: f32, input: sim.Input, advance_clock: bool) void {
+        phase.* = passTime(phase.*, elapsed, advance_clock);
+        g.vision.setPhase(phase.*, elapsed);
+        d.advance(g, elapsed, input);
+    }
+
     fn advance(d: *Driver, g: *sim.Game, elapsed: f32, input: sim.Input) void {
-        d.lag += @min(elapsed, 0.1);
+        d.lag += @min(elapsed, max_frame_dt);
         d.pending.move = input.move;
         d.pending.run = input.run;
         if (input.toggle_lock) d.pending.toggle_lock = !d.pending.toggle_lock;
@@ -52,6 +108,7 @@ const Driver = struct {
         if (input.requestedAction() != .idle) {
             d.pending.attack = input.attack;
             d.pending.heavy = input.heavy;
+            d.pending.parry = input.parry;
             d.pending.roll = input.roll;
             d.pending.combat_press = .{
                 .direction = sim.directionOrFacing(input.combatDirection(), g.face),
@@ -77,7 +134,7 @@ const Driver = struct {
 // Direct rendering retains the final multisampled menu, including its input hints.
 const FrozenFrame = struct {
     window: rl.Vector2,
-    looks: @import("wardrobe.zig").Looks,
+    looks: Looks,
     content: union(enum) {
         direct: struct { screen: menu.Screen, selected: menu.Row, filter_row: usize, preset: retro.Filter, pad: bool, render_size: [2]i32 },
         filtered: f32,
@@ -101,21 +158,41 @@ pub fn main() !void {
     defer args.deinit();
     _ = args.next();
     const Mode = enum { play, shot, bench };
-    const run: Mode = if (args.next()) |a| blk: {
-        if (args.next() != null) return error.UnknownArgument;
-        if (std.mem.eql(u8, a, "--shot")) break :blk .shot;
-        if (std.mem.eql(u8, a, "--bench")) break :blk .bench;
-        return error.UnknownArgument;
-    } else .play;
+    var run: Mode = .play;
+    var map_path: ?[]const u8 = null;
+    while (args.next()) |a| {
+        const mode: ?Mode = if (std.mem.eql(u8, a, "--shot")) .shot else if (std.mem.eql(u8, a, "--bench")) .bench else null;
+        if (mode) |m| {
+            if (run != .play) return error.RepeatedArgument;
+            run = m;
+        } else if (std.mem.eql(u8, a, "--map")) {
+            if (map_path != null) return error.RepeatedArgument;
+            const path = args.next() orelse return error.MissingMapPath;
+            if (path.len == 0 or std.mem.startsWith(u8, path, "--")) return error.MissingMapPath;
+            map_path = path;
+        } else return error.UnknownArgument;
+    }
     const shots = run != .play;
+    // Captures and the bench stage scenes around the fixture's objects.
+    if (shots and map_path != null) return error.MapWithShotOrBench;
+    var store = try wardrobe.Store.init();
+    defer store.deinit();
+    var map = if (map_path) |path|
+        try world.readFile(std.fs.cwd(), path)
+    else if (shots)
+        try world.loadBundled(world.fixture_map)
+    else if (world.startingName()) |name|
+        try (world.Store{ .root = store.root }).load(name)
+    else
+        world.World{};
+    defer map.deinit();
+    try arena.load(&map);
     rl.setConfigFlags(.{ .window_hidden = shots, .window_unfocused = shots, .window_resizable = !shots, .vsync_hint = !shots, .msaa_4x_hint = true });
-    rl.initWindow(1280, 720, "Cinder Court");
+    rl.initWindow(1280, 720, world.app_name);
     if (!rl.isWindowReady()) return error.WindowInit;
     defer rl.closeWindow();
-    var store = try wardrobe_module.Store.init();
-    defer store.deinit();
     const looks = try store.load();
-    var renderer = try lighting.Renderer.init(looks.generators);
+    var renderer = try lighting.Renderer.init(looks.generators, &map);
     defer renderer.deinit();
     var font = try rl.loadFontFromMemory(".ttf", @embedFile("assets/Balthazar-Regular.ttf"), 64, null);
     defer rl.unloadFont(font);
@@ -123,48 +200,69 @@ pub fn main() !void {
     rl.setTextureFilter(font.texture, .trilinear);
     var viewer = Viewer{};
     defer viewer.deinit();
-    if (run == .bench) return bench(&renderer, font, looks);
+    if (run == .bench) return bench(&renderer, &viewer, font, looks);
     if (shots) {
+        try capture_image.prepare();
+        try captureGolem(&renderer, looks);
+        try captureBirds(&renderer, font, looks);
+        try captureTerrain(&renderer, font, looks);
         try captures(&renderer, font, looks);
-        try captureEditors(&viewer, font, looks, &store);
+        try captureEditors(&viewer, font, looks);
         try captureGenerators(&viewer, font, looks);
+        try captureMapEditor(&renderer, &viewer, font, looks);
         try viewer.captureSheet(font, looks);
         return viewer.captureMotion(font, looks);
     }
     rl.setExitKey(.null);
     rl.setWindowMinSize(760, 480);
-    rl.setTargetFPS(60);
+    rl.setTargetFPS(frames_per_second);
 
-    var g = sim.Game{};
-    g.vision.reveal(g.pos);
+    var phase: f32 = vision.noon;
+    var g = freshGame(phase);
     var driver = Driver{};
     var pad = controls.Controls{};
     defer pad.stop();
-    var ui = menu.State{ .looks = looks, .store = &store };
-    var phase: f32 = 0.25;
+    var ui = menu.State{ .looks = looks };
     var frozen: ?FrozenFrame = null;
+    var session = EditorSession{ .editor = editor.Editor.init(store.root) };
+    defer session.deinit();
+    const map_name: []const u8 = if (map_path) |path| (world.Store{ .root = store.root }).nameOf(path) orelse "" else world.startingName() orelse "";
     while (!rl.windowShouldClose()) {
-        const dt = std.math.clamp(rl.getFrameTime(), 0, 0.1);
-        const frame = pad.read(dt, &g, cameraFor(&g), &ui.filter, ui.screen == .playing and rl.isWindowFocused());
-        const size = rl.Vector2.init(@floatFromInt(rl.getScreenWidth()), @floatFromInt(rl.getScreenHeight()));
+        const dt = std.math.clamp(rl.getFrameTime(), 0, max_frame_dt);
+        const playtesting = ui.screen == .map and session.playtest != null;
+        const pad_game = if (playtesting) &session.playtest.? else &g;
+        var frame = pad.read(dt, pad_game, cameraFor(pad_game), &ui.filter, (ui.screen == .playing or playtesting) and rl.isWindowFocused(), ui.screen == .map and !playtesting);
+        const size = render_target.windowPixels();
+        if (ui.screen == .map) {
+            if (rl.isWindowFocused() and try session.update(&renderer, &store, &ui.looks, &viewer, size, dt, phase, frame, &map)) {
+                ui.screen = ui.map_from;
+                // The Esc or click that left the editor must not also drive the menu it returns to.
+                frame.menu = .{};
+                g = freshGame(phase);
+            }
+            if (ui.screen == .map) {
+                if (rl.isWindowFocused() and session.playtest != null) {
+                    const game = &session.playtest.?;
+                    pad.rumble(game.motor_low, game.motor_high);
+                } else pad.stop();
+                rl.beginDrawing();
+                defer rl.endDrawing();
+                try session.draw(&renderer, &viewer, font, &ui.filter, pad.using_pad);
+                frozen = null;
+                continue;
+            }
+        }
         if (rl.isWindowFocused()) {
             const previous = ui.screen;
             if (ui.update(frame.menu, pad.using_pad, rl.getMousePosition(), size, dt)) break;
-            if (ui.screen == .model and ui.model == .hero) {
-                if (previous != .model) viewer.reset(ui.clip);
-                viewer.advance(ui.clip, dt);
-            }
+            if (ui.screen == .map and previous != .map) try session.enter(&map, map_name, &renderer, ui.looks);
             if (ui.screen == .playing and previous == .playing) {
-                if (frame.restart and g.state != .playing) {
-                    g = .{};
-                    g.vision.setPhase(phase, null);
+                if (frame.restart and g.state == .dead) {
+                    g = freshGame(phase);
                     driver = .{};
                     pad.stop();
                 }
-                if (frame.advance) phase = @mod(phase + 0.25, 1);
-                phase = @mod(phase + dt / cycle_seconds, 1);
-                g.vision.setPhase(phase, dt);
-                driver.advance(&g, dt, frame.input);
+                driver.run(&g, &phase, dt, frame.input, frame.advance);
                 pad.rumble(g.motor_low, g.motor_high);
             } else {
                 driver = .{};
@@ -178,37 +276,431 @@ pub fn main() !void {
         }
         rl.beginDrawing();
         defer rl.endDrawing();
-        if (ui.screen == .model) {
-            try viewer.draw(ui.model, ui.orbit, ui.draft_looks, ui.shoot_detail);
-            ui.draw(font, pad.using_pad, phase);
-            frozen = null;
-        } else {
-            const next = FrozenFrame.forMenu(&ui, size, .{ rl.getRenderWidth(), rl.getRenderHeight() }, pad.using_pad);
-            const mode: SceneDraw = if (next == null) .live else if (std.meta.eql(next, frozen)) .reuse else .freeze;
-            const retained = try draw(&renderer, font, &g, phase, pad.using_pad, &ui, @floatCast(rl.getTime()), mode);
-            frozen = if (retained) next else null;
-        }
+        const next = FrozenFrame.forMenu(&ui, size, .{ rl.getRenderWidth(), rl.getRenderHeight() }, pad.using_pad);
+        const mode: SceneDraw = if (next == null) .live else if (std.meta.eql(next, frozen)) .reuse else .freeze;
+        const retained = try draw(&renderer, font, &g, phase, pad.using_pad, &ui, @floatCast(rl.getTime()), mode);
+        frozen = if (retained) next else null;
     }
 }
 
 const SceneDraw = enum { live, freeze, reuse };
 
+test "saving only looks preserves the on-disk map, and discard restores the last map and name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath(wardrobe.asset_dir);
+    var store = wardrobe.Store{ .root = tmp.dir };
+    var session = EditorSession{ .editor = editor.Editor.init(tmp.dir) };
+    defer session.deinit();
+    var saved = Looks{};
+    session.editor.newMap("test_saved", 28, 30);
+    try std.testing.expect(try session.save(&store, &saved, .{}));
+    var external = world.World{ .floor_w = 48 };
+    defer external.deinit();
+    try session.editor.store.save(&external, "test_saved");
+    session.draft.cape.green ^= 1;
+    try std.testing.expect(try session.save(&store, &saved, .{}));
+    try std.testing.expectEqual(session.draft, try store.load());
+    var disk = try session.editor.store.load("test_saved");
+    defer disk.deinit();
+    try std.testing.expectEqual(external.floor_w, disk.floor_w);
+    session.editor.newMap("test_unsaved", 40, 40);
+    try session.discard(saved);
+    try std.testing.expectEqualStrings("test_saved", session.editor.name.constSlice());
+    try std.testing.expectEqual(@as(f32, 28), session.editor.map.floor_w);
+}
+
+fn freshGame(phase: f32) sim.Game {
+    return primed(sim.Game.fresh(), phase);
+}
+
+test "F5 refuses water, starts on edited ground, and Esc restores the editor and its undo" {
+    var fixture = try world.loadBundled(world.fixture_map);
+    defer fixture.deinit();
+    defer arena.load(&fixture) catch unreachable;
+    var session = EditorSession{ .editor = editor.Editor.init(null) };
+    defer session.deinit();
+    const e = &session.editor;
+    e.reset(try world.loadBundled(world.terrain_fixture), world.terrain_fixture);
+    var renderer: lighting.Renderer = undefined;
+    renderer.grove = try @import("grove.zig").Mesh.generate(&e.map, session.draft.generators, &.{});
+    defer renderer.grove.deinit();
+    try session.view.adopt(e, &renderer);
+    const id = e.map.placements.items[0].id;
+    e.select(id, false);
+    try e.beginStroke();
+    e.paint(-11, -11, false);
+    try e.endStroke();
+    try session.view.frame(e, &renderer, session.draft, 0);
+    const version = arena.version();
+    e.orbit.target = sim.v(0, 0, -7);
+    try session.startPlaytest(&renderer, 0.3);
+    try std.testing.expect(session.playtest == null and renderer.scene != null);
+    try std.testing.expectEqual(version, arena.version());
+
+    e.orbit.target = sim.v(-11, 0, -11);
+    try session.startPlaytest(&renderer, 0.3);
+    try std.testing.expect(renderer.scene == null);
+    try std.testing.expectEqual(sim.v(-11, arena.terrain.step, -11), session.playtest.?.pos);
+    const play_version = arena.version();
+    try session.endPlaytest(&renderer, 0);
+    try std.testing.expect(arena.version() > play_version);
+    try std.testing.expect(session.playtest == null and renderer.scene.?.props.ground == &e.ground);
+    try std.testing.expect(e.selected(id));
+    try std.testing.expectEqual(arena.terrain.step, arena.rise(-11, -11));
+    _ = try e.undo();
+    try std.testing.expectEqual(@as(f32, 0), e.groundNow().rise(-11, -11));
+}
+
+test "open and new protect pending map edits while keeping look edits in the draft" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = wardrobe.Store{ .root = tmp.dir };
+    var saved = Looks{};
+    var session = EditorSession{ .editor = editor.Editor.init(tmp.dir) };
+    defer session.deinit();
+    const c = EditorSession.Context{ .store = &store, .saved = &saved, .phase = 0, .renderer = undefined, .play_map = undefined, .viewer = undefined };
+    session.draft.cape.green ^= 1;
+    _ = try session.handle(.{ .transition = .open }, c);
+    try std.testing.expect(session.panel.prompt.? == .open);
+    session.panel.deinit();
+
+    try session.editor.beginGesture();
+    session.editor.setFloor(30, 32);
+    _ = try session.handle(.{ .transition = .new }, c);
+    try std.testing.expectEqual(editor_panel.Destination.new, session.panel.prompt.?.unsaved);
+    session.panel.deinit();
+    _ = try session.handle(.{ .discard = .new }, c);
+    session.panel.deinit();
+    try std.testing.expect(session.editor.dirty and session.editor.map.floor_w == 30);
+    _ = try session.handle(.{ .save = .{ .then = .open } }, c);
+    const save_as = session.panel.prompt.?.new.save_as.?;
+    try std.testing.expect(save_as.then == .open);
+    session.panel.deinit();
+    session.editor.rename("forbidden_in_tests");
+    _ = try session.handle(.{ .save = save_as }, c);
+    try std.testing.expect(session.editor.dirty and session.panel.prompt == null);
+    session.editor.rename("test_before_open");
+    _ = try session.handle(.{ .save = save_as }, c);
+    try std.testing.expect(!session.editor.dirty and session.panel.prompt.? == .open);
+    try std.testing.expect(!std.meta.eql(saved, session.draft));
+    var written = try session.editor.store.load("test_before_open");
+    defer written.deinit();
+    try std.testing.expectEqual(@as(f32, 30), written.floor_w);
+}
+
+fn primed(game: sim.Game, phase: f32) sim.Game {
+    var g = game;
+    g.vision.setPhase(phase, null);
+    g.vision.reveal(g.pos);
+    return g;
+}
+
+const EditorSession = struct {
+    editor: editor.Editor,
+    tool: editor.Tool = .{},
+    panel: editor_panel.Panel = .{},
+    view: editor_view.View = .{},
+    look: editor_look.Look = .{},
+    // Look edits apply to this draft; the caller's saved looks are what looks.json holds.
+    draft: Looks = .{},
+    look_idle: f32 = 0,
+    started: bool = false,
+    saved_map: world.World = .{},
+    saved_name: world.Name = .{},
+    playtest: ?sim.Game = null,
+    playtest_phase: f32 = 0,
+    driver: Driver = .{},
+
+    fn deinit(s: *EditorSession) void {
+        s.saved_map.deinit();
+        s.editor.deinit();
+        s.tool.deinit();
+        s.panel.deinit();
+        s.view.deinit();
+    }
+
+    fn enter(s: *EditorSession, map: *const world.World, name: []const u8, renderer: *lighting.Renderer, saved: Looks) !void {
+        if (!s.started) {
+            s.editor.reset(try map.clone(), name);
+            try s.rememberMap();
+            s.draft = saved;
+            s.started = true;
+        }
+        try s.view.adopt(&s.editor, renderer);
+    }
+
+    fn unsaved(s: *const EditorSession, saved: Looks) bool {
+        return s.editor.dirty or !std.meta.eql(s.draft, saved);
+    }
+
+    // Back to play on the map as last saved; unsaved edits were saved or discarded by the prompt.
+    // False when the edited map can't be played, which leaves the editor open with the reason.
+    fn leave(s: *EditorSession, play_map: *world.World, renderer: *lighting.Renderer) !bool {
+        if (!s.flushEditor(renderer)) return false;
+        std.debug.assert(!s.editor.dirty);
+        var next = try s.editor.map.clone();
+        defer next.deinit();
+        renderer.loadArena(&next) catch |err| {
+            s.editor.say("Can't play this map: {s}", .{@errorName(err)});
+            return false;
+        };
+        s.handToPlay(renderer);
+        // A terrain edit that changed nothing baked did not need a grove bake.
+        renderer.adoptTerrain(&next);
+        std.mem.swap(world.World, play_map, &next);
+        return true;
+    }
+
+    fn flushEditor(s: *EditorSession, renderer: *lighting.Renderer) bool {
+        s.view.flush(&s.editor, renderer, s.draft.generators) catch |err| {
+            s.editor.say("Can't finish the map: {s}", .{@errorName(err)});
+            return false;
+        };
+        return true;
+    }
+
+    fn handToPlay(s: *EditorSession, renderer: *lighting.Renderer) void {
+        arena.applyTrunks(s.draft.generators);
+        renderer.scene = null;
+        s.look.isolated = false;
+    }
+
+    fn rememberMap(s: *EditorSession) !void {
+        const next = try s.editor.map.clone();
+        s.saved_map.deinit();
+        s.saved_map = next;
+        s.saved_name = s.editor.name;
+    }
+
+    fn discard(s: *EditorSession, saved: Looks) !void {
+        s.editor.reset(try s.saved_map.clone(), s.saved_name.constSlice());
+        s.draft = saved;
+    }
+
+    fn save(s: *EditorSession, store: *wardrobe.Store, saved: *Looks, request: editor_panel.Save) !bool {
+        try s.editor.bankLooks();
+        const looks_dirty = (request.then == null or request.then == .leave) and !std.meta.eql(s.draft, saved.*);
+        // The map saves even when the looks can't, since each file has its own location.
+        var looks_failed: ?anyerror = null;
+        if (looks_dirty) {
+            if (store.save(s.draft)) |_| saved.* = s.draft else |err| {
+                looks_failed = err;
+                s.editor.say("Saving looks failed: {s}", .{@errorName(err)});
+            }
+        }
+        if (!s.editor.dirty) {
+            if (looks_failed != null) return false;
+            if (looks_dirty) s.editor.say("Saved the models", .{}) else s.editor.say("No changes to save", .{});
+            return true;
+        }
+        if (s.editor.name.len == 0) {
+            s.panel.prompt = .{ .new = .{ .w = s.editor.map.floor_w, .d = s.editor.map.floor_d, .save_as = request } };
+            return false;
+        }
+        s.editor.save() catch |err| {
+            s.editor.say("Save failed: {s}", .{@errorName(err)});
+            return false;
+        };
+        try s.rememberMap();
+        var path: world.Store.Path = undefined;
+        const saved_path = world.Store.relative(&path, s.editor.name.constSlice()) catch s.editor.name.constSlice();
+        if (looks_failed) |err| {
+            s.editor.say("Saved {s}; saving looks failed: {s}", .{ saved_path, @errorName(err) });
+            return false;
+        }
+        s.editor.say("Saved {s}", .{saved_path});
+        return true;
+    }
+
+    fn startPlaytest(s: *EditorSession, renderer: *lighting.Renderer, phase: f32) !void {
+        if (!s.flushEditor(renderer)) return;
+        const start = arena.loadPlaytest(&s.editor.map, s.editor.orbit.target) catch |err| {
+            return s.editor.say("Can't playtest: {s}", .{@errorName(err)});
+        };
+        const spot = start orelse return s.editor.say("Move the camera target to open ground to playtest", .{});
+        renderer.dropCachedShadows();
+        s.handToPlay(renderer);
+        var g = sim.Game.fresh();
+        g.pos = spot;
+        s.playtest = primed(g, phase);
+        s.playtest_phase = phase;
+        s.driver = .{};
+    }
+
+    fn endPlaytest(s: *EditorSession, renderer: *lighting.Renderer, dt: f32) !void {
+        try renderer.loadEditorArena(&s.editor.map);
+        s.playtest = null;
+        try s.view.frame(&s.editor, renderer, s.draft, dt);
+    }
+
+    // The fixture map open on its first `kind`, selected and centred.
+    fn openFixture(s: *EditorSession, map: *const world.World, renderer: *lighting.Renderer, looks: Looks, kind: world.Kind) !world.Placement {
+        try s.enter(map, world.fixture_map, renderer, looks);
+        const e = &s.editor;
+        const p = for (e.map.placements.items) |p| {
+            if (p.kind == kind) break p;
+        } else return error.FixtureMissingKind;
+        e.select(p.id, false);
+        e.focus();
+        return p;
+    }
+
+    fn drawFixture(s: *EditorSession, renderer: *lighting.Renderer, viewer: *Viewer, font: rl.Font) !void {
+        try s.view.frame(&s.editor, renderer, s.draft, frame_dt);
+        try s.draw(renderer, viewer, font, &.{}, false);
+    }
+
+    fn followSelection(s: *EditorSession) void {
+        const first = s.editor.lead() orelse return;
+        if (first == editor.start_id) return s.look.selectModel(.hero);
+        const p = s.editor.map.get(first) orelse return;
+        s.look.selectModel(.of(p.kind));
+    }
+
+    // Returns true when the editor asks to go back to the menu.
+    fn update(s: *EditorSession, renderer: *lighting.Renderer, store: *wardrobe.Store, saved: *Looks, viewer: *Viewer, size: rl.Vector2, dt: f32, phase: f32, frame: controls.Frame, play_map: *world.World) !bool {
+        if (s.playtest) |*g| {
+            if (rl.isKeyPressed(.escape)) {
+                try s.endPlaytest(renderer, dt);
+                return false;
+            }
+            if (frame.restart and g.state == .dead) {
+                try s.startPlaytest(renderer, s.playtest_phase);
+                return false;
+            }
+            s.driver.run(g, &s.playtest_phase, dt, frame.input, frame.advance);
+            return false;
+        }
+        const menu_input = frame.menu;
+        const before_draft = s.draft;
+        const prompt_was_open = s.panel.prompt != null;
+        const context = Context{ .renderer = renderer, .store = store, .saved = saved, .phase = phase, .play_map = play_map, .viewer = viewer };
+        const previous_selection = s.editor.lead();
+        if (menu_input.mouse_pressed) try s.editor.bankLooks();
+        const request = try s.panel.update(&s.editor, &s.look, &s.draft, menu_input, size, rl.getMousePosition(), dt);
+        const look_changed = !std.meta.eql(before_draft, s.draft);
+        if (look_changed) s.editor.changeLooks(before_draft, s.draft);
+        if (try s.handle(request, context)) return true;
+        if (s.playtest != null) return false;
+        const view = editor_ui.view(size);
+        const modal = prompt_was_open or s.panel.prompt != null;
+        if (!modal) {
+            const arrows_taken = s.panel.tab == .look and s.look.tuning;
+            const in = editor.Input.sample(s.editor.orbit.camera(), s.panel.overUi(view, rl.getMousePosition()), arrows_taken, dt);
+            if (s.look.isolated) {
+                if (in.escape or in.isolate) {
+                    s.look.isolated = false;
+                } else if (in.save) {
+                    _ = try s.handle(.{ .save = .{} }, context);
+                } else if (in.playtest) {
+                    _ = try s.handle(.playtest, context);
+                } else if (in.undo or in.redo) {
+                    const change = if (in.undo) try s.editor.undo() else try s.editor.redo();
+                    if (change) |l| s.draft = l.after;
+                } else {
+                    s.look.orbitIsolated(menu_input, view.toView(rl.getMousePosition()), view, dt);
+                    if (s.look.model == .hero) viewer.advance(s.look.clip, dt);
+                    if (s.look.model == .golem) viewer.golem_time += dt;
+                }
+            } else switch (try s.tool.update(&s.editor, in)) {
+                .none => {},
+                .looks => |after| s.draft = after,
+                .isolate => try s.isolate(viewer),
+                .preview => s.view.preview = !s.view.preview,
+                .menu => |m| s.panel.prompt = .{ .menu = m },
+                .save => if (try s.handle(.{ .save = .{} }, context)) return true,
+                .playtest => if (try s.handle(.playtest, context)) return true,
+                .leave => if (try s.handle(.{ .transition = .leave }, context)) return true,
+            }
+            if (s.editor.lead() != previous_selection) s.followSelection();
+        }
+        s.look_idle = if (look_changed) 0 else s.look_idle + dt;
+        if (!s.look.dragging() and s.look_idle > editor.settle_seconds) try s.editor.bankLooks();
+        if (s.playtest == null) try s.view.frame(&s.editor, renderer, s.draft, dt);
+        return false;
+    }
+
+    fn isolate(s: *EditorSession, viewer: *Viewer) !void {
+        try s.tool.finishGesture(&s.editor);
+        try s.look.settle(&s.editor);
+        s.panel.gauge = null;
+        s.panel.tab = .look;
+        s.look.isolated = true;
+        viewer.reset(s.look.clip);
+    }
+
+    const Context = struct { renderer: *lighting.Renderer, store: *wardrobe.Store, saved: *Looks, phase: f32, play_map: *world.World, viewer: *Viewer };
+
+    // True when the editor closes.
+    fn handle(s: *EditorSession, request: editor_panel.Request, c: Context) !bool {
+        if (request != .none and request != .opened) {
+            try s.tool.finishGesture(&s.editor);
+            s.panel.gauge = null;
+        }
+        switch (request) {
+            .none => {},
+            .opened => try s.rememberMap(),
+            .save => |req| if (try s.save(c.store, c.saved, req)) {
+                if (req.then) |dest| return s.proceed(dest, c);
+            },
+            .playtest => try s.startPlaytest(c.renderer, c.phase),
+            .isolate => try s.isolate(c.viewer),
+            .transition => |dest| {
+                const dirty = if (dest == .leave) s.unsaved(c.saved.*) else s.editor.dirty;
+                if (dirty) s.panel.prompt = .{ .unsaved = dest } else return s.proceed(dest, c);
+            },
+            .discard => |dest| {
+                if (dest == .leave) try s.discard(c.saved.*);
+                return s.proceed(dest, c);
+            },
+        }
+        return false;
+    }
+
+    fn proceed(s: *EditorSession, destination: editor_panel.Destination, c: Context) !bool {
+        if (destination == .leave) return s.leave(c.play_map, c.renderer);
+        s.panel.chooseMap(&s.editor, destination);
+        return false;
+    }
+
+    fn draw(s: *EditorSession, renderer: *lighting.Renderer, viewer: *Viewer, font: rl.Font, settings: *const retro.Settings, pad: bool) !void {
+        rl.clearBackground(.black);
+        if (s.playtest) |*g| {
+            const camera = cameraFor(g);
+            try renderer.draw(g, camera, s.playtest_phase, settings, @floatCast(rl.getTime()), s.draft);
+            hud.draw(font, g, pad, camera, settings, renderer.foeVisibility());
+            const view = hud.View.begin();
+            defer rl.endMode2D();
+            hud.label(font, "Playtest   Esc returns to the editor", 18, view.h - 34, 19, 0, hud.ivory);
+            return;
+        }
+        if (s.look.isolated) {
+            try viewer.draw(s.look.model, s.look.orbit, s.draft, s.look.shoot_detail);
+        } else {
+            const camera = s.editor.orbit.camera();
+            try s.view.draw(renderer, camera, s.draft, settings, @floatCast(rl.getTime()));
+            editor_view.drawOverlays(&s.editor, &s.tool, camera);
+        }
+        s.panel.draw(&s.editor, &s.tool, &s.look, s.draft, font, pad);
+    }
+};
+
 extern var glad_glFinish: *const fn () callconv(if (@import("builtin").os.tag == .windows) .winapi else .c) void;
 
 // Frame-cost measurement only: scripted inputs exercise each rendering path, not play quality.
-fn bench(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
+fn bench(renderer: *lighting.Renderer, viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     const Scenario = struct { name: []const u8, phase: f32, walk: bool, start: sim.V, crowd: bool = false };
     const scenarios = [_]Scenario{
-        .{ .name = "night, pibs closing in", .phase = 0.75, .walk = false, .start = sim.v(9, 0, -7.5), .crowd = true },
-        .{ .name = "day, standing", .phase = 0.3, .walk = false, .start = sim.v(0, 0, 3.5) },
-        .{ .name = "day, walking in the grove", .phase = 0.3, .walk = true, .start = sim.v(-11, 0, 9) },
-        .{ .name = "dusk, standing", .phase = 0.49, .walk = false, .start = sim.v(0, 0, 3.5) },
-        .{ .name = "night, walking", .phase = 0.75, .walk = true, .start = sim.v(-11, 0, 9) },
+        .{ .name = "night, pibs closing in", .phase = vision.midnight, .walk = false, .start = try fixtureSpot(sim.v(9, 0, -7.5)), .crowd = true },
+        .{ .name = "day, standing", .phase = editor_view.day_phase, .walk = false, .start = arena.heroStart() },
+        .{ .name = "day, walking in the grove", .phase = editor_view.day_phase, .walk = true, .start = try fixtureSpot(grove_spot) },
+        .{ .name = "dusk, standing", .phase = 0.49, .walk = false, .start = arena.heroStart() },
+        .{ .name = "night, walking", .phase = vision.midnight, .walk = true, .start = try fixtureSpot(grove_spot) },
     };
-    const frames = 360;
     const ui = menu.State{ .screen = .playing, .looks = looks };
     for (scenarios) |s| {
-        var g = sim.Game{ .pos = s.start };
+        var g = sim.Game.with(.{ .pos = s.start });
         if (s.crowd) {
             var k: f32 = 0;
             for (&g.foes) |*f| if (f.kind == .pib) {
@@ -220,31 +712,99 @@ fn bench(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
         var phase = s.phase;
         var sim_ns: u64 = 0;
         var draw_ns: u64 = 0;
-        for (0..frames + 30) |i| {
-            const dt: f32 = 1.0 / 60.0;
+        for (0..bench_frames + bench_warmup) |i| {
             const angle = @as(f32, @floatFromInt(i)) * 0.012;
             const input = sim.Input{ .move = if (s.walk) sim.v(@cos(angle), 0, @sin(angle)) else sim.zero };
             var timer = try std.time.Timer.start();
-            phase = @mod(phase + dt / cycle_seconds, 1);
-            g.vision.setPhase(phase, dt);
-            driver.advance(&g, dt, input);
+            driver.run(&g, &phase, frame_dt, input, false);
             const sim_lap = timer.lap();
             rl.beginDrawing();
             _ = try draw(renderer, font, &g, phase, false, &ui, g.time, .live);
             glad_glFinish();
             const draw_lap = timer.lap();
             rl.endDrawing();
-            if (i >= 30) {
+            if (i >= bench_warmup) {
                 sim_ns += sim_lap;
                 draw_ns += draw_lap;
             }
         }
-        const ms = struct {
-            fn of(ns: u64) f64 {
-                return @as(f64, @floatFromInt(ns)) / frames / 1e6;
+        std.debug.print("{s:<28} sim {d:>6.3} ms   draw {d:>6.3} ms\n", .{ s.name, ms(sim_ns) / bench_frames, ms(draw_ns) / bench_frames });
+    }
+    try benchEditor(renderer, viewer, font, looks);
+}
+
+const bench_frames = 360;
+const bench_warmup = 30;
+
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+// Drags one tree and scrubs its yaw through the live tier; the target is under 8 ms a frame.
+fn benchEditor(renderer: *lighting.Renderer, viewer: *Viewer, font: rl.Font, looks: Looks) !void {
+    var map = try world.loadBundled(world.fixture_map);
+    defer map.deinit();
+    var session = EditorSession{ .editor = editor.Editor.init(null) };
+    defer session.deinit();
+    defer renderer.scene = null;
+    const tree = try session.openFixture(&map, renderer, looks, .tree);
+    const e = &session.editor;
+    try e.beginGesture();
+    var ns: u64 = 0;
+    var worst: u64 = 0;
+    for (0..bench_frames + bench_warmup) |i| {
+        var timer = try std.time.Timer.start();
+        const t = @as(f32, @floatFromInt(i)) * frame_dt;
+        const Drag = struct {
+            fn to(at: [2]f32, p: *world.Placement) void {
+                p.x = at[0];
+                p.z = at[1];
+                p.yaw += 2;
             }
-        }.of;
-        std.debug.print("{s:<28} sim {d:>6.3} ms   draw {d:>6.3} ms\n", .{ s.name, ms(sim_ns), ms(draw_ns) });
+        };
+        e.editSelection([2]f32{ tree.x + 2 * @sin(t), tree.z + 2 * @cos(t) }, Drag.to);
+        rl.beginDrawing();
+        try session.drawFixture(renderer, viewer, font);
+        glad_glFinish();
+        rl.endDrawing();
+        const lap = timer.read();
+        if (i >= bench_warmup) {
+            ns += lap;
+            worst = @max(worst, lap);
+        }
+    }
+    try e.endGesture();
+    var timer = try std.time.Timer.start();
+    try session.view.flush(e, renderer, looks.generators);
+    const bake_ms = ms(timer.read());
+    std.debug.print("{s:<28} frame {d:>6.3} ms   worst {d:>6.3} ms   bake {d:>7.3} ms   bakes {d}   live left {d}\n", .{
+        "editor, dragging a tree",
+        ms(ns) / bench_frames,
+        ms(worst),
+        bake_ms,
+        session.view.bakes,
+        session.view.live.count(),
+    });
+}
+
+fn captureMapEditor(renderer: *lighting.Renderer, viewer: *Viewer, font: rl.Font, looks: Looks) !void {
+    var map = try world.loadBundled(world.fixture_map);
+    defer map.deinit();
+    var session = EditorSession{ .editor = editor.Editor.init(null) };
+    defer session.deinit();
+    defer renderer.scene = null;
+    const arch = try session.openFixture(&map, renderer, looks, .arch);
+    const e = &session.editor;
+    e.orbit.dist = 16;
+    e.armed = .{ .kind = .tree };
+    e.rollGhost(arch.x + 3, arch.z + 2);
+    inline for (.{ .{ editor_panel.Tab.object, "map-editor.png" }, .{ editor_panel.Tab.look, "map-editor-look.png" } }) |shot| {
+        session.panel.tab = shot[0];
+        session.followSelection();
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        try session.drawFixture(renderer, viewer, font);
+        try capture_image.saveScreen(shot[1]);
     }
 }
 
@@ -260,7 +820,7 @@ fn draw(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: 
     } else {
         try renderer.draw(g, camera, phase, &ui.filter, fx_time, ui.looks);
     }
-    if (ui.screen == .playing) hud.draw(font, g, pad, camera, &ui.filter) else ui.draw(font, pad, phase);
+    if (ui.screen == .playing) hud.draw(font, g, pad, camera, &ui.filter, renderer.foeVisibility()) else ui.draw(font, pad, phase);
     if (mode == .freeze and !ui.filter.active()) renderer.screen.retainDirect() catch return false;
     return mode != .live;
 }
@@ -268,70 +828,245 @@ fn draw(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: 
 fn capture(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game, phase: f32, ui: menu.State, comptime name: []const u8) !void {
     rl.beginDrawing();
     defer rl.endDrawing();
-    var sample = g.*;
-    sample.vision.setPhase(phase, null);
-    sample.vision.reveal(sample.pos);
+    const sample = primed(g.*, phase);
     _ = try draw(renderer, font, &sample, phase, false, &ui, g.time, .live);
     try capture_image.saveScreen(name);
 }
 
-fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks, store: *wardrobe_module.Store) !void {
-    const wardrobe = @import("wardrobe.zig");
+fn captureGolem(renderer: *lighting.Renderer, looks: Looks) !void {
+    var yard = world.World{};
+    defer yard.deinit();
+    try renderer.loadMap(&yard);
+    defer reloadFixture(renderer);
+    var g = sim.Game.fresh();
+    g.pos = sim.v(-4, 0, 3);
+    g.vision.revealAll();
+    const foe = &g.foes[0];
+    foe.* = .spawn(.golem, sim.zero);
+    foe.face = sim.v(0, 0, 1);
+    foe.blow = @intFromEnum(sim.GolemBlow.slam);
+    var camera = sim.playCamera(sim.v(0, 2.55, 1.4), 8.3);
+    camera.position = sim.v(7, 5.1, 12);
+    var strip = capture_image.Sheet.init(5, 5, 450, 450);
+    defer strip.deinit();
+    const crop = rl.Rectangle.init(280, 0, 720, 720);
+    for ([_]f32{ 0, 0.81, 0.953, 1, 0 }, 0..) |t, i| {
+        const night = i == 4;
+        foe.state = if (i == 0 or night) .idle else .windup;
+        foe.timer = (1 - t) * foe.attack().tell;
+        g.time = t * foe.attack().tell;
+        if (i == 3) {
+            foe.state = .recover;
+            foe.timer = foe.attack().recover;
+            _ = @import("golem.zig").slamImpact(foe.*, g.time, g.pos, &g.fx);
+            for (0..8) |_| g.fx.update(sim.tick);
+        }
+        rl.beginDrawing();
+        defer rl.endDrawing();
+        rl.clearBackground(.black);
+        if (night) g.fx = .{};
+        try renderer.draw(&g, camera, if (night) vision.midnight else vision.noon, &.{}, 0, looks);
+        try strip.addScreen(crop, i);
+    }
+    try strip.save("mud-golem-slam.png");
+}
+
+fn captureBirds(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
+    var meadow = world.World{};
+    defer meadow.deinit();
+    _ = try meadow.add(.{ .kind = .bird, .x = -1.4, .z = -3.5, .yaw = -68, .seed = 23 });
+    _ = try meadow.add(.{ .kind = .bird, .x = 1.1, .z = -3.9, .yaw = 112, .seed = 9 });
+    try renderer.loadMap(&meadow);
+    var g = sim.Game.fresh();
+    const play = menu.State{ .screen = .playing, .looks = looks };
+    for (0..600) |_| {
+        g.update(.{});
+        if (g.birds.get(0).pose(g.time).?.peck > 0.9) break;
+    }
+    try capture(renderer, font, &g, 0.30, play, "birds-foraging.png");
+    g.pos.z = -2;
+    for (0..59) |_| g.update(.{});
+    try capture(renderer, font, &g, 0.30, play, "birds-takeoff.png");
+}
+
+// Every cover in turn, in blocks of 2.5 by 2 m, so each borders the others and the fixture's steps.
+fn paintCoverBlocks(map: *world.World) void {
+    const covers = std.enums.values(arena.terrain.Cover);
+    for (&map.terrain.cover, 0..) |*cover, c| {
+        const at = arena.terrain.center(c);
+        cover.* = covers[@intFromFloat(@mod(@floor(at[0] / 2.5) + @floor(at[1] / 2), @as(f32, @floatFromInt(covers.len))))];
+    }
+}
+
+fn captureTerrain(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
+    var map = try world.loadBundled(world.terrain_fixture);
+    defer map.deinit();
+    try renderer.loadMap(&map);
+    defer reloadFixture(renderer);
+    const play = menu.State{ .screen = .playing, .looks = looks };
+    var g = sim.Game.fresh();
+    g.clearFoes();
+
+    g.pos = try fixtureSpot(sim.v(-4, 0, 1));
+    try capture(renderer, font, &g, 0.3, play, "terrain.png");
+    g.pos = try fixtureSpot(sim.v(1.5, 0, -3.2));
+    g.face = sim.v(0, 0, -1);
+    try capture(renderer, font, &g, 0.3, play, "terrain-water.png");
+    try capture(renderer, font, &g, vision.midnight, play, "terrain-water-night.png");
+    inline for (.{ .{ .moderate, "weather-rain.png" }, .{ .clearing, "weather-sun.png" }, .{ .birds, "weather-birds.png" } }) |study| {
+        g.weather = .{ .phase = study[0], .age = 5, .duration = 10, .seed = 97, .anchor = g.pos };
+        try capture(renderer, font, &g, 0.3, play, study[1]);
+    }
+    g.weather = .{};
+    g.pos = try fixtureSpot(sim.v(0.25, 0, 0.9));
+    for (0..70) |_| g.update(.{ .move = sim.v(0, 0, 1) });
+    const climb = g.climb orelse return error.FixtureMissedLadder;
+    var ladder_camera = sim.playCamera(g.focusPoint(), 3.8);
+    ladder_camera.position = rl.math.vector3Add(ladder_camera.target, sim.v(5, 2, -4));
+    g.vision.revealAll();
+    inline for (.{ "terrain-ladder.png", "pib-ladder.png" }, 0..) |name, i| {
+        if (i == 1) {
+            g.foes[0] = .spawn(.pib, g.pos);
+            g.foes[0].face = g.face;
+            g.foes[0].climb = climb;
+            g.climb = null;
+            g.pos = try fixtureSpot(sim.v(-4, 0, 1));
+        }
+        const frame = try captureScene(renderer, &g, ladder_camera, looks);
+        defer rl.unloadImage(frame);
+        try capture_image.saveImage(frame, name);
+    }
+    paintCoverBlocks(&map);
+    try renderer.loadMap(&map);
+    g = sim.Game.fresh();
+    g.clearFoes();
+    g.pos = try fixtureSpot(sim.v(-4, 0, 1));
+    try capture(renderer, font, &g, 0.3, play, "terrain-cover.png");
+
+    var shore = try world.loadBundled(world.shore_fixture);
+    defer shore.deinit();
+    try renderer.loadMap(&shore);
+    g = sim.Game.fresh();
+    g.clearFoes();
+    try capture(renderer, font, &g, 0.3, play, "terrain-inlet.png");
+    for (&shore.terrain.levels) |*level| level.* = -level.*;
+    @memset(&shore.terrain.water, arena.terrain.dry);
+    shore.start = .{ .x = -2.25, .z = -1.25 };
+    try renderer.loadMap(&shore);
+    g = sim.Game.fresh();
+    g.clearFoes();
+    try capture(renderer, font, &g, 0.3, play, "terrain-headland.png");
+}
+
+const editor_shots = std.enums.EnumFieldStruct(wardrobe.Model, ?[]const u8, @as(?[]const u8, null)){
+    .ruins = "ruins-editor.png",
+    .hero = "hero-editor.png",
+    .bloat = "caustic-bloat-editor.png",
+    .bird = "bird-editor.png",
+};
+
+fn captureEditors(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     const models = std.enums.values(wardrobe.Model);
     var sheet = capture_image.Sheet.thumbnails(models.len);
     defer sheet.deinit();
-    var editor = menu.State{ .store = store, .screen = .model, .looks = looks, .draft_looks = looks };
+    var model_ui = editor_look.Look{ .isolated = true };
+    const draft = looks;
     for (models, 0..) |model, i| {
-        editor.selectModel(model);
+        model_ui.selectModel(model);
         rl.beginDrawing();
         defer rl.endDrawing();
-        try viewer.draw(model, editor.orbit, editor.draft_looks, editor.shoot_detail);
-        editor.draw(font, false, 0);
-        const frame = try capture_image.readScreen();
-        defer rl.unloadImage(frame);
-        if (model == .ruins) try capture_image.saveImage(frame, "ruins-editor.png");
-        if (model == .hero) try capture_image.saveImage(frame, "hero-editor.png");
-        if (model == .bloat) try capture_image.saveImage(frame, "caustic-bloat-editor.png");
-        sheet.addWhole(frame, i);
+        try viewer.draw(model, model_ui.orbit, draft, model_ui.shoot_detail);
+        editor_panel.drawLook(&model_ui, draft, font);
+        switch (model) {
+            inline else => |m| if (comptime @field(editor_shots, @tagName(m))) |name| try capture_image.saveScreen(name),
+        }
+        try sheet.addScreen(null, i);
         if (model == .tree) {
-            editor.slot = .leaves;
-            editor.selectPanel(.texture);
-            try viewer.draw(model, editor.orbit, looks, false);
-            editor.draw(font, false, 0);
-            try capture_image.saveScreen("material-texture.png");
-            editor.selectPanel(.variation);
-            try viewer.draw(model, editor.orbit, looks, false);
-            editor.draw(font, false, 0);
-            try capture_image.saveScreen("material-variation.png");
-            editor.selectPanel(.color);
+            model_ui.slot = .leaves;
+            inline for (.{ .{ editor_look.Panel.texture, "material-texture.png" }, .{ editor_look.Panel.variation, "material-variation.png" } }) |shot| {
+                model_ui.selectPanel(shot[0]);
+                try viewer.draw(model, model_ui.orbit, draft, false);
+                editor_panel.drawLook(&model_ui, draft, font);
+                try capture_image.saveScreen(shot[1]);
+            }
+            model_ui.selectPanel(.color);
         }
         // Authors may choose grayscale or zero contrast, so probe the shader with a known responsive dye.
-        const probe = Looks{};
-        try viewer.draw(model, editor.orbit, probe, false);
-        const normal = try screenHash();
-        if (model == .tree) {
-            var varied = probe;
-            varied.leaves.hue_low = 224;
-            varied.leaves.hue_high = 224;
-            try viewer.draw(model, editor.orbit, varied, false);
-            if (normal == try screenHash()) return error.InactiveLeafVariation;
-        }
-        for (model.parts()) |part| {
-            var changed = probe;
-            wardrobe.material(&changed, part).red ^= 255;
-            try viewer.draw(model, editor.orbit, changed, false);
-            if (normal == try screenHash()) {
-                std.log.err("Preview dye had no effect on {s}/{s}", .{ @tagName(model), @tagName(part) });
-                return error.InactivePreviewPart;
-            }
-        }
+        const preview = PreviewProbe{ .viewer = viewer, .model = model, .orbit = model_ui.orbit };
+        if (model == .floor) try checkFloorPatterns(preview);
+        const normal = try preview.hash(.{});
+        try expectPartsRespond(preview, model, normal, .vary, "Variation", error.InactiveVariation);
+        try expectPartsRespond(preview, model, normal, .invert_red, "Preview dye", error.InactivePreviewPart);
     }
     try sheet.save("model-editor.png");
 }
 
+const PartEdit = enum {
+    vary,
+    invert_red,
+    zero_red,
+
+    fn apply(edit: PartEdit, part: wardrobe.Part) ?Looks {
+        var looks = Looks{};
+        const m = wardrobe.material(&looks, part);
+        switch (edit) {
+            .vary => {
+                if (!part.varied()) return null;
+                m.hue_low = 224;
+                m.hue_high = 224;
+            },
+            .invert_red => m.red ^= 255,
+            .zero_red => m.red = 0,
+        }
+        return looks;
+    }
+};
+
+fn checkFloorPatterns(probe: anytype) !void {
+    const patterns = comptime std.enums.values(wardrobe.Pattern);
+    var hashes: [patterns.len]u64 = undefined;
+    var looks = Looks{};
+    looks.moss.variance = 255;
+    for (patterns, 0..) |pattern, i| {
+        looks.moss.pattern = pattern;
+        hashes[i] = try probe.hash(looks);
+        if (std.mem.indexOfScalar(u64, hashes[0..i], hashes[i]) != null) return error.IndistinguishablePattern;
+    }
+}
+
+fn expectPartsRespond(probe: anytype, model: wardrobe.Model, baseline: u64, edit: PartEdit, comptime what: []const u8, failure: anyerror) !void {
+    for (model.parts()) |part| {
+        const looks = edit.apply(part) orelse continue;
+        if (baseline == try probe.hash(looks)) {
+            std.log.err(what ++ " had no effect on {s}/{s}", .{ @tagName(model), @tagName(part) });
+            return failure;
+        }
+    }
+}
+
+const PreviewProbe = struct {
+    viewer: *Viewer,
+    model: wardrobe.Model,
+    orbit: @import("hero_view.zig").Orbit,
+
+    fn hash(p: PreviewProbe, looks: Looks) !u64 {
+        try p.viewer.draw(p.model, p.orbit, looks, false);
+        return screenHash();
+    }
+};
+
+const SceneProbe = struct {
+    renderer: *lighting.Renderer,
+    g: *const sim.Game,
+
+    fn hash(p: SceneProbe, looks: Looks) !u64 {
+        return imageHash(try captureScene(p.renderer, p.g, cameraFor(p.g), looks));
+    }
+};
+
 fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     const gen = @import("generation.zig");
-    const Model = @import("wardrobe.zig").Model;
+    const Model = wardrobe.Model;
     const canopy = gen.Tree{ .branching = .whorled, .leaf_shape = .fan, .arrangement = .whorled, .crown = .spreading };
     const samples = [_]struct { model: Model, detail: bool = false, recipes: gen.Recipes }{
         .{ .model = .tree, .recipes = .{ .tree = canopy } },
@@ -343,90 +1078,125 @@ fn captureGenerators(viewer: *Viewer, font: rl.Font, looks: Looks) !void {
     };
     var sheet = capture_image.Sheet.thumbnails(samples.len);
     defer sheet.deinit();
-    var editor = menu.State{ .screen = .model, .looks = looks, .draft_looks = looks };
+    var model_ui = editor_look.Look{ .isolated = true };
+    var draft = looks;
     for (samples, 0..) |sample, i| {
-        editor.selectModel(sample.model);
-        editor.selectGenerator();
-        editor.shoot_detail = sample.detail;
-        editor.orbit.pitch = if (sample.detail) 0.82 else 0.26;
-        editor.draft_looks.generators = sample.recipes;
+        model_ui.selectModel(sample.model);
+        model_ui.selectGenerator();
+        model_ui.shoot_detail = sample.detail;
+        model_ui.orbit.pitch = if (sample.detail) editor_look.leaf_spray_pitch else 0.26;
+        draft.generators = sample.recipes;
         rl.beginDrawing();
         defer rl.endDrawing();
-        try viewer.draw(sample.model, editor.orbit, editor.draft_looks, sample.detail);
-        editor.draw(font, false, 0);
-        const frame = try capture_image.readScreen();
-        defer rl.unloadImage(frame);
-        sheet.addWhole(frame, i);
+        try viewer.draw(sample.model, model_ui.orbit, draft, sample.detail);
+        editor_panel.drawLook(&model_ui, draft, font);
+        try sheet.addScreen(null, i);
     }
     try sheet.save("model-generators.png");
 }
 
 fn screenHash() !u64 {
-    const frame = try capture_image.readScreen();
+    return imageHash(try capture_image.readScreen());
+}
+
+// Hashes and unloads `frame`.
+fn imageHash(frame: rl.Image) !u64 {
     defer rl.unloadImage(frame);
     const pixels = try rl.loadImageColors(frame);
     defer rl.unloadImageColors(pixels);
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
 }
 
-fn checkCourtMaterials(renderer: *lighting.Renderer) !void {
-    const wardrobe = @import("wardrobe.zig");
-    const arena = @import("arena.zig");
+fn firstTree(snag: bool) !arena.Tree {
+    for (arena.trees()) |t| if (t.snag == snag) return t;
+    return error.FixtureMissingTree;
+}
+
+fn firstRuin(kind: @import("masonry.zig").Kind, broken: bool) !arena.Site {
+    for (arena.ruins()) |r| if (r.site.kind == kind and (r.site.missing > 0) == broken) return r.site;
+    return error.FixtureMissingRuin;
+}
+
+fn infront(x: f32, z: f32) sim.V {
+    return sim.v(x, 0, z + 2);
+}
+
+fn checkSceneMaterials(renderer: *lighting.Renderer) !void {
     for (std.enums.values(wardrobe.Model)) |model| {
-        var g = sim.Game{};
+        var g = sim.Game.fresh();
         g.pos = switch (model) {
-            .tree => sim.v(arena.trees[0].x, 0, arena.trees[0].z + 2),
-            .snag => sim.v(arena.snags[0].x, 0, arena.snags[0].z + 2),
-            .ruins => sim.v(arena.ruins[0].x, 0, arena.ruins[0].z + 2),
-            .brazier => sim.v(arena.braziers[0].x, 0, arena.braziers[0].z + 2),
-            else => arena.hero_start,
+            .tree, .snag => blk: {
+                const t = try firstTree(model == .snag);
+                break :blk infront(t.x, t.z);
+            },
+            .ruins => infront(arena.ruins()[0].site.x, arena.ruins()[0].site.z),
+            .brazier => infront(arena.braziers()[0].pos.x, arena.braziers()[0].pos.z),
+            else => arena.heroStart(),
         };
         g.foes[arena.firstSpawn(.slime).?].pos = sim.v(g.pos.x + 1.5, 0, g.pos.z - 1);
         g.foes[arena.firstSpawn(.pib).?].pos = sim.v(g.pos.x - 1.5, 0, g.pos.z - 1);
+        if (model == .golem) {
+            g.clearFoes();
+            g.foes[0] = .spawn(.golem, sim.v(g.pos.x + 2, g.pos.y, g.pos.z - 1));
+        }
+        if (model == .bird) {
+            g.birds = .{};
+            try g.birds.append(sim.Bird.spawn(.{ .kind = .bird, .x = g.pos.x + 1, .z = g.pos.z + 1 }, .{}));
+        }
         if (model == .bloat) {
             const b = &g.foes[arena.firstSpawn(.bloat).?];
             b.pos = sim.v(g.pos.x + 2.2, 0, g.pos.z + 1);
             b.face = sim.v(0, 0, 1);
         }
         g.vision.reveal(g.pos);
-        const parts = model.parts();
-        var baseline: u64 = 0;
-        for (0..parts.len + 1) |i| {
-            var looks = wardrobe.Looks{};
-            if (i > 0) wardrobe.material(&looks, parts[i - 1]).red = 0;
-            rl.beginDrawing();
-            defer rl.endDrawing();
-            rl.clearBackground(.black);
-            try renderer.draw(&g, cameraFor(&g), 0.25, &.{}, 0, looks);
-            const hash = try screenHash();
-            if (i == 0) {
-                baseline = hash;
-            } else if (baseline == hash) {
-                std.log.err("Court dye had no effect on {s}/{s}", .{ @tagName(model), @tagName(parts[i - 1]) });
-                return error.InactiveCourtPart;
-            }
+        const scene = SceneProbe{ .renderer = renderer, .g = &g };
+        if (model == .floor) {
+            try checkFloorPatterns(scene);
+            try checkGroundParts(renderer);
+            continue;
         }
+        const baseline = try scene.hash(.{});
+        try expectPartsRespond(scene, model, baseline, .zero_red, "Scene dye", error.InactiveScenePart);
+        try expectPartsRespond(scene, model, baseline, .vary, "Scene variation", error.InactiveSceneVariation);
     }
 }
 
-fn captureCourt(renderer: *lighting.Renderer, g: *const sim.Game, camera: rl.Camera3D, looks: Looks) !rl.Image {
+// Cliff faces need ground that steps, so the ground's parts answer on the terrain fixture, painted with every cover.
+fn checkGroundParts(renderer: *lighting.Renderer) !void {
+    var map = try world.loadBundled(world.terrain_fixture);
+    defer map.deinit();
+    paintCoverBlocks(&map);
+    try renderer.loadMap(&map);
+    defer reloadFixture(renderer);
+    var g = sim.Game.fresh();
+    g.clearFoes();
+    g.pos = try fixtureSpot(sim.v(-4, 0, 1));
+    g.vision.reveal(g.pos);
+    const scene = SceneProbe{ .renderer = renderer, .g = &g };
+    try expectPartsRespond(scene, .floor, try scene.hash(.{}), .zero_red, "Scene dye", error.InactiveScenePart);
+}
+
+fn reloadFixture(renderer: *lighting.Renderer) void {
+    var fixture = world.loadBundled(world.fixture_map) catch unreachable;
+    defer fixture.deinit();
+    renderer.loadMap(&fixture) catch unreachable;
+}
+
+fn captureScene(renderer: *lighting.Renderer, g: *const sim.Game, camera: rl.Camera3D, looks: Looks) !rl.Image {
     rl.beginDrawing();
     defer rl.endDrawing();
     rl.clearBackground(.black);
-    try renderer.draw(g, camera, 0.25, &.{}, 0, looks);
+    try renderer.draw(g, camera, vision.noon, &.{}, 0, looks);
     return capture_image.readScreen();
 }
 
-// Visible leaf pixels must stop at the projected floor edge, even high above the trunk.
 fn checkCanopyFog(renderer: *lighting.Renderer) !void {
-    const vision = @import("vision.zig");
-    const arena = @import("arena.zig");
-    const tree = arena.trees[0];
-    var g = sim.Game{ .pos = sim.v(tree.x, 0, tree.z + 2) };
+    const tree = try firstTree(false);
+    var g = sim.Game.with(.{ .pos = infront(tree.x, tree.z) });
     const camera = cameraFor(&g);
     const edge_z = tree.z - 2;
     for (0..vision.side) |row| {
-        const z = (@as(f32, @floatFromInt(row)) + 0.5) * vision.cell_size - vision.span / 2;
+        const z = vision.cellCenter(row);
         const level: u8 = if (z < edge_z) 255 else 0;
         g.vision.fillRows(row, row + 1, rl.Color.init(level, level, 0, 0));
     }
@@ -437,7 +1207,8 @@ fn checkCanopyFog(renderer: *lighting.Renderer) !void {
     for (&frames, 0..) |*frame, i| {
         var looks = Looks{};
         looks.leaves.red = if (i == 0) 0 else 255;
-        frame.* = try captureCourt(renderer, &g, camera, looks);
+        if (i == 0) rl.unloadImage(try captureScene(renderer, &g, camera, looks));
+        frame.* = try captureScene(renderer, &g, camera, looks);
         count += 1;
     }
     var revealed: usize = 0;
@@ -449,19 +1220,21 @@ fn checkCanopyFog(renderer: *lighting.Renderer) !void {
             const after = rl.getImageColor(frames[1], x, y);
             if (before.r == after.r) continue;
             // Bilinear filtering feathers one fog texel on either side.
-            if (@as(f32, @floatFromInt(y)) > edge + 8) return error.CanopyOutsideFloorFog;
+            if (@as(f32, @floatFromInt(y)) > edge + 8) {
+                std.log.err("canopy fog changed pixel ({d}, {d}) below edge {d:.2}: RGB ({d}, {d}, {d}) to ({d}, {d}, {d})",
+                    .{ x, y, edge, before.r, before.g, before.b, after.r, after.g, after.b });
+                return error.CanopyOutsideFloorFog;
+            }
             revealed += 1;
         }
     }
     if (revealed < 50) return error.CanopyMissingInsideFloorFog;
 }
 
-// With the floor under a visible ruin hidden, its leaf silhouette must match the fully revealed scene.
 fn checkCanopyOverRuin(renderer: *lighting.Renderer) !void {
-    const arena = @import("arena.zig");
-    var g = sim.Game{};
+    var g = sim.Game.fresh();
     const camera = cameraFor(&g);
-    const ruin = arena.ruins[1];
+    const ruin = try firstRuin(.pier, false);
     const top = rl.getWorldToScreen(sim.v(ruin.x - ruin.w, ruin.top, ruin.z - ruin.d), camera);
     const bottom = rl.getWorldToScreen(sim.v(ruin.x + ruin.w, arena.floor_y, ruin.z + ruin.d), camera);
     const x0: i32 = @intFromFloat(@ceil(top.x) + 2);
@@ -473,10 +1246,10 @@ fn checkCanopyOverRuin(renderer: *lighting.Renderer) !void {
     defer for (frames[0..count]) |frame| rl.unloadImage(frame);
     for (&frames, 0..) |*frame, i| {
         const floor: u8 = if (i < 2) 255 else 0;
-        g.vision.fillRows(0, @import("vision.zig").side, rl.Color.init(floor, floor, 255, 255));
+        g.vision.fillRows(0, vision.side, rl.Color.init(floor, floor, 255, 255));
         var looks = Looks{};
         looks.leaves.red = if (i % 2 == 0) 0 else 255;
-        frame.* = try captureCourt(renderer, &g, camera, looks);
+        frame.* = try captureScene(renderer, &g, camera, looks);
         count += 1;
     }
     var leaves: usize = 0;
@@ -493,77 +1266,40 @@ fn checkCanopyOverRuin(renderer: *lighting.Renderer) !void {
     if (leaves < 50) return error.MissingRuinCanopyOverlap;
 }
 
-fn veilCheckLuma(c: rl.Color) f32 {
-    return 0.299 * @as(f32, @floatFromInt(c.r)) + 0.587 * @as(f32, @floatFromInt(c.g)) + 0.114 * @as(f32, @floatFromInt(c.b));
-}
-
 fn checkExploration(renderer: *lighting.Renderer) !void {
-    var g = sim.Game{ .pos = sim.v(-1, 0, 2) };
+    var g = sim.Game.with(.{ .pos = sim.v(-1, 0, 2) });
     g.clearFoes();
     const camera = cameraFor(&g);
-    const pixel = rl.getWorldToScreen(sim.v(0, @import("arena.zig").floor_y, 0), camera);
+    const pixel = rl.getWorldToScreen(sim.v(0, arena.floor_y, 0), camera);
     var levels: [3]f32 = undefined;
-    for ([_]f32{ 13, 2, 13 }, &levels) |z, *level| {
+    const away = g.vision.reach * vision.murk_reach + vision.cell_size;
+    for ([_]f32{ away, 2, away }, &levels) |z, *level| {
         g.pos.z = z;
         g.vision.reveal(g.pos);
-        const frame = try captureCourt(renderer, &g, camera, .{});
+        const frame = try captureScene(renderer, &g, camera, .{});
         defer rl.unloadImage(frame);
-        level.* = veilCheckLuma(rl.getImageColor(frame, @intFromFloat(pixel.x), @intFromFloat(pixel.y)));
+        level.* = render_target.luma(rl.getImageColor(frame, @intFromFloat(pixel.x), @intFromFloat(pixel.y)));
     }
     if (levels[0] != 0 or levels[2] <= levels[0] or levels[1] <= levels[2]) return error.ExploredFloorExposure;
 }
 
 fn checkCoverVeil(renderer: *lighting.Renderer) !void {
-    const arena = @import("arena.zig");
-    var g = sim.Game{ .pos = sim.v(arena.pillar_x, 0, arena.gate_z - arena.pillar_depth / 2 - 0.5) };
+    var g = sim.Game.with(.{ .pos = sim.v(arena.gates()[0].x + arena.pillar_x, 0, arena.gates()[0].z - arena.pillar_depth / 2 - 0.5) });
     g.clearFoes();
     const camera = cameraFor(&g);
     const chest = rl.getWorldToScreen(g.focusPoint(), camera);
     const x: i32 = @intFromFloat(chest.x);
     const y: i32 = @intFromFloat(chest.y);
     g.vision.reveal(g.pos);
-    const hidden = try captureCourt(renderer, &g, camera, .{});
+    const hidden = try captureScene(renderer, &g, camera, .{});
     defer rl.unloadImage(hidden);
     g.pos.x += 1.5;
     g.vision.reveal(g.pos);
-    const bare = try captureCourt(renderer, &g, camera, .{});
+    const bare = try captureScene(renderer, &g, camera, .{});
     defer rl.unloadImage(bare);
-    const veiled = veilCheckLuma(rl.getImageColor(hidden, x, y));
-    const open = veilCheckLuma(rl.getImageColor(bare, x, y));
+    const veiled = render_target.luma(rl.getImageColor(hidden, x, y));
+    const open = render_target.luma(rl.getImageColor(bare, x, y));
     if (veiled > 0.7 * open) return error.CoverMissingFigureVeil;
-}
-
-// An isolated model render cannot detect a primitive-mode change after court geometry.
-fn checkHeroBatch(renderer: *const lighting.Renderer, g: *const sim.Game) !void {
-    const art = @import("art.zig");
-    const target = try rl.loadRenderTexture(240, 240);
-    defer rl.unloadRenderTexture(target);
-    const actors = art.Actors.init(g);
-    var camera = cameraFor(g);
-    camera.fovy = 5;
-    camera.target = sim.v(g.pos.x, 0.9, g.pos.z);
-    camera.position = rl.math.vector3Add(camera.target, sim.v(0, 8, 7.2));
-    const Pass = enum { court_only, flushed, batched };
-    var hashes = std.EnumArray(Pass, u64).initUndefined();
-    for (std.enums.values(Pass)) |pass| {
-        rl.beginTextureMode(target);
-        rl.clearBackground(.black);
-        rl.beginMode3D(camera);
-        rl.gl.rlDisableBackfaceCulling();
-        art.world(&renderer.grove, g.pos, .view, .{ .id = rl.gl.rlGetShaderIdDefault(), .locs = rl.gl.rlGetShaderLocsDefault() });
-        if (pass == .flushed) rl.gl.rlDrawRenderBatchActive();
-        if (pass != .court_only) @import("hero.zig").draw(&actors.rig, renderer.paper.id, false);
-        rl.endMode3D();
-        rl.gl.rlEnableBackfaceCulling();
-        rl.endTextureMode();
-        const frame = try rl.loadImageFromTexture(target.texture);
-        defer rl.unloadImage(frame);
-        const pixels = try rl.loadImageColors(frame);
-        defer rl.unloadImageColors(pixels);
-        hashes.set(pass, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels)));
-    }
-    if (hashes.get(.court_only) == hashes.get(.flushed)) return error.HeroMissingFromCourt;
-    if (hashes.get(.flushed) != hashes.get(.batched)) return error.CourtHeroBatchMismatch;
 }
 
 fn checkFrozenFrame(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.Game) !void {
@@ -573,12 +1309,8 @@ fn checkFrozenFrame(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.G
         if (i == 1) ui.filter.set(.grain, 0.7);
         rl.beginDrawing();
         defer rl.endDrawing();
-        if (!try draw(renderer, font, g, 0.25, false, &ui, if (i == 3) 2 else 1, if (reuse) .reuse else .freeze)) return error.FrozenSceneUnavailable;
-        const frame = try capture_image.readScreen();
-        defer rl.unloadImage(frame);
-        const pixels = try rl.loadImageColors(frame);
-        defer rl.unloadImageColors(pixels);
-        hashes[i] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+        if (!try draw(renderer, font, g, vision.noon, false, &ui, if (i == 3) 2 else 1, if (reuse) .reuse else .freeze)) return error.FrozenSceneUnavailable;
+        hashes[i] = try screenHash();
     }
     if (hashes[1] != hashes[2]) return error.FrozenSceneMismatch;
     if (hashes[0] == hashes[1] or hashes[2] == hashes[3]) return error.FrozenFilmDidNotChange;
@@ -587,19 +1319,15 @@ fn checkFrozenFrame(renderer: *lighting.Renderer, font: rl.Font, g: *const sim.G
     for ([_]SceneDraw{ .freeze, .reuse }) |mode| {
         rl.beginDrawing();
         defer rl.endDrawing();
-        if (!try draw(renderer, font, g, 0.25, false, &ui, 0, mode)) return error.FrozenSceneUnavailable;
-        const frame = try capture_image.readScreen();
-        defer rl.unloadImage(frame);
-        const pixels = try rl.loadImageColors(frame);
-        defer rl.unloadImageColors(pixels);
-        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+        if (!try draw(renderer, font, g, vision.noon, false, &ui, 0, mode)) return error.FrozenSceneUnavailable;
+        const hash = try screenHash();
         if (mode == .freeze) direct_hash = hash else if (hash != direct_hash) return error.FrozenDirectMismatch;
     }
 }
 
 fn checkSlashExposure(renderer: *lighting.Renderer, font: rl.Font) !void {
     for ([_]retro.Filter{ .original, .default }) |preset| {
-        var g = sim.Game{};
+        var g = sim.Game.fresh();
         var ui = menu.State{ .screen = .playing, .filter = retro.Settings.fromPreset(preset) };
         var first: ?f32 = null;
         var frame_index: usize = 0;
@@ -611,35 +1339,33 @@ fn checkSlashExposure(renderer: *lighting.Renderer, font: rl.Font) !void {
             _ = try draw(renderer, font, &g, 0.18, false, &ui, g.time, .live);
             const image = try capture_image.readScreen();
             defer rl.unloadImage(image);
-            var sum: u32 = 0;
-            var samples: u32 = 0;
+            var sum: f32 = 0;
+            var samples: f32 = 0;
             var y: i32 = 8;
             while (y < image.height) : (y += 16) {
                 var x: i32 = 8;
                 while (x < image.width) : (x += 16) {
-                    const pixel = rl.getImageColor(image, x, y);
-                    sum += @as(u32, pixel.r) + 2 * @as(u32, pixel.g) + pixel.b;
+                    sum += 255 * render_target.luma(rl.getImageColor(image, x, y));
                     samples += 1;
                 }
             }
-            const exposure = @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt(4 * samples));
+            const exposure = sum / samples;
             if (@abs(exposure - (first orelse exposure)) > 5) return error.SlashChangedSceneExposure;
             if (first == null) first = exposure;
         }
     }
 }
 
-// Exercise successive shadow submissions without the per-frame readback of a capture.
 fn checkMovingShadows(renderer: *lighting.Renderer, looks: Looks) !void {
     const filters = retro.Settings.fromPreset(.default);
-    var g = sim.Game{ .pos = sim.v(-11, 0, 9.4) };
+    var g = sim.Game.with(.{ .pos = try fixtureSpot(grove_view) });
     for (0..360) |frame| {
-        const t = @as(f32, @floatFromInt(frame)) / 60;
+        const t = @as(f32, @floatFromInt(frame)) * frame_dt;
         const input = sim.Input{ .move = sim.v(@cos(t), 0, @sin(t)), .run = true, .roll = frame % 120 == 0 };
         g.update(input);
         g.update(.{ .move = input.move, .run = true });
         const phase = 0.2 + t * 0.1;
-        g.vision.setPhase(phase, 1.0 / 60.0);
+        g.vision.setPhase(phase, frame_dt);
         g.vision.reveal(g.pos);
         rl.beginDrawing();
         defer rl.endDrawing();
@@ -650,29 +1376,28 @@ fn checkMovingShadows(renderer: *lighting.Renderer, looks: Looks) !void {
 }
 
 noinline fn captureBloat(renderer: *lighting.Renderer, font: rl.Font, play: menu.State) !void {
-    var scene = sim.Game{};
-    for (&scene.foes) |*foe| foe.hp = 0;
+    var scene = sim.Game.fresh();
+    scene.clearFoes();
     scene.foes[0] = .spawn(.bloat, sim.v(scene.pos.x, 0, scene.pos.z - 1.15));
     scene.foes[1] = .spawn(.bloat, sim.v(scene.pos.x + 3.25, 0, scene.pos.z - 1));
     try capture(renderer, font, &scene, 0.18, play, "caustic-bloat.png");
+    scene.foes[0].pos.y = scene.pos.y;
     scene.update(.{ .attack = true, .aim = sim.v(0, 0, -1) });
     for (0..110) |_| scene.update(.{});
     if (scene.foes[0].hp != 0 or scene.gas[0].remaining == 0) return error.MissingBloatBurst;
     try capture(renderer, font, &scene, 0.18, play, "caustic-gas.png");
-    scene = sim.Game{};
-    for (&scene.foes) |*foe| foe.hp = 0;
+    scene = sim.Game.fresh();
+    scene.clearFoes();
     scene.foes[0] = .spawn(.bloat, sim.v(-1.8, 0, scene.pos.z - 0.6));
     scene.foes[1] = .spawn(.bloat, sim.v(1.8, 0, scene.pos.z - 4.55));
-    try capture(renderer, font, &scene, 0.75, play, "caustic-bloat-night.png");
+    try capture(renderer, font, &scene, vision.midnight, play, "caustic-bloat-night.png");
 }
 
 fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
-    try capture_image.prepare();
-    var g = sim.Game{};
+    var g = sim.Game.fresh();
     const play = menu.State{ .screen = .playing, .looks = looks };
     try captureBloat(renderer, font, play);
-    try checkHeroBatch(renderer, &g);
-    try checkCourtMaterials(renderer);
+    try checkSceneMaterials(renderer);
     try checkExploration(renderer);
     try checkCanopyFog(renderer);
     try checkCanopyOverRuin(renderer);
@@ -699,21 +1424,21 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     scene = g;
     scene.pos = sim.v(0, 0, 0);
     scene.foes[0].pos = sim.v(4.84, 0, 0);
-    try capture(renderer, font, &scene, 0.75, play, "lantern-edge-night.png");
-    var explored = sim.Game{ .pos = sim.v(1.4, 0, -4.6) };
+    try capture(renderer, font, &scene, vision.midnight, play, "lantern-edge-night.png");
+    var explored = sim.Game.with(.{ .pos = try fixtureSpot(sim.v(1.4, 0, -4.6)) });
     explored.vision.reveal(sim.v(0, 0, -10));
-    try capture(renderer, font, &explored, 0.75, play, "fog-of-war.png");
+    try capture(renderer, font, &explored, vision.midnight, play, "fog-of-war.png");
     var lens = play;
     lens.filter = .{};
     lens.filter.set(.depth_blur, 0.8);
     lens.filter.set(.bloom, 0.75);
     lens.filter.set(.vignette, 0.45);
-    try capture(renderer, font, &scene, 0.43, lens, "court-lens.png");
-    scene = sim.Game{ .pos = sim.v(6.8, 0, 2.2) };
+    try capture(renderer, font, &scene, 0.43, lens, "lens.png");
+    scene = sim.Game.with(.{ .pos = try fixtureSpot(sim.v(6.8, 0, 2.2)) });
     for (0..18) |_| scene.update(.{ .move = sim.v(-0.55, 0, 0.75) });
     try capture(renderer, font, &scene, 0.18, play, "hero-in-game.png");
-    scene = sim.Game{ .pos = sim.v(-11.0, 0, 9.4) };
-    for (&scene.foes) |*foe| foe.hp = 0;
+    scene = sim.Game.with(.{ .pos = try fixtureSpot(grove_view) });
+    scene.clearFoes();
     try capture(renderer, font, &scene, 0.18, play, "grove.png");
     var edited = play;
     edited.looks.generators = .{
@@ -721,8 +1446,8 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
         .grass = .{ .tuft = .clumps, .bend = .arching }, .snag = .{ .trunk = .leaning, .crown = .splintered },
     };
     try capture(renderer, font, &scene, 0.18, edited, "grove-edited.png");
-    scene = sim.Game{};
-    for (&scene.foes) |*foe| foe.hp = 0;
+    scene = sim.Game.fresh();
+    scene.clearFoes();
     const attacker = &scene.foes[0];
     attacker.* = .spawn(.pib, sim.v(1.2, 0, 2.5));
     attacker.state = .windup;
@@ -733,8 +1458,8 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     walker.stride = 0.9;
     walker.face = sim.v(0.6, 0, 0.8);
     try capture(renderer, font, &scene, 0.18, play, "pib.png");
-    var ooze = sim.Game{};
-    for (&ooze.foes) |*foe| foe.hp = 0;
+    var ooze = sim.Game.fresh();
+    ooze.clearFoes();
     ooze.foes[0] = .spawn(.slime, sim.v(1.2, 0, 2.3));
     ooze.foes[0].face = sim.dirXZ(ooze.foes[0].pos, ooze.pos);
     ooze.foes[0].state = .windup;
@@ -749,16 +1474,16 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     for (0..6) |_| ooze.fx.burst(.spore, ooze.foes[0].pos, sim.zero, 1, 0.2);
     ooze.fx.burst(.goo, ooze.foes[2].pos, sim.v(1, 0, 0), 6, 0.6);
     try capture(renderer, font, &ooze, 0.18, play, "slime.png");
-    const wall = @import("arena.zig").ruins[0];
-    scene = sim.Game{ .pos = sim.v(wall.x - wall.w + 0.3, 0, wall.z - wall.d - 0.45) };
-    for (&scene.foes) |*foe| foe.hp = 0;
+    const arch = try firstRuin(.arch, false);
+    scene = sim.Game.with(.{ .pos = sim.v(arch.x - arch.w + 0.3, 0, arch.z - arch.d - 0.45) });
+    scene.clearFoes();
     try capture(renderer, font, &scene, 0.18, play, "hidden-hero.png");
-    const broken_arch = @import("arena.zig").ruins[3];
+    const broken_arch = try firstRuin(.arch, true);
     scene.pos = sim.v(broken_arch.x, 0, broken_arch.z + 2.5);
-    try capture(renderer, font, &scene, 0.25, play, "broken-arch.png");
-    const trunk = @import("arena.zig").trees[0];
+    try capture(renderer, font, &scene, vision.noon, play, "broken-arch.png");
+    const trunk = try firstTree(false);
     scene.pos = sim.v(trunk.x, 0, trunk.z + 2.5);
-    try capture(renderer, font, &scene, 0.25, play, "trunk-blocker.png");
+    try capture(renderer, font, &scene, vision.noon, play, "trunk-blocker.png");
     try capture(renderer, font, &g, 0.18, .{ .looks = looks }, "menu.png");
     inline for (comptime std.enums.values(retro.Filter)) |preset| {
         const suffix = switch (preset) {
@@ -766,12 +1491,12 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
             .game_boy => "game-boy",
             else => @tagName(preset),
         };
-        try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "court-" ++ suffix ++ ".png");
+        try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .playing, .filter = retro.Settings.fromPreset(preset) }, "filter-" ++ suffix ++ ".png");
     }
     try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .paused, .selected = .filter, .filter = retro.Settings.fromPreset(.crt) }, "pause.png");
     try capture(renderer, font, &g, 0.18, .{ .looks = looks, .screen = .filters, .filter = retro.Settings.fromPreset(.default) }, "filters.png");
     try capture(renderer, font, &g, 0.77, .{ .looks = looks, .screen = .controls, .return_to = .paused }, "controls.png");
-    try capture(renderer, font, &g, 0.77, play, "court-night.png");
+    try capture(renderer, font, &g, 0.77, play, "night.png");
     g.pos = sim.v(-0.5, 0, 0.9);
     g.foes[0].pos = sim.v(0.5, 0, 0);
     const aim = sim.dirXZ(g.pos, g.foes[0].pos);
@@ -784,16 +1509,16 @@ fn captures(renderer: *lighting.Renderer, font: rl.Font, looks: Looks) !void {
     for (0..5) |_| g.update(.{});
     try capture(renderer, font, &g, 0.43, play, "heavy-impact.png");
 
-    g = .{};
+    g = sim.Game.fresh();
     g.pos = sim.v(-0.5, 0, 0.9);
     g.foes[0].pos = sim.v(0.5, 0, 0);
     for (0..150) |_| {
         const incoming = g.foes[0].state == .windup and g.foes[0].timer < 0.08;
-        g.update(.{ .aim = sim.dirXZ(g.pos, g.foes[0].pos), .guard = incoming });
+        g.update(.{ .aim = sim.dirXZ(g.pos, g.foes[0].pos), .parry = incoming and g.action == .idle });
         if (g.feedback == .parry) break;
     }
     if (g.feedback != .parry) return error.ParryCaptureMissed;
-    for (0..9) |_| g.update(.{ .guard = true });
+    for (0..9) |_| g.update(.{});
     try capture(renderer, font, &g, 0.69, play, "parry.png");
 }
 
@@ -841,7 +1566,7 @@ fn checkLensEffects() !void {
     }
 }
 
-test "frozen menu frames reuse the court across film edits and invalidate on scene changes" {
+test "frozen menu frames reuse the scene across film edits and invalidate on scene changes" {
     const size = rl.Vector2.init(1280, 720);
     const framebuffer = [2]i32{ 1280, 720 };
     var ui = menu.State{ .screen = .paused };
@@ -875,7 +1600,7 @@ test "frozen menu frames reuse the court across film edits and invalidate on sce
 
 test "a sub-tick attack preserves its direction and is spent once" {
     var d = Driver{};
-    var g = sim.Game{};
+    var g = sim.Game.fresh();
     d.advance(&g, sim.tick * 0.4, .{ .attack = true, .aim = sim.v(1, 0, 0) });
     try std.testing.expectEqual(.idle, g.action);
     d.advance(&g, sim.tick * 0.7, .{});
@@ -883,6 +1608,28 @@ test "a sub-tick attack preserves its direction and is spent once" {
     try std.testing.expect(g.face.x > 0.99 and !d.pending.attack);
 }
 test {
+    _ = @import("art.zig");
+    _ = @import("fx.zig");
+    _ = @import("generation.zig");
+    _ = @import("grove.zig");
+    _ = @import("hero.zig");
+    _ = @import("hero_view.zig");
+    _ = @import("masonry.zig");
+    _ = @import("melee.zig");
+    _ = @import("pib.zig");
+    _ = @import("golem.zig");
+    _ = @import("slime.zig");
+    _ = @import("trunks.zig");
+    _ = @import("vision.zig");
+    _ = @import("wardrobe.zig");
+    _ = @import("arena.zig");
+    _ = @import("world.zig");
+    _ = @import("terrain.zig");
+    _ = @import("jitter.zig");
+    _ = @import("editor.zig");
+    _ = @import("editor_look.zig");
+    _ = @import("editor_view.zig");
+    _ = @import("editor_panel.zig");
     _ = @import("game.zig");
     _ = @import("controls.zig");
     _ = @import("lighting.zig");
@@ -892,7 +1639,7 @@ test {
 
 test "a later guard press leaves a buffered strike aimed at its target" {
     var d = Driver{};
-    var g = sim.Game{};
+    var g = sim.Game.fresh();
     d.advance(&g, sim.tick * 0.3, .{ .attack = true, .aim = sim.v(1, 0, 0) });
     d.advance(&g, sim.tick * 0.8, .{ .guard_pressed = true, .aim = sim.v(0, 0, -1) });
     try std.testing.expectEqual(.swing, g.action);
@@ -901,7 +1648,7 @@ test "a later guard press leaves a buffered strike aimed at its target" {
 
 test "an unaffordable strike stays queued toward its target while guarding elsewhere" {
     var d = Driver{};
-    var g = sim.Game{ .stamina = 0 };
+    var g = sim.Game.with(.{ .stamina = 0 });
     d.advance(&g, sim.tick * 0.3, .{ .attack = true, .aim = sim.v(1, 0, 0) });
     d.advance(&g, sim.tick * 0.8, .{ .guard_pressed = true, .aim = sim.v(0, 0, -1) });
     try std.testing.expectEqual(.idle, g.action);
@@ -911,7 +1658,7 @@ test "an unaffordable strike stays queued toward its target while guarding elsew
 
 test "latest combat sample wins and simultaneous attacks keep simulation priority" {
     var d = Driver{};
-    var g = sim.Game{};
+    var g = sim.Game.fresh();
     d.advance(&g, sim.tick * 0.3, .{ .roll = true, .move = sim.v(1, 0, 0) });
     d.advance(&g, sim.tick * 0.8, .{ .heavy = true, .attack = true, .aim = sim.v(0, 0, -1) });
     try std.testing.expectEqual(.heavy, g.action);
@@ -920,7 +1667,7 @@ test "latest combat sample wins and simultaneous attacks keep simulation priorit
 
 test "a stationary roll uses the target acquired in the same tick" {
     var d = Driver{};
-    var g = sim.Game{ .pos = sim.zero };
+    var g = sim.Game.with(.{ .pos = sim.zero });
     g.foes[0].pos = sim.v(2, 0, 0);
     d.advance(&g, sim.tick, .{ .toggle_lock = true, .roll = true });
     try std.testing.expect(g.target == 0 and g.action == .roll and g.roll_heading.x > 0.99);
@@ -928,7 +1675,7 @@ test "a stationary roll uses the target acquired in the same tick" {
 
 test "a sub-tick sideways dodge keeps its direction under lock" {
     var d = Driver{};
-    var g = sim.Game{ .target = 0 };
+    var g = sim.Game.with(.{ .target = 0 });
     d.advance(&g, sim.tick * 0.4, .{ .roll = true, .move = sim.v(1, 0, 0) });
     d.advance(&g, sim.tick * 0.7, .{});
     try std.testing.expectEqual(.roll, g.action);

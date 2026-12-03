@@ -1,7 +1,8 @@
 const std = @import("std");
 const V = @import("raylib").Vector3;
-pub const walk_speed: f32 = 3.0;
-pub const sprint_speed: f32 = 5.6;
+const approach = @import("melee.zig").approach;
+pub const walk_speed: f32 = 3.6;
+pub const sprint_speed: f32 = 6.0;
 pub const guard_speed: f32 = 2.15;
 const jog_speed = walk_speed - 0.25;
 pub const reaction_time: f32 = 0.32;
@@ -19,13 +20,30 @@ const Spring = struct {
     }
 };
 
-const fold_rows = 2;
-const fold_columns = 4;
+fn sample(keys: [8]f32, phase: f32) f32 {
+    const u = @mod(phase, 1) * keys.len;
+    const index: usize = @intFromFloat(u);
+    return std.math.degreesToRadians(std.math.lerp(keys[index], keys[(index + 1) % keys.len], u - @floor(u)));
+}
+
+pub const Stride = struct { hip: f32, knee: f32, foot: f32 };
+
+// One leg's sagittal angles at `phase` cycles into the gait, from a walk (`run` 0) to a sprint (1).
+pub fn stride(phase: f32, run: f32) Stride {
+    return .{
+        .hip = std.math.lerp(sample(.{ 25, 13, 3, -5, -10, -3, 12, 22 }, phase), sample(.{ 42, 25, 8, -8, 5, 35, 60, 55 }, phase), run),
+        .knee = std.math.lerp(sample(.{ 5, 18, 10, 4, 10, 38, 62, 30 }, phase), sample(.{ 26, 48, 40, 28, 62, 98, 80, 44 }, phase), run),
+        .foot = std.math.lerp(sample(.{ -2, -6, 2, 9, 6, -14, -6, -1 }, phase), sample(.{ -3, 10, 22, 2, -18, -6, 0, -2 }, phase), run),
+    };
+}
+
+pub const fold_rows = 2;
+pub const fold_columns = 4;
 pub const Folds = [fold_rows][fold_columns]V;
 const Node = struct { side: Spring = .{}, trail: Spring = .{} };
 const lamp_side_rest: f32 = 0.12;
 const lamp_fore_rest: f32 = 0.20;
-pub const Reaction = enum { none, block, parry };
+pub const Reaction = enum { none, block };
 pub const Motion = struct {
     nodes: [fold_rows][fold_columns]Node = @splat(@splat(.{})),
     speed: f32 = 0,
@@ -43,8 +61,6 @@ pub const Motion = struct {
     pub const thigh_length: f32 = 0.345;
     pub const shin_length: f32 = 0.339;
     pub const leg_length = thigh_length + shin_length;
-    pub const strafe_reach = leg_length * @sin(std.math.degreesToRadians(@as(f32, 22)));
-    pub const stance: f32 = 0.52;
 
     pub fn run(m: *const Motion) f32 {
         return std.math.clamp((m.speed - jog_speed) / (sprint_speed - jog_speed), 0, 1) * @max(0, m.forward);
@@ -86,17 +102,16 @@ pub const Motion = struct {
         const turn = std.math.clamp(@import("arena.zig").angleXZ(old_face, face) / dt, -16, 16);
         const stepping = walk and distance > dt * 0.05;
         const speed = if (stepping) distance / dt else 0;
-        m.speed += std.math.clamp(speed - m.speed, -80 * dt, 80 * dt);
-        const target: f32 = if (stepping) 1 else 0;
-        m.moving += std.math.clamp(target - m.moving, -10 * dt, 10 * dt);
-        m.forward += std.math.clamp((if (stepping) dz / distance else 1) - m.forward, -22 * dt, 22 * dt);
-        m.lateral += std.math.clamp((if (stepping) dx / distance else 0) - m.lateral, -22 * dt, 22 * dt);
+        m.speed = approach(m.speed, speed, 80 * dt, 80 * dt);
+        m.moving = approach(m.moving, if (stepping) 1 else 0, 10 * dt, 10 * dt);
+        m.forward = approach(m.forward, if (stepping) dz / distance else 1, 22 * dt, 22 * dt);
+        m.lateral = approach(m.lateral, if (stepping) dx / distance else 0, 22 * dt, 22 * dt);
         if (stepping) {
             const sagittal = 1.56 * std.math.clamp(0.55 + 0.45 * distance / (dt * guard_speed), 0.8, 2.0) * (1 - 0.15 * @max(0, -m.forward));
-            const stride = std.math.lerp(sagittal, 2 * strafe_reach / stance, @abs(m.lateral));
-            m.gait = @mod(m.gait + distance / stride, 1);
+            const side_rate = @min(1.45, 1.2 * @sqrt(speed / walk_speed));
+            m.gait = @mod(m.gait + std.math.lerp(distance / sagittal, dt * side_rate, @abs(m.lateral)), 1);
         }
-        const step_sway = @sin(m.gait * std.math.tau) * m.moving;
+        const step_sway = @sin(m.gait * std.math.tau) * m.moving * (1 - 0.8 * @abs(m.lateral));
         m.lamp_side.step(std.math.clamp(lamp_side_rest - 0.045 * vx + 0.018 * turn + 0.28 * step_sway, -0.25, 0.64), 120, dt);
         m.lamp_fore.step(std.math.clamp(lamp_fore_rest - 0.025 * vz + 0.11 * step_sway + 0.67 * tumble, 0.04, 0.92), 96, dt);
         for (&m.nodes, 0..) |*strip, row| for (strip, 0..) |*node, col| {

@@ -7,7 +7,10 @@ pub const light_start: f32 = 0.28;
 pub const light_end: f32 = 0.56;
 pub const light_recover: f32 = 0.62;
 pub const heavy_start: f32 = 0.38;
+pub const heavy_active_start: f32 = 0.47;
 pub const heavy_end: f32 = 0.62;
+pub const shoulder_y: f32 = 1.14;
+const strike_shoulder_y: f32 = 1.1;
 pub const blade_base_offset: f32 = 0.17;
 pub const upper_arm_length: f32 = 0.261;
 pub const forearm_length: f32 = 0.249;
@@ -15,7 +18,7 @@ pub const chest_pivot = v(0, 0.82, 0);
 pub const pitch_pivot_y: f32 = 0.79;
 
 pub fn shoulderSocket(side: f32) V {
-    return v(side * 0.282, 1.14, 0);
+    return v(side * 0.282, shoulder_y, 0);
 }
 
 pub const Stroke = struct {
@@ -77,10 +80,45 @@ fn rz(deg: f32) rl.Matrix {
     return rl.math.matrixRotateZ(rad(deg));
 }
 
+pub fn arch(t: f32) f32 {
+    return @sin(t * std.math.pi);
+}
+
+pub fn window(t: f32, rise_start: f32, rise_end: f32, fall_start: f32, fall_end: f32) f32 {
+    return ease(t, rise_start, rise_end) * (1 - ease(t, fall_start, fall_end));
+}
+
 fn bump(t: f32, lo: f32, hi: f32) f32 {
     const mid = (lo + hi) * 0.5;
-    return ease(t, lo, mid) * (1 - ease(t, mid, hi));
+    return window(t, lo, mid, mid, hi);
 }
+
+pub fn approach(value: f32, target: f32, down: f32, up: f32) f32 {
+    return value + std.math.clamp(target - value, -down, up);
+}
+
+pub const Rotation = struct {
+    s: f32 = 0,
+    c: f32 = 1,
+
+    pub fn of(angle: f32) Rotation {
+        return .{ .s = @sin(angle), .c = @cos(angle) };
+    }
+
+    pub fn pitchAbout(r: Rotation, a: V, pivot_y: f32) V {
+        const h = a.y - pivot_y;
+        return v(a.x, h * r.c - a.z * r.s + pivot_y, h * r.s + a.z * r.c);
+    }
+
+    pub fn rollAbout(r: Rotation, a: V, pivot_y: f32) V {
+        const h = a.y - pivot_y;
+        return v(a.x * r.c - h * r.s, a.x * r.s + h * r.c + pivot_y, a.z);
+    }
+
+    pub fn yaw(r: Rotation, a: V) V {
+        return v(a.x * r.c + a.z * r.s, a.y, a.z * r.c - a.x * r.s);
+    }
+};
 
 // Soulslike's shoulder-to-wrist rotation chain, mirrored into the paper rig's
 // sword-side +X and evaluated at this character's arm lengths.
@@ -123,7 +161,20 @@ const SwordArm = struct {
     }
 };
 
-pub fn light(t: f32) Stroke {
+pub const Cut = enum {
+    fore,
+    back,
+
+    fn side(c: Cut) f32 {
+        return if (c == .back) -1 else 1;
+    }
+
+    fn cock(c: Cut) f32 {
+        return if (c == .back) 0.62 else 1;
+    }
+};
+
+pub fn light(t: f32, cut: Cut) Stroke {
     const rec = 1 - ease(t, light_recover, 1);
     const wind = ease(t, 0, light_start) * rec;
     const pelvis = ease(t, light_start, 0.48) * rec;
@@ -131,16 +182,18 @@ pub fn light(t: f32) Stroke {
     const elbow = ease(t, light_start, 0.36) * rec;
     const wrist = ease(t, 0.34, 0.54) * rec;
     const over = 6 * bump(t, 0.54, 0.77);
-    const sweep = 72 * wind - 136 * ease(t, 0.31, 0.55) * rec - 0.9 * over;
+    const side = cut.side();
+    const back = 72 * cut.cock();
+    const sweep = side * (back * wind - (back + 64) * ease(t, 0.31, 0.55) * rec - 0.9 * over);
     const level = ease(t, 0.05, light_start) * rec;
     const arm = SwordArm{
-        .twist = 26 * wind - 50 * pelvis + 1.35 * (26 * wind - 50 * chest) - over,
+        .twist = side * (26 * wind - 50 * pelvis + 1.35 * (26 * wind - 50 * chest) - over),
         .bend = 5 * chest,
         .tilt = 1.5 * chest,
         .dip = 0.029 * wind + 0.027 * pelvis,
         .shoulder = mul(mul(rx(-55 * wind - 24 * ease(t, 0.22, 0.30) * rec), ry(sweep)), rz(9 + 10 * wind)),
         .elbow = 6 + 90 * wind - 88 * elbow,
-        .wrist = mul(mul(ry(-90 * level), rx(-10 * level)), rz(-18 * wind + 30 * wrist)),
+        .wrist = mul(mul(ry(side * -90 * level), rx(-10 * level)), rz(side * (-18 * wind + 30 * wrist))),
         .grip_turn = 34 * level,
     };
     return arm.stroke(wind);
@@ -169,9 +222,11 @@ pub fn heavy(t: f32) Stroke {
 }
 
 pub fn posePoint(local: V, tilt: f32) V {
-    const y = local.y - pitch_pivot_y;
-    return v(local.x, y * @cos(tilt) - local.z * @sin(tilt) + pitch_pivot_y, y * @sin(tilt) + local.z * @cos(tilt));
+    return Rotation.of(tilt).pitchAbout(local, pitch_pivot_y);
 }
+
+// How far past a body's girth the heavy's edge still connects.
+const edge_slop: f32 = 0.13;
 
 pub const CuttingEdge = struct {
     from: V,
@@ -182,14 +237,12 @@ pub const CuttingEdge = struct {
     pub fn init(pos: V, facing: V, t: f32) CuttingEdge {
         const s = heavy(t);
         var points = [_]V{ s.localEdge(0), s.localEdge(1), s.grip() };
-        for (&points) |*point| {
-            const p = posePoint(point.*, s.tilt);
-            point.* = worldPoint(pos, facing, -s.dip, v(-p.x, p.y, p.z));
-        }
-        return .{ .from = points[0], .to = points[1], .hand = points[2], .shoulder = v(pos.x, pos.y + 1.1, pos.z) };
+        for (&points) |*point| point.* = bodyPoint(pos, facing, s.tilt, -s.dip, point.*);
+        return .{ .from = points[0], .to = points[1], .hand = points[2], .shoulder = v(pos.x, pos.y + strike_shoulder_y, pos.z) };
     }
 
-    pub fn touches(s: CuttingEdge, target: V) bool {
+    // `girth` is how far the target's body reaches out from its center.
+    pub fn touches(s: CuttingEdge, target: V, girth: f32) bool {
         const dy = s.to.y - s.from.y;
         const low = target.y + 0.04;
         const high = target.y + 1.70;
@@ -203,7 +256,8 @@ pub const CuttingEdge = struct {
             if (lo > hi) return false;
         } else if (s.from.y < low or s.from.y > high) return false;
         const edge = arena.closestPointXZ(s.from, s.to, target, lo, hi);
-        if (arena.distSquaredXZ(edge, target) > 0.49 * 0.49) return false;
+        const reach = girth + edge_slop;
+        if (arena.distSquaredXZ(edge, target) > reach * reach) return false;
         return arena.clearStrike(s.shoulder, s.hand) and arena.clearStrike(s.hand, edge) and
             arena.clearStrike(edge, v(target.x, edge.y, target.z));
     }
@@ -213,8 +267,24 @@ pub fn worldPoint(pos: V, face: V, bob: f32, p: V) V {
     return v(pos.x + p.x * face.z + p.z * face.x, pos.y + p.y + bob, pos.z + p.z * face.z - p.x * face.x);
 }
 
+pub fn mirror(local: V) V {
+    return v(-local.x, local.y, local.z);
+}
+
+pub fn bodyPoint(pos: V, face: V, tilt: f32, bob: f32, local: V) V {
+    return worldPoint(pos, face, bob, posePoint(mirror(local), tilt));
+}
+
+fn forehand(t: f32) Stroke {
+    return light(t, .fore);
+}
+
+fn backhand(t: f32) Stroke {
+    return light(t, .back);
+}
+
 test "sword pose crosses the overhead apex and returns to carry without flipping" {
-    for ([_]*const fn (f32) Stroke{ light, heavy }) |sample| {
+    for ([_]*const fn (f32) Stroke{ forehand, backhand, heavy }) |sample| {
         var previous = carry;
         for (1..401) |i| {
             const t = @as(f32, @floatFromInt(i)) / 400;
@@ -225,4 +295,15 @@ test "sword pose crosses the overhead apex and returns to carry without flipping
         }
         try std.testing.expect(rl.math.vector3Distance(previous.localEdge(1), carry.localEdge(1)) < 0.0001);
     }
+}
+
+test "a backhand cuts back across the way the forehand came" {
+    var travel: [2]f32 = undefined;
+    for ([_]Cut{ .fore, .back }, &travel) |cut, *x| {
+        const from = light(light_start, cut).localEdge(1);
+        const to = light(light_end, cut).localEdge(1);
+        x.* = to.x - from.x;
+    }
+    try std.testing.expect(travel[0] * travel[1] < 0);
+    try std.testing.expect(@abs(travel[1]) > 0.5 * @abs(travel[0]));
 }

@@ -1,4 +1,3 @@
-#version 330
 in vec2 fragTexCoord;
 uniform sampler2D texture0;
 uniform vec2 resolution;
@@ -7,6 +6,7 @@ uniform float fChroma, fPosterize, fDither, fGameBoy;
 uniform float fCGA, fPalette, fSepia, fMono, fAmber;
 uniform float fEdges, fScanlines, fVHS, fGrain;
 uniform float fDepthBlur, fBloom, fVignette;
+uniform float fDeepShadows, fBrightHighlights;
 uniform sampler2D sceneDepth;
 uniform vec4 lens; // Near, far, focal distance and perspective flag.
 uniform vec4 fCurve; // x/y curvature, same-axis bulge, overscan
@@ -21,12 +21,6 @@ float tapeNoise(vec2 pixel, float clock){
   return mix(a,b,smoothstep(0.0,1.0,fract(clock))) - 0.5;
 }
 
-float luma(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }
-vec2 tubeUV(vec2 uv, vec4 curve){
-  vec2 p = 2.0*uv - 1.0;
-  vec2 square = p*p;
-  return 0.5 + 0.5*p*(1.0 + curve.xy*(square.yx + curve.z*square))/(1.0 + curve.w*curve.xy);
-}
 vec2 clampTexel(vec2 uv){
   vec2 halfTexel = 0.5/resolution;
   return clamp(uv, halfTexel, 1.0-halfTexel);
@@ -61,7 +55,7 @@ vec3 depthBlur(vec2 uv, vec3 center) {
   vec2 radius = diskAspect() * (0.013 * amount);
   vec3 sum = center * 2.0;
   float total = 2.0;
-  for (int i=0; i<12; ++i) {
+  for (int i=0; i<disk.length(); ++i) {
     vec2 sampleUV = uv + disk[i]*radius;
     // Keep sharply focused foreground silhouettes out of background samples.
     float weight = 1.0-smoothstep(0.45,1.75,z-viewDepth(sampleUV));
@@ -80,7 +74,7 @@ vec3 bloomGlow(vec2 uv, vec3 center) {
   vec2 radius = diskAspect() * 0.016;
   vec3 sum = 2.0*brightPass(center);
   float weight = 2.0;
-  for (int i=0; i<12; ++i) {
+  for (int i=0; i<disk.length(); ++i) {
     float w = 1.0 - 0.75*dot(disk[i],disk[i]);
     sum += w*brightPass(sourceTap(uv+radius*disk[i]).rgb);
     weight += w;
@@ -131,6 +125,9 @@ void main(){
     col += fVHS * (luma(baseTex.rgb) - luma(col));
   } else { col = baseTex.rgb; }
   if (fDepthBlur > 0.0) col = depthBlur(uv, col);
+  float tone = luma(col);
+  col *= 1.0 - 0.56 * fDeepShadows * (1.0 - smoothstep(0.05, 0.42, tone));
+  col += (1.0 - clamp(col, 0.0, 1.0)) * (0.52 * fBrightHighlights * smoothstep(0.38, 0.84, tone));
   if (fBloom > 0.0) col += (1.0-clamp(col,0.0,1.0))*bloomGlow(uv,baseTex.rgb)*fBloom;
   float edgeF = 0.0;
   if (fEdges > 0.0){
@@ -166,7 +163,7 @@ void main(){
   if (fCGA > 0.0){
     vec3 best = cga4[0];
     float bestD = dot(col - cga4[0], col - cga4[0]);
-    for (int i = 1; i < 4; i++){
+    for (int i = 1; i < cga4.length(); i++){
       vec3 d = col - cga4[i];
       float dist = dot(d, d);
       if (dist < bestD){ bestD = dist; best = cga4[i]; }
@@ -176,7 +173,7 @@ void main(){
   if (fPalette > 0.0){
     vec3 best = db16[0];
     float bestD = dot(col - db16[0], col - db16[0]);
-    for (int i = 1; i < 16; i++){
+    for (int i = 1; i < db16.length(); i++){
       vec3 d = col - db16[i];
       float dist = dot(d, d);
       if (dist < bestD){ bestD = dist; best = db16[i]; }

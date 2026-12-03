@@ -6,6 +6,7 @@ const melee = @import("melee.zig");
 const V = rl.Vector3;
 const v = V.init;
 const vm = rl.math;
+const Rotation = melee.Rotation;
 
 const hide = wardrobe.Part.hide.pigment();
 const shade = 0xc97482;
@@ -28,54 +29,47 @@ const collar_offset: f32 = 0.1;
 const pommel_offset: f32 = -0.13;
 const pommel_cap: f32 = 0.025;
 const column_sides = 10;
+const leg_sides = 6;
+const crown = v(0, 1.28, 0.03);
+
+pub const marks = paper.Marks{ .bar = 1.65, .lock = 0.85 };
 
 pub const Pose = struct {
     pos: V,
     face: V,
     stride: f32 = 0,
+    climb: @import("arena.zig").Climb.Pose = .{},
     tilt: f32 = 0,
     raise: f32 = 0,
     chop: f32 = 0,
     lunge: f32 = 0,
     drop: f32 = 0,
     fall: f32 = 0,
+    fitting: @import("wardrobe.zig").Fitting = .{},
 
-    pub fn center(p: Pose) V {
+    pub fn bounds(p: Pose) paper.Bounds {
         const forward = 0.6 * p.fall;
-        return v(p.pos.x + p.face.x * forward, p.pos.y + 0.7 - 0.4 * p.fall, p.pos.z + p.face.z * forward);
+        return .{ .center = v(p.pos.x + p.face.x * forward, p.pos.y + 0.7 - 0.4 * p.fall, p.pos.z + p.face.z * forward), .radius = 1.5 };
     }
-    pub const radius: f32 = 1.5;
 
-    const Lean = struct { tilt_cos: f32, tilt_sin: f32, sway_cos: f32, sway_sin: f32, lift: f32, fall_cos: f32, fall_sin: f32 };
+    const Lean = struct { tilt: Rotation, sway: Rotation, lift: f32, fall: Rotation };
 
     fn lean(p: Pose) Lean {
-        const stride = @sin(p.stride);
-        const sway = 0.08 * stride;
-        const topple = 1.48 * p.fall;
-        return .{ .tilt_cos = @cos(p.tilt), .tilt_sin = @sin(p.tilt), .sway_cos = @cos(sway), .sway_sin = @sin(sway), .lift = 0.025 * @abs(stride) - p.drop,
-            .fall_cos = @cos(topple), .fall_sin = @sin(topple) };
+        const stride = @sin(p.stride) * (1 - p.climb.weight);
+        return .{ .tilt = .of(p.tilt), .sway = .of(0.08 * stride), .lift = 0.025 * @abs(stride) - p.drop, .fall = .of(1.48 * p.fall) };
     }
 
     fn point(p: Pose, a: V, grounded: bool, lean_pose: Lean) V {
-        var x = a.x;
-        var y = a.y;
-        var z = a.z;
+        var q = a;
         if (!grounded) {
-            const h = y - hip_y;
-            y = hip_y + h * lean_pose.tilt_cos - z * lean_pose.tilt_sin;
-            z = z * lean_pose.tilt_cos + h * lean_pose.tilt_sin;
-            const lift = y - hip_y;
-            const across = x;
-            x = across * lean_pose.sway_cos - lift * lean_pose.sway_sin;
-            y = hip_y + across * lean_pose.sway_sin + lift * lean_pose.sway_cos;
-            y += lean_pose.lift;
+            q = lean_pose.sway.rollAbout(lean_pose.tilt.pitchAbout(q, hip_y), hip_y);
+            q.y += lean_pose.lift;
         }
-        if (lean_pose.fall_sin != 0) {
-            const upright = y;
-            y = upright * lean_pose.fall_cos - z * lean_pose.fall_sin + 0.27 * lean_pose.fall_sin;
-            z = z * lean_pose.fall_cos + upright * lean_pose.fall_sin;
+        if (lean_pose.fall.s != 0) {
+            q = lean_pose.fall.pitchAbout(q, 0);
+            q.y += 0.27 * lean_pose.fall.s;
         }
-        return melee.worldPoint(p.pos, p.face, 0, v(-x, y, z));
+        return melee.bodyPoint(p.pos, p.face, 0, 0, q);
     }
 
     fn grip(p: Pose) V {
@@ -83,7 +77,8 @@ pub const Pose = struct {
         const raised = v(0.06, 1.42, -0.02);
         const chopped = v(0, 0.6, 0.48);
         const thrust = v(0.1, 0.7, 0.5);
-        return vm.vector3Lerp(vm.vector3Lerp(vm.vector3Lerp(rest, raised, p.raise), chopped, p.chop), thrust, p.lunge);
+        const hand = vm.vector3Lerp(vm.vector3Lerp(vm.vector3Lerp(rest, raised, p.raise), chopped, p.chop), thrust, p.lunge);
+        return vm.vector3Lerp(hand, v(0.32, 0.70 - 0.025 * p.climb.beat, 0.21), p.climb.weight);
     }
 
     fn swordAxis(p: Pose) V {
@@ -91,7 +86,8 @@ pub const Pose = struct {
         const raised = v(0.05, 0.55, -0.85);
         const chopped = v(-0.05, -0.47, 0.88);
         const thrust = v(0, 0.05, 1);
-        return vm.vector3Normalize(vm.vector3Lerp(vm.vector3Lerp(vm.vector3Lerp(rest, raised, p.raise), chopped, p.chop), thrust, p.lunge));
+        const axis = vm.vector3Lerp(vm.vector3Lerp(vm.vector3Lerp(rest, raised, p.raise), chopped, p.chop), thrust, p.lunge);
+        return vm.vector3Normalize(vm.vector3Lerp(axis, v(0.24, 0.97, 0), p.climb.weight));
     }
 
     fn tip(p: Pose) V {
@@ -103,53 +99,44 @@ const along = paper.along;
 const ring = paper.ring;
 const section = paper.section;
 
-const Paper = struct {
+const Map = struct {
     pose: *const Pose,
     lean: Pose.Lean,
-    flash: bool,
-    band: u8 = 0,
     grounded: bool = false,
-    sink: paper.Sink = .immediate,
 
-    const painted = paper.painted;
-    const plain = paper.plain;
-    fn planted(p: Paper) Paper {
-        var q = p;
-        q.grounded = true;
-        return q;
-    }
+    pub const rod_sides = 6;
 
-    pub fn vertex(p: Paper, a: V) void {
-        p.sink.vertex(paper.uv(p.band, a), p.pose.point(a, p.grounded, p.lean));
-    }
-
-    pub const tri = paper.tri;
-    const quad = paper.quad;
-    const join = paper.join;
-    const fan = paper.fan;
-
-    fn rod(p: Paper, a: V, b: V, r0: f32, r1: f32, color: u24) void {
-        paper.rod(p, 6, a, b, r0, r1, color);
+    pub fn point(m: Map, a: V) V {
+        return m.pose.point(a, m.grounded, m.lean);
     }
 };
 
+const Paper = paper.Figure(Map);
+
+fn planted(p: Paper) Paper {
+    var q = p;
+    q.map.grounded = true;
+    return q;
+}
+
 fn legs(p: Paper) void {
-    const ground = p.planted();
+    const ground = planted(p);
     const cloth = ground.painted(.trousers);
     for ([_]f32{ -1, 1 }) |side| {
-        const phase = p.pose.stride + (if (side > 0) @as(f32, 0) else std.math.pi);
+        const phase = p.map.pose.stride + (if (side > 0) @as(f32, 0) else std.math.pi);
         const swing = 0.38 * @sin(phase);
         const lift = 0.04 * @max(0, @cos(phase));
         const hip = v(side * 0.16, hip_y, 0);
-        const foot = v(side * 0.17, lift, 0.2 * @sin(swing));
+        const climb = p.map.pose.climb;
+        const foot = vm.vector3Lerp(v(side * 0.17, lift, 0.2 * @sin(swing)), v(side * 0.17, 0.075 + side * 0.055 * climb.beat, 0.14), climb.weight);
         const ankle = vm.vector3Add(foot, v(0, 0.08, 0));
         cloth.rod(hip, vm.vector3Add(ankle, v(0, 0.03, 0)), 0.135, 0.125, trousers);
-        const hem = ring(6, vm.vector3Add(ankle, v(0, 0.035, 0)), 0.13, 0.13);
-        const low = ring(6, ankle, 0.132, 0.132);
+        const hem = ring(leg_sides, vm.vector3Add(ankle, v(0, 0.035, 0)), 0.13, 0.13);
+        const low = ring(leg_sides, ankle, 0.132, 0.132);
         cloth.join(&low, &hem, cuff);
         cloth.fan(ankle, &low, cuff);
-        const top = ring(6, vm.vector3Add(ankle, v(0, -0.005, 0.02)), 0.1, 0.115);
-        const sole = ring(6, vm.vector3Add(foot, v(0, 0.004, 0.035)), 0.105, 0.13);
+        const top = ring(leg_sides, vm.vector3Add(ankle, v(0, -0.005, 0.02)), 0.1, 0.115);
+        const sole = ring(leg_sides, vm.vector3Add(foot, v(0, 0.004, 0.035)), 0.105, 0.13);
         ground.plain().join(&sole, &top, hoof);
         ground.plain().fan(vm.vector3Add(foot, v(0, 0.002, 0.035)), &sole, hoof);
     }
@@ -176,7 +163,7 @@ fn body(p: Paper) void {
         skin.join(&below, &above, if (i == 1) shade else hide);
         below = above;
     }
-    skin.fan(v(0, 1.28, 0.03), &below, hide);
+    skin.fan(crown, &below, hide);
 }
 
 fn face(p: Paper) void {
@@ -220,10 +207,11 @@ fn face(p: Paper) void {
 fn arms(p: Paper, glint: bool) void {
     const skin = p.painted(.hide);
     const ink = p.plain();
-    const pose = p.pose;
+    const pose = p.map.pose;
     const g = pose.grip();
     const axis = pose.swordAxis();
-    const hands = [_]V{ along(g, axis, 0.045), along(g, axis, -0.07) };
+    const free = vm.vector3Lerp(along(g, axis, -0.07), v(-0.23, 0.97 + 0.07 * pose.climb.beat, 0.31), pose.climb.weight);
+    const hands = [_]V{ along(g, axis, 0.045), free };
     for ([_]f32{ 1, -1 }, hands) |side, hand| {
         const shoulder = v(side * 0.3, 0.84, 0.05);
         skin.rod(shoulder, hand, 0.09, 0.078, hide);
@@ -239,8 +227,9 @@ fn arms(p: Paper, glint: bool) void {
     const collar = along(g, axis, collar_offset);
     ink.rod(along(collar, axis, -0.02), collar, 0.042, 0.042, wrap_dark);
 
-    const edge_dir = if (@abs(vm.vector3DotProduct(axis, v(1, 0, 0))) < 0.95) vm.vector3Normalize(vm.vector3CrossProduct(axis, v(1, 0, 0))) else v(0, 1, 0);
-    const flat = vm.vector3CrossProduct(axis, edge_dir);
+    const frame = paper.basis(axis, v(-1, 0, 0), 0.95);
+    const edge_dir = frame.x;
+    const flat = frame.y;
     const base_back = along(collar, edge_dir, -0.045);
     const base_edge = along(collar, edge_dir, 0.055);
     const shoulder_point = along(collar, axis, blade_length * 0.82);
@@ -259,10 +248,14 @@ fn arms(p: Paper, glint: bool) void {
         ink.tri(mb, pt, me, metal);
     }
     const t = vm.vector3Scale(flat, 0.007);
-    ink.quad(vm.vector3Subtract(base_edge, t), vm.vector3Add(base_edge, t), vm.vector3Add(mid_edge, t), vm.vector3Subtract(mid_edge, t), edge_glint);
-    ink.quad(vm.vector3Subtract(mid_edge, t), vm.vector3Add(mid_edge, t), vm.vector3Add(point, t), vm.vector3Subtract(point, t), edge_glint);
-    ink.quad(vm.vector3Subtract(base_back, t), vm.vector3Add(base_back, t), vm.vector3Add(mid_back, t), vm.vector3Subtract(mid_back, t), metal);
-    ink.quad(vm.vector3Subtract(mid_back, t), vm.vector3Add(mid_back, t), vm.vector3Add(point, t), vm.vector3Subtract(point, t), metal);
+    edgeQuad(ink, base_edge, mid_edge, t, edge_glint);
+    edgeQuad(ink, mid_edge, point, t, edge_glint);
+    edgeQuad(ink, base_back, mid_back, t, metal);
+    edgeQuad(ink, mid_back, point, t, metal);
+}
+
+fn edgeQuad(p: Paper, from: V, to: V, half: V, color: u24) void {
+    p.quad(vm.vector3Subtract(from, half), vm.vector3Add(from, half), vm.vector3Add(to, half), vm.vector3Subtract(to, half), color);
 }
 
 fn tail(p: Paper) void {
@@ -278,15 +271,27 @@ fn tail(p: Paper) void {
     }
 }
 
-pub fn draw(pose: Pose, texture: u32, flash: bool, glint: bool) void {
-    paper.begin(texture);
-    defer paper.end();
-    emit(.{ .pose = &pose, .lean = pose.lean(), .flash = flash }, glint);
+fn dress(pose: Pose, flash: bool, glint: bool, mesh: *paper.Mesh) void {
+    emit(.{ .map = .{ .pose = &pose, .lean = pose.lean() }, .flash = flash, .mesh = mesh.start(), .fitting = pose.fitting }, glint);
+    const rest = Pose{ .pos = pose.pos, .face = pose.face };
+    emit(.{ .map = .{ .pose = &rest, .lean = rest.lean() }, .flash = flash, .mesh = paper.restLayout(), .fitting = pose.fitting }, glint);
+    paper.drape(mesh);
 }
 
 pub fn build(pose: Pose, flash: bool, glint: bool, mesh: *paper.Mesh) !void {
-    emit(.{ .pose = &pose, .lean = pose.lean(), .flash = flash, .sink = mesh.start() }, glint);
+    dress(pose, flash, glint, mesh);
     try mesh.upload();
+}
+
+test "texture rides with the pib's legs, arms and sword instead of sliding over them" {
+    var still = paper.Mesh{};
+    defer still.deinit();
+    var moving = paper.Mesh{};
+    defer moving.deinit();
+    const rest = Pose{ .pos = v(0, 0, 0), .face = v(0, 0, 1) };
+    dress(rest, false, false, &still);
+    dress(.{ .pos = rest.pos, .face = rest.face, .stride = 1.3, .raise = 0.6, .chop = 0.3, .tilt = 0.2 }, false, false, &moving);
+    try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
 }
 
 fn emit(p: Paper, glint: bool) void {
@@ -314,9 +319,9 @@ test "stumpy legs stay planted while the column leans and the sword swings insid
         pose.chop = swing[1];
         const lean_pose = pose.lean();
         const end = pose.point(pose.tip(), false, lean_pose);
-        try std.testing.expect(end.y > 0.05 and vm.vector3Distance(end, pose.center()) < Pose.radius);
+        try std.testing.expect(end.y > 0.05 and pose.bounds().contains(end));
         const pommel = pose.point(along(pose.grip(), pose.swordAxis(), pommel_offset - pommel_cap), false, lean_pose);
-        try std.testing.expect(vm.vector3Distance(pommel, pose.center()) < Pose.radius);
+        try std.testing.expect(pose.bounds().contains(pommel));
     }
     pose.raise = 1;
     pose.chop = 0;
@@ -326,13 +331,13 @@ test "stumpy legs stay planted while the column leans and the sword swings insid
 test "a tripped pib lies on its gut ahead of its feet and stays inside its bounds" {
     var pose = Pose{ .pos = v(0, 0, 0), .face = v(0, 0, 1), .fall = 1, .lunge = 1 };
     const lean_pose = pose.lean();
-    const crown = pose.point(v(0, 1.28, 0.03), false, lean_pose);
-    try std.testing.expect(crown.y < 0.45 and crown.z > 1.1);
+    const top = pose.point(crown, false, lean_pose);
+    try std.testing.expect(top.y < 0.45 and top.z > 1.1);
     for ([_]V{ v(0, 0.66, 0.33), v(0, 1.06, -0.24), v(0.17, 0, 0.1) }) |a| {
         const p = pose.point(a, a.y == 0, lean_pose);
-        try std.testing.expect(p.y > -0.05 and vm.vector3Distance(p, pose.center()) < Pose.radius);
+        try std.testing.expect(p.y > -0.05 and pose.bounds().contains(p));
     }
-    try std.testing.expect(vm.vector3Distance(pose.point(pose.tip(), false, lean_pose), pose.center()) < Pose.radius);
+    try std.testing.expect(pose.bounds().contains(pose.point(pose.tip(), false, lean_pose)));
     pose.fall = 0;
-    try std.testing.expectEqual(v(0, 1.28, 0.03), pose.point(v(0, 1.28, 0.03), false, pose.lean()));
+    try std.testing.expectEqual(crown, pose.point(crown, false, pose.lean()));
 }

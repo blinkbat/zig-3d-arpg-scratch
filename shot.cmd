@@ -1,2 +1,2 @@
 @echo off
-"%~dp0build.cmd" run -Doptimize=ReleaseFast -- --shot
+"%~dp0run.cmd" -- --shot

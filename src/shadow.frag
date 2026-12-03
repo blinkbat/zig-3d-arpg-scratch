@@ -1,4 +1,3 @@
-#version 330
 uniform float opacity;
 out vec4 color;
 void main() {

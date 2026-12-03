@@ -29,27 +29,130 @@ pub const Grass = struct {
 
 pub const Kind = enum { tree, snag, grass };
 
-pub fn wrapStep(i: usize, len: usize, forward: bool) usize {
-    return (i + (if (forward) @as(usize, 1) else len - 1)) % len;
-}
-
-pub fn cycle(comptime T: type, current: T, forward: bool) T {
-    return stepIn(T, std.enums.values(T), current, forward);
-}
-
-pub fn stepIn(comptime T: type, items: []const T, current: T, forward: bool) T {
-    const i = std.mem.indexOfScalar(T, items, current) orelse 0;
-    return items[wrapStep(i, items.len, forward)];
-}
+const controls = @import("controls.zig");
 
 fn rowField(comptime R: type, row: usize) std.meta.FieldEnum(R) {
     return @enumFromInt(row);
 }
 
+// A recipe's choice rows, each null where the placement follows the shared recipe.
+pub fn Override(comptime R: type) type {
+    const fields = std.meta.fields(R);
+    var out: [fields.len]std.builtin.Type.StructField = undefined;
+    var n: usize = 0;
+    for (fields) |f| {
+        if (@typeInfo(f.type) != .@"enum") continue;
+        const unset: ?f.type = null;
+        out[n] = .{ .name = f.name, .type = ?f.type, .default_value_ptr = &unset, .is_comptime = false, .alignment = @alignOf(?f.type) };
+        n += 1;
+    }
+    const final = out[0..n].*;
+    return @Type(.{ .@"struct" = .{ .layout = .auto, .fields = &final, .decls = &.{}, .is_tuple = false } });
+}
+
+// One tree's own generator choices; a placement holds one only while some row is set.
+pub const Style = union(enum) {
+    tree: Override(Tree),
+    snag: Override(Snag),
+
+    pub const Model = std.meta.Tag(Style);
+
+    pub fn rows(model: Model) []const [:0]const u8 {
+        return switch (model) {
+            inline else => |m| std.meta.fieldNames(@FieldType(Style, @tagName(m))),
+        };
+    }
+
+    fn Rows(comptime m: Model) type {
+        return @FieldType(Style, @tagName(m));
+    }
+
+    fn rowsOf(style: ?Style, comptime m: Model) Rows(m) {
+        return if (style) |s| switch (s) {
+            m => |own| own,
+            else => .{},
+        } else .{};
+    }
+
+    fn of(comptime m: Model, own: Rows(m)) ?Style {
+        return if (std.meta.eql(own, Rows(m){})) null else @unionInit(Style, @tagName(m), own);
+    }
+
+    // The style with one row stepped through its options, "follow the shared recipe" sitting between the last and the first.
+    pub fn stepped(style: ?Style, model: Model, row: usize, forward: bool) ?Style {
+        switch (model) {
+            inline else => |m| {
+                var own = rowsOf(style, m);
+                switch (rowField(Rows(m), row)) {
+                    inline else => |field| {
+                        const slot = &@field(own, @tagName(field));
+                        const T = @typeInfo(@TypeOf(slot.*)).optional.child;
+                        const options = std.enums.values(T);
+                        const last = options.len - 1;
+                        slot.* = if (slot.*) |current| next: {
+                            const i = std.mem.indexOfScalar(T, options, current).?;
+                            break :next if (forward) (if (i == last) null else options[i + 1]) else (if (i == 0) null else options[i - 1]);
+                        } else options[if (forward) 0 else last];
+                    },
+                }
+                return of(m, own);
+            },
+        }
+    }
+
+    // Sets one row of `style` to what `from` holds there, keeping its other rows.
+    pub fn adopt(style: *?Style, from: ?Style, model: Model, row: usize) void {
+        switch (model) {
+            inline else => |m| {
+                var own = rowsOf(style.*, m);
+                switch (rowField(Rows(m), row)) {
+                    inline else => |field| @field(own, @tagName(field)) = @field(rowsOf(from, m), @tagName(field)),
+                }
+                style.* = of(m, own);
+            },
+        }
+    }
+
+    // The row's option as the placement grows it, and whether the placement sets it itself.
+    pub fn shown(style: ?Style, recipes: Recipes, model: Model, row: usize, buf: []u8) Shown {
+        switch (model) {
+            inline else => |m| {
+                const grown = @field(recipes.with(style), @tagName(m));
+                switch (rowField(Rows(m), row)) {
+                    inline else => |field| return .{
+                        .label = display(@tagName(@field(grown, @tagName(field))), buf),
+                        .set = @field(rowsOf(style, m), @tagName(field)) != null,
+                    },
+                }
+            },
+        }
+    }
+
+    pub const Shown = struct { label: [:0]const u8, set: bool };
+};
+
 pub const Recipes = struct {
     tree: Tree = .{},
     snag: Snag = .{},
     grass: Grass = .{},
+
+    // The recipes one placement grows from: these, with its own style's rows in place of theirs.
+    pub fn with(recipes: Recipes, style: ?Style) Recipes {
+        var out = recipes;
+        switch (style orelse return out) {
+            inline else => |own, model| {
+                const recipe = &@field(out, @tagName(model));
+                inline for (std.meta.fields(@TypeOf(own))) |f| {
+                    if (@field(own, f.name)) |choice| @field(recipe, f.name) = choice;
+                }
+            },
+        }
+        return out;
+    }
+
+    pub fn sameTrunks(a: Recipes, b: Recipes) bool {
+        return a.matches(b, .tree) and a.matches(b, .snag);
+    }
 
     pub fn matches(a: Recipes, b: Recipes, kind: Kind) bool {
         return switch (kind) {
@@ -67,7 +170,7 @@ pub const Recipes = struct {
                         selected.* = if (@TypeOf(selected.*) == u16)
                             (if (forward) selected.* +% 1 else selected.* -% 1)
                         else
-                            cycle(@TypeOf(selected.*), selected.*, forward);
+                            controls.cycle(@TypeOf(selected.*), selected.*, forward);
                     },
                 }
             },
@@ -141,4 +244,32 @@ pub fn display(name: []const u8, buf: []u8) [:0]const u8 {
     };
     label[0] = std.ascii.toUpper(label[0]);
     return label;
+}
+
+test "a style row steps through every option and back to following the shared recipe" {
+    const crown = std.meta.fieldIndex(Override(Tree), "crown").?;
+    var style: ?Style = null;
+    var buf: [40]u8 = undefined;
+    const shared = Recipes{ .tree = .{ .crown = .upright } };
+    try std.testing.expectEqualStrings("Upright", Style.shown(style, shared, .tree, crown, &buf).label);
+    for (std.enums.values(@FieldType(Tree, "crown"))) |option| {
+        style = Style.stepped(style, .tree, crown, true);
+        try std.testing.expectEqual(option, shared.with(style).tree.crown);
+        try std.testing.expect(Style.shown(style, shared, .tree, crown, &buf).set);
+        try std.testing.expectEqual(shared.tree.branching, shared.with(style).tree.branching);
+    }
+    style = Style.stepped(style, .tree, crown, true);
+    try std.testing.expectEqual(@as(?Style, null), style);
+    style = Style.stepped(style, .tree, crown, false);
+    try std.testing.expectEqual(@FieldType(Tree, "crown").weeping, shared.with(style).tree.crown);
+}
+
+test "adopting one row keeps the others and an emptied style is none" {
+    const crown = std.meta.fieldIndex(Override(Snag), "crown").?;
+    var style: ?Style = .{ .snag = .{ .roots = .shallow } };
+    Style.adopt(&style, .{ .snag = .{ .crown = .splintered, .limbs = .reaching } }, .snag, crown);
+    try std.testing.expectEqual(@as(?Style, .{ .snag = .{ .roots = .shallow, .crown = .splintered } }), style);
+    style = .{ .snag = .{ .crown = .single_spike } };
+    Style.adopt(&style, null, .snag, crown);
+    try std.testing.expectEqual(@as(?Style, null), style);
 }

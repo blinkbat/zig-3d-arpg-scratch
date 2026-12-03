@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ZIG_VERSION: '0.14.1'
+
 jobs:
   windows:
     runs-on: windows-2022
@@ -19,18 +22,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The global cache holds the raylib package and the mingw libc and compiler_rt builds.
+      - name: Restore Zig and its global cache
+        id: zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-x86_64-windows-${{ env.ZIG_VERSION }}
+            ~/AppData/Local/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon') }}
       - name: Install pinned Zig
+        if: steps.zig.outputs.cache-hit != 'true'
         run: |
-          $version = '0.14.1'
           $archive = Join-Path $env:RUNNER_TEMP 'zig.zip'
-          Invoke-WebRequest "https://ziglang.org/download/$version/zig-x86_64-windows-$version.zip" -OutFile $archive
+          Invoke-WebRequest "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip" -OutFile $archive
           $expected = '554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c'
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Zig archive checksum mismatch' }
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
-          Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-$version" >> $env:GITHUB_PATH
-      - name: Compile check
-        run: ./check.cmd
-      - name: Unit and integration tests
-        run: ./test.cmd
-      - name: Build
-        run: ./build.cmd
+      - name: Put Zig on PATH
+        run: Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VERSION" >> $env:GITHUB_PATH
+      - name: Check, test and build in one parallel build graph
+        run: ./build.cmd check test install --summary failures

@@ -1,5 +1,6 @@
 const std = @import("std");
 const rl = @import("raylib");
+const render_target = @import("render_target.zig");
 
 pub const Filter = enum {
     original,
@@ -13,7 +14,7 @@ pub const Filter = enum {
     pub fn displayName(self: Filter) [:0]const u8 {
         return switch (self) {
             .original => "Original",
-            .default => "Cinder",
+            .default => "Default",
             .pixel => "Pixel",
             .crt => "CRT",
             .ps1 => "PS1",
@@ -42,6 +43,8 @@ pub const Effect = enum {
     depth_blur,
     bloom,
     vignette,
+    deep_shadows,
+    bright_highlights,
 
     pub fn displayName(self: Effect) [:0]const u8 {
         return effect_info.get(self).name;
@@ -68,17 +71,32 @@ const effect_info = std.EnumArray(Effect, Info).init(.{
     .depth_blur = .{ .name = "Depth Blur", .uniform = "fDepthBlur" },
     .bloom = .{ .name = "Bloom", .uniform = "fBloom" },
     .vignette = .{ .name = "Vignette", .uniform = "fVignette" },
+    .deep_shadows = .{ .name = "Deep Shadows", .uniform = "fDeepShadows" },
+    .bright_highlights = .{ .name = "Bright Highlights", .uniform = "fBrightHighlights" },
 });
 
 const Values = std.EnumArray(Effect, f32);
-const pixelate_240 = 0.35;
-const pixelate_144 = 0.45;
+const Stop = struct { strength: f32, lines: f32 };
+const pixel_stop = Stop{ .strength = 0.35, .lines = 240 };
+const game_boy_stop = Stop{ .strength = 0.45, .lines = 144 };
+const raster_stops = [_]Stop{ pixel_stop, game_boy_stop, .{ .strength = 1, .lines = 72 } };
 const tube = struct {
     fn coefficients(strength: f32) rl.Vector4 {
         const amount = strength * (1.5 - 0.5 * strength);
         return rl.Vector4.init(0.14 * amount, 0.18 * amount, 0.18, 1.24);
     }
+
+    // `Settings.curvePointer` is this mapping on the CPU.
+    const glsl =
+        \\vec2 tubeUV(vec2 uv, vec4 curve){
+        \\  vec2 p = 2.0*uv - 1.0;
+        \\  vec2 square = p*p;
+        \\  return 0.5 + 0.5*p*(1.0 + curve.xy*(square.yx + curve.z*square))/(1.0 + curve.w*curve.xy);
+        \\}
+        \\
+    ;
 };
+const film_fragment = render_target.afterVersion(@embedFile("retro.frag"), render_target.luma_glsl ++ tube.glsl);
 
 pub const Settings = struct {
     preset: Filter = .original,
@@ -95,6 +113,8 @@ pub const Settings = struct {
                 s.set(.depth_blur, 0.20);
                 s.set(.bloom, 0.50);
                 s.set(.vignette, 0.30);
+                s.set(.deep_shadows, 0.25);
+                s.set(.bright_highlights, 0.30);
                 s.set(.gameboy, 0.02);
                 s.set(.cga, 0.05);
                 s.set(.palette, 0.05);
@@ -104,7 +124,7 @@ pub const Settings = struct {
                 s.set(.curve, 0.05);
                 s.set(.edges, 0.10);
             },
-            .pixel => s.set(.pixelate, pixelate_240),
+            .pixel => s.set(.pixelate, pixel_stop.strength),
             .crt => {
                 s.set(.scanlines, 0.60);
                 s.set(.chroma, 0.45);
@@ -112,7 +132,7 @@ pub const Settings = struct {
                 s.set(.grain, 0.25);
             },
             .ps1 => {
-                s.set(.pixelate, pixelate_240);
+                s.set(.pixelate, pixel_stop.strength);
                 s.set(.dither, 0.55);
                 s.set(.posterize, 0.25);
             },
@@ -124,7 +144,7 @@ pub const Settings = struct {
             },
             .game_boy => {
                 s.set(.gameboy, 1);
-                s.set(.pixelate, pixelate_144);
+                s.set(.pixelate, game_boy_stop.strength);
                 s.set(.dither, 0.4);
             },
         }
@@ -188,64 +208,63 @@ const Size = struct {
     height: i32,
 
     fn window() Size {
-        return .{ .width = @max(1, rl.getScreenWidth()), .height = @max(1, rl.getScreenHeight()) };
+        const pixels = render_target.windowPixels();
+        return .{ .width = @intFromFloat(pixels.x), .height = @intFromFloat(pixels.y) };
     }
     fn aspect(s: Size) f32 {
         return @as(f32, @floatFromInt(s.width)) / @as(f32, @floatFromInt(s.height));
     }
     fn raster(s: Size, strength: f32) Size {
         if (strength == 0) return s;
-        const full: f32 = @floatFromInt(s.height);
-        // The PS1/Pixel and Game Boy presets land at 240 and 144 lines.
-        const lines = if (strength <= pixelate_240)
-            std.math.lerp(full, @min(full, 240), strength / pixelate_240)
-        else if (strength <= pixelate_144)
-            std.math.lerp(@as(f32, 240), 144, (strength - pixelate_240) / (pixelate_144 - pixelate_240))
-        else
-            std.math.lerp(@as(f32, 144), 72, (strength - pixelate_144) / (1 - pixelate_144));
+        var from = Stop{ .strength = 0, .lines = @floatFromInt(s.height) };
+        const lines = for (raster_stops) |to| {
+            if (strength <= to.strength) break std.math.lerp(from.lines, to.lines, (strength - from.strength) / (to.strength - from.strength));
+            from = to;
+        } else from.lines;
         const height: i32 = @min(s.height, @as(i32, @intFromFloat(@round(lines))));
         const width = @divTrunc(@as(i64, s.width) * height + @divTrunc(s.height, 2), s.height);
         return .{ .width = @intCast(@max(1, width)), .height = height };
     }
 };
 
+const FilmUniform = enum { resolution, time, lens, sceneDepth };
+
+const EffectUniform = blk: {
+    var fields: []const std.builtin.Type.EnumField = &.{};
+    for (std.enums.values(Effect)) |effect| if (effect_info.get(effect).uniform) |name| {
+        fields = fields ++ [_]std.builtin.Type.EnumField{.{ .name = name, .value = @intFromEnum(effect) }};
+    };
+    break :blk @Type(.{ .@"enum" = .{ .tag_type = @typeInfo(Effect).@"enum".tag_type, .fields = fields, .decls = &.{}, .is_exhaustive = true } });
+};
+
 const Film = struct {
     shader: rl.Shader,
-    locations: std.EnumArray(Effect, i32),
-    resolution: i32,
-    seconds: i32,
-    lens: i32,
-    depth: i32,
+    effects: render_target.Locations(EffectUniform),
+    uniforms: render_target.Locations(FilmUniform),
     applied: ?Values = null,
     size: Size = .{ .width = 0, .height = 0 },
 
     fn init() !Film {
-        const shader = try rl.loadShaderFromMemory(null, @embedFile("retro.frag"));
-        if (shader.id == rl.gl.rlGetShaderIdDefault()) return error.FilterShaderFailed;
-        var locations = std.EnumArray(Effect, i32).initFill(-1);
-        for (std.enums.values(Effect)) |effect| {
-            if (effect_info.get(effect).uniform) |name| locations.set(effect, rl.getShaderLocation(shader, name));
-        }
-        return .{ .shader = shader, .locations = locations, .resolution = rl.getShaderLocation(shader, "resolution"), .seconds = rl.getShaderLocation(shader, "time"),
-            .lens = rl.getShaderLocation(shader, "lens"), .depth = rl.getShaderLocation(shader, "sceneDepth") };
+        const shader = try render_target.loadShader(null, film_fragment, error.FilterShaderFailed);
+        errdefer rl.unloadShader(shader);
+        const effects = render_target.requireLocations(EffectUniform, shader) catch return error.FilterUniformMissing;
+        return .{ .shader = shader, .effects = effects, .uniforms = render_target.locations(FilmUniform, shader) };
     }
 
     fn bind(f: *Film, s: *const Settings, size: Size, seconds: f32) void {
         if (!std.meta.eql(f.size, size)) {
             const res = rl.Vector2.init(@floatFromInt(size.width), @floatFromInt(size.height));
-            rl.setShaderValue(f.shader, f.resolution, &res, .vec2);
+            rl.setShaderValue(f.shader, f.uniforms.get(.resolution), &res, .vec2);
             f.size = size;
         }
-        for (std.enums.values(Effect)) |effect| {
+        for (std.enums.values(EffectUniform)) |uniform| {
+            const effect: Effect = @enumFromInt(@intFromEnum(uniform));
             const strength = s.value(effect);
-            if (f.locations.get(effect) < 0 or (f.applied != null and f.applied.?.get(effect) == strength)) continue;
-            if (effect == .curve) {
-                const c = tube.coefficients(strength);
-                rl.setShaderValue(f.shader, f.locations.get(effect), &c, .vec4);
-            } else rl.setShaderValue(f.shader, f.locations.get(effect), &strength, .float);
+            if (f.applied != null and f.applied.?.get(effect) == strength) continue;
+            if (effect == .curve) f.effects.put(f.shader, uniform, tube.coefficients(strength)) else f.effects.put(f.shader, uniform, strength);
         }
         f.applied = s.values;
-        if (s.value(.vhs) > 0 or s.value(.grain) > 0) rl.setShaderValue(f.shader, f.seconds, &seconds, .float);
+        if (s.value(.vhs) > 0 or s.value(.grain) > 0) rl.setShaderValue(f.shader, f.uniforms.get(.time), &seconds, .float);
         rl.beginShaderMode(f.shader);
     }
 };
@@ -258,7 +277,7 @@ pub const Screen = struct {
     lens: rl.Vector4 = .{ .x = 0, .y = 1, .z = 1, .w = 0 },
 
     pub fn setFocus(s: *Screen, camera: rl.Camera3D, point: rl.Vector3) void {
-        const direction = rl.math.vector3Normalize(rl.math.vector3Subtract(camera.target, camera.position));
+        const direction = render_target.cameraForward(camera);
         const focus = rl.math.vector3DotProduct(rl.math.vector3Subtract(point, camera.position), direction);
         s.lens = rl.Vector4.init(@floatCast(rl.gl.rlGetCullDistanceNear()), @floatCast(rl.gl.rlGetCullDistanceFar()),
             focus, @floatFromInt(@intFromBool(camera.projection == .perspective)));
@@ -272,21 +291,13 @@ pub const Screen = struct {
     }
 
     fn prepareTarget(s: *Screen, size: Size, linear: bool) !void {
-        if (s.target) |target| {
-            if (target.texture.width == size.width and target.texture.height == size.height) {
-                if (linear != s.linear) {
-                    rl.setTextureFilter(target.texture, if (linear) .bilinear else .point);
-                    s.linear = linear;
-                }
-                return;
-            }
+        const fresh = try render_target.ensure(&s.target, size.width, size.height, true);
+        const texture = s.target.?.texture;
+        if (fresh) rl.setTextureWrap(texture, .clamp);
+        if (fresh or linear != s.linear) {
+            rl.setTextureFilter(texture, if (linear) .bilinear else .point);
+            s.linear = linear;
         }
-        const target = try @import("render_target.zig").depthTarget(size.width, size.height, true);
-        rl.setTextureFilter(target.texture, if (linear) .bilinear else .point);
-        rl.setTextureWrap(target.texture, .clamp);
-        if (s.target) |old| rl.unloadRenderTexture(old);
-        s.target = target;
-        s.linear = linear;
     }
 
     pub fn retainDirect(s: *Screen) !void {
@@ -298,11 +309,8 @@ pub const Screen = struct {
         };
         s.failed_direct_size = null;
         rl.gl.rlDrawRenderBatchActive();
-        rl.gl.rlBindFramebuffer(rl.gl.rl_draw_framebuffer, s.target.?.id);
         // Resolve after the menu so its edges retain the window's multisampling.
-        const color_buffer_bit = 0x4000;
-        rl.gl.rlBlitFramebuffer(0, 0, size.width, size.height, 0, 0, size.width, size.height, color_buffer_bit);
-        rl.gl.rlBindFramebuffer(rl.gl.rl_draw_framebuffer, 0);
+        render_target.blit(0, s.target.?.id, size.width, size.height, render_target.color_buffer_bit);
     }
 
     pub fn presentDirect(s: *Screen) void {
@@ -319,7 +327,7 @@ pub const Screen = struct {
         const texture = s.target.?.texture;
         const size = Size{ .width = texture.width, .height = texture.height };
         var projection = rl.gl.rlGetMatrixProjection();
-        projection.m0 *= size.aspect() / Size.window().aspect();
+        projection.m0 *= size.aspect() / render_target.windowAspect();
         rl.gl.rlSetMatrixProjection(projection);
     }
     pub fn present(s: *Screen, settings: *const Settings, seconds: f32) void {
@@ -332,8 +340,8 @@ pub const Screen = struct {
             const film = &s.film.?;
             film.bind(settings, .{ .width = texture.width, .height = texture.height }, seconds);
             if (settings.value(.depth_blur) > 0) {
-                rl.setShaderValue(film.shader, film.lens, &s.lens, .vec4);
-                rl.setShaderValueTexture(film.shader, film.depth, s.target.?.depth);
+                rl.setShaderValue(film.shader, film.uniforms.get(.lens), &s.lens, .vec4);
+                rl.setShaderValueTexture(film.shader, film.uniforms.get(.sceneDepth), s.target.?.depth);
             }
         }
         rl.drawTexturePro(texture, source, dest, rl.Vector2.init(0, 0), 0, .white);

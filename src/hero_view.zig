@@ -1,12 +1,15 @@
 const std = @import("std");
 const rl = @import("raylib");
 const hero = @import("hero.zig");
+const golem_model = @import("golem.zig");
 const sim = @import("game.zig");
 const wardrobe = @import("wardrobe.zig");
 const grove = @import("grove.zig");
 const arena = @import("arena.zig");
 const art = @import("art.zig");
+const paper = @import("paper.zig");
 const capture_image = @import("capture.zig");
+const render_target = @import("render_target.zig");
 const V = rl.Vector3.init;
 
 pub const Framing = struct { target_y: f32, height: f32, width: f32, pitch: f32 = 0.12 };
@@ -16,11 +19,13 @@ pub fn framing(model: wardrobe.Model) Framing {
         .hero => .{ .target_y = 0.99, .height = 2.64, .width = 3.12 },
         .slime => .{ .target_y = 0.32, .height = 1.3, .width = 1.9 },
         .pib => .{ .target_y = 0.78, .height = 1.95, .width = 2.7 },
+        .bird => .{ .target_y = 0.34, .height = 1.22, .width = 1.65 },
         .bloat => .{ .target_y = 1.26, .height = 2.1, .width = 2.3 },
+        .golem => .{ .target_y = 1.2 * golem_model.scale, .height = 2.8 * golem_model.scale, .width = 3.3 * golem_model.scale },
         .tree => .{ .target_y = 1.8, .height = 5.3, .width = 7.3 },
         .snag => .{ .target_y = 1.8, .height = 4.8, .width = 5.8 },
         .grass => .{ .target_y = 0.23, .height = 1.0, .width = 1.9, .pitch = 0.32 },
-        .ruins => .{ .target_y = arena.ruins[3].top / 2, .height = 4.8, .width = 8.8, .pitch = 0.27 },
+        .ruins => .{ .target_y = art.preview_ruins[0].top / 2, .height = 4.8, .width = 8.8, .pitch = 0.27 },
         .brazier => .{ .target_y = 0.32, .height = 1.28, .width = 1.8, .pitch = 0.32 },
         .floor => .{ .target_y = 0, .height = 4.9, .width = 7.4, .pitch = 0.84 },
     };
@@ -45,21 +50,24 @@ pub const Orbit = struct {
     }
 };
 
+const ClothUniform = enum { viewDir, lanternPos, keyLight };
+// The paper is unit 0; the viewer shows the models' own looks, never a map's cuts.
+const ClothSampler = enum(i32) { materialData = 1 };
+const no_cuts = wardrobe.Cuts{};
+
 const Material = struct {
     texture: rl.Texture2D,
     cloth: rl.Shader,
-    finishes: wardrobe.Uniforms,
-    light: i32,
-    eye: i32,
-    lantern: i32,
+    finishes: wardrobe.Finishes,
+    uniforms: render_target.Locations(ClothUniform),
 
     fn init() !Material {
         const texture = try hero.loadPaper();
         errdefer rl.unloadTexture(texture);
-        const fragment = "#version 330\n" ++ wardrobe.material_glsl ++ @embedFile("hero.frag");
-        const cloth = try rl.loadShaderFromMemory(@embedFile("hero.vert"), fragment);
-        if (cloth.id == rl.gl.rlGetShaderIdDefault()) return error.ModelShader;
-        return .{ .texture = texture, .cloth = cloth, .eye = rl.getShaderLocation(cloth, "viewDir"), .finishes = .init(cloth), .lantern = rl.getShaderLocation(cloth, "lanternPos"), .light = rl.getShaderLocation(cloth, "keyLight") };
+        const cloth = try render_target.loadShader(render_target.glsl(@embedFile("hero.vert")), render_target.glsl(wardrobe.material_glsl ++ @embedFile("hero.frag")), error.ModelShader);
+        errdefer rl.unloadShader(cloth);
+        (try render_target.requireLocations(ClothSampler, cloth)).put(cloth, .materialData, @intFromEnum(ClothSampler.materialData));
+        return .{ .texture = texture, .cloth = cloth, .finishes = try .require(cloth), .uniforms = render_target.locations(ClothUniform, cloth) };
     }
 };
 
@@ -97,18 +105,21 @@ pub const Clip = enum {
 const preview_origin = V(0, 0, 0);
 const preview_loop_ticks = 168;
 fn mannequin() sim.Game {
-    var g = sim.Game{ .pos = preview_origin, .face = V(0, 0, 1) };
-    g.clearFoes();
-    return g;
+    return .{ .pos = preview_origin, .face = V(0, 0, 1) };
 }
 
 pub const Viewer = struct {
     material: ?Material = null,
     plant: ?grove.Specimen = null,
+    ruin: ?paper.VertexArray = null,
+    figure: paper.Mesh = .{},
+    shell: paper.Mesh = .{},
+    static_foe: ?wardrobe.Model = null,
     game: sim.Game = mannequin(),
     clip: Clip = .idle,
     ticks: usize = 0,
     lag: f32 = 0,
+    golem_time: f32 = 0,
 
     pub fn reset(viewer: *Viewer, clip: Clip) void {
         viewer.clip = clip;
@@ -118,6 +129,10 @@ pub const Viewer = struct {
     }
 
     pub fn advance(viewer: *Viewer, clip: Clip, dt: f32) void {
+        arena.withPreviewFloor(advanceOnFloor, .{ viewer, clip, dt });
+    }
+
+    fn advanceOnFloor(viewer: *Viewer, clip: Clip, dt: f32) void {
         if (clip != viewer.clip) viewer.reset(clip);
         viewer.lag += dt;
         while (viewer.lag >= sim.tick) {
@@ -138,7 +153,8 @@ pub const Viewer = struct {
                 },
                 .guard => input.guard = true,
                 .block, .parry => {
-                    input.guard = phase >= (if (clip == .block) @as(usize, 8) else 34) and phase < 122;
+                    input.guard = clip == .block and phase >= 8 and phase < 122;
+                    input.parry = clip == .parry and phase == 34;
                     if (phase == 44) {
                         g.foes[0] = .spawn(.pib, V(0, 0, 1.30));
                         g.foes[0].face = V(0, 0, -1);
@@ -161,8 +177,12 @@ pub const Viewer = struct {
     }
 
     pub fn deinit(viewer: *Viewer) void {
+        viewer.figure.deinit();
+        viewer.shell.deinit();
         if (viewer.plant) |p| p.deinit();
-        if (viewer.material) |m| {
+        if (viewer.ruin) |ruin| ruin.deinit();
+        if (viewer.material) |*m| {
+            m.finishes.deinit();
             rl.unloadShader(m.cloth);
             rl.unloadTexture(m.texture);
         }
@@ -171,18 +191,19 @@ pub const Viewer = struct {
     pub fn draw(viewer: *Viewer, model: wardrobe.Model, orbit: Orbit, looks: wardrobe.Looks, shoot_detail: bool) !void {
         if (viewer.material == null) viewer.material = try Material.init();
         const m = &viewer.material.?;
-        const w = @max(1, rl.getScreenWidth());
-        const h = @max(1, rl.getScreenHeight());
-        const width: f32 = @floatFromInt(w);
-        const height: f32 = @floatFromInt(h);
-        var camera = orbit.camera(model, width / height);
+        const window = render_target.windowPixels();
+        const width = window.x;
+        const height = window.y;
+        var camera = orbit.camera(model, render_target.windowAspect());
+        const inspecting = shoot_detail and model == .tree;
         if (model.generator()) |kind| {
             if (viewer.plant == null or viewer.plant.?.kind != kind or !viewer.plant.?.recipes.matches(looks.generators, kind)) {
-                const next = try grove.Specimen.init(kind, looks.generators);
+                var next = try grove.Specimen.init(kind, looks.generators);
+                errdefer next.deinit();
+                try next.upload();
                 if (viewer.plant) |p| p.deinit();
                 viewer.plant = next;
             }
-            const inspecting = shoot_detail and model == .tree;
             if (inspecting or !looks.generators.matches(.{}, kind)) {
                 const plant = viewer.plant.?;
                 const bounds = if (inspecting) plant.shoot.? else plant.bounds;
@@ -192,6 +213,7 @@ pub const Viewer = struct {
                 camera.fovy = bounds.radius * @max(2.16, 3.8 * height / width);
             }
         }
+        if (model == .ruins and viewer.ruin == null) viewer.ruin = try art.previewRuin();
         if (model == .hero) switch (viewer.clip) {
             .slash, .heavy, .roll => camera.fovy *= 1.39,
             else => {},
@@ -202,40 +224,62 @@ pub const Viewer = struct {
         rl.beginMode3D(camera);
         rl.gl.rlDisableBackfaceCulling();
         const key = V(-0.58 * @cos(orbit.yaw) + 0.46 * @sin(orbit.yaw), 0.67, 0.58 * @sin(orbit.yaw) + 0.46 * @cos(orbit.yaw));
-        const view_dir = rl.math.vector3Normalize(rl.math.vector3Subtract(camera.position, camera.target));
-        rl.setShaderValue(m.cloth, m.eye, &view_dir, .vec3);
-        rl.setShaderValue(m.cloth, m.light, &key, .vec3);
-        m.finishes.apply(m.cloth, looks);
+        m.uniforms.put(m.cloth, .viewDir, rl.math.vector3Negate(render_target.cameraForward(camera)));
+        m.uniforms.put(m.cloth, .keyLight, key);
+        try m.finishes.apply(m.cloth, looks, &no_cuts);
         rl.beginShaderMode(m.cloth);
+        rl.gl.rlActiveTextureSlot(@intFromEnum(ClothSampler.materialData));
+        rl.gl.rlEnableTexture(m.finishes.texture.?.id);
+        rl.gl.rlActiveTextureSlot(0);
         if (model != .hero) {
-            const distant_lamp = V(0, -100, 0);
-            rl.setShaderValue(m.cloth, m.lantern, &distant_lamp, .vec3);
+            m.uniforms.put(m.cloth, .lanternPos, V(0, -100, 0));
         }
+        const facing = V(0, 0, 1);
         switch (model) {
             .hero => {
+                viewer.static_foe = null;
                 const actors = art.Actors.init(&viewer.game);
-                const lamp = actors.lantern();
-                rl.setShaderValue(m.cloth, m.lantern, &lamp, .vec3);
-                hero.draw(&actors.rig, m.texture.id, false);
+                m.uniforms.put(m.cloth, .lanternPos, actors.lantern());
+                try hero.build(&actors.rig, false, &viewer.figure);
+                viewer.drawFigure(m, false);
             },
-            .slime => art.previewSlime(m.texture.id),
-            .pib => art.previewPib(m.texture.id),
-            .bloat => @import("bloat.zig").preview(m.texture.id),
-            .tree, .snag, .grass => viewer.plant.?.draw(model == .tree and shoot_detail),
-            .ruins => art.previewRuin(),
-            .brazier => art.brazier(V(0, arena.braziers[0].y, 0)),
+            .bird => {
+                viewer.static_foe = null;
+                const mesh = viewer.figure.start();
+                const pose = @import("bird.zig").Pose{ .pos = preview_origin, .yaw = 0.8 };
+                pose.append(mesh);
+                try mesh.upload();
+                viewer.drawFigure(m, false);
+            },
+            .slime, .pib, .bloat, .golem => {
+                if (viewer.static_foe != model or model == .golem) {
+                    viewer.static_foe = null;
+                    const pose: art.FoePose = switch (model) {
+                        .slime => .{ .slime = .{ .pos = preview_origin, .face = facing } },
+                        .pib => .{ .pib = .{ .pos = preview_origin, .face = facing } },
+                        .bloat => .{ .bloat = .{ .pos = preview_origin, .face = facing } },
+                        .golem => .{ .golem = .{ .pos = preview_origin, .face = facing, .wave = viewer.golem_time * golem_model.wave_rate } },
+                        else => unreachable,
+                    };
+                    try pose.build(false, false, &viewer.figure, &viewer.shell);
+                    viewer.static_foe = model;
+                }
+                viewer.drawFigure(m, model == .slime or model == .bloat);
+            },
+            .tree, .snag, .grass => viewer.plant.?.draw(m.cloth, inspecting),
+            .ruins => viewer.ruin.?.drawRange(m.cloth, rl.gl.rlGetTextureIdDefault(), 0, viewer.ruin.?.count),
+            .brazier => art.brazier(V(0, arena.brazier_y, 0)),
             .floor => art.previewFloor(),
         }
         rl.endShaderMode();
-        if (model == .hero) {
-            rl.gl.rlDisableDepthMask();
-            art.previewSwoosh(&viewer.game, camera);
-            rl.gl.rlDrawRenderBatchActive();
-            rl.gl.rlEnableDepthMask();
-        }
+        if (model == .hero) paper.translucent(art.previewSwoosh, .{ &viewer.game, camera });
         rl.gl.rlEnableBackfaceCulling();
         rl.endMode3D();
+    }
 
+    fn drawFigure(viewer: *const Viewer, m: *const Material, membrane: bool) void {
+        viewer.figure.draw(m.cloth, m.texture.id);
+        if (membrane) paper.translucent(paper.Mesh.draw, .{ &viewer.shell, m.cloth, m.texture.id });
     }
 
     pub fn captureMotion(viewer: *Viewer, font: rl.Font, looks: wardrobe.Looks) !void {
@@ -260,8 +304,8 @@ pub const Viewer = struct {
                 seen.insert(study.clip);
             }
         }
-        const side = rl.getScreenHeight();
         const square = squareView();
+        const side: i32 = @intFromFloat(square.width);
         const tile = 288;
         const frames = 28;
         var film = capture_image.Sheet.init(studies.len * frames, studies.len, tile, tile);
@@ -278,10 +322,8 @@ pub const Viewer = struct {
                 defer rl.endDrawing();
                 try viewer.draw(.hero, .{ .yaw = study.yaw }, looks, false);
                 captionSquare(font, clip.name(), square, 30);
-                const screen = try capture_image.readScreen();
-                defer rl.unloadImage(screen);
-                if (frame == study.peak) poses.add(screen, square, col);
-                film.add(screen, square, frame * studies.len + col);
+                if (frame == study.peak) try poses.addScreen(square, col);
+                try film.addScreen(square, frame * studies.len + col);
             }
         }
         try poses.save("hero-actions.png");
@@ -298,8 +340,8 @@ pub const Viewer = struct {
             .{ "Above", .{ .yaw = 0, .pitch = half_pi } },
             .{ "Below", .{ .yaw = 0, .pitch = -half_pi } },
         };
-        const side = rl.getScreenHeight();
         const square = squareView();
+        const side: i32 = @intFromFloat(square.width);
         var sheet = capture_image.Sheet.init(views.len, 3, side, side);
         defer sheet.deinit();
         for (views, 0..) |sample, i| {
@@ -307,9 +349,7 @@ pub const Viewer = struct {
             defer rl.endDrawing();
             try viewer.draw(.hero, sample[1], looks, false);
             captionSquare(font, sample[0], square, 25);
-            const frame = try capture_image.readScreen();
-            defer rl.unloadImage(frame);
-            sheet.add(frame, square, i);
+            try sheet.addScreen(square, i);
         }
         try sheet.save("hero-turnaround.png");
     }
@@ -345,18 +385,30 @@ test "camera remains upright and points at the hero at either orbital pole" {
     for ([_]f32{ -5, 10 }) |tilt| {
         orbit.turn(1.23, tilt);
         const camera = orbit.camera(.hero, 1);
-        const direction = rl.math.vector3Normalize(rl.math.vector3Subtract(camera.target, camera.position));
+        const direction = render_target.cameraForward(camera);
         try std.testing.expectApproxEqAbs(@as(f32, 0), rl.math.vector3DotProduct(camera.up, direction), 0.00001);
         try std.testing.expectApproxEqAbs(@as(f32, 1), rl.math.vector3Length(camera.up), 0.00001);
     }
 }
 
 test "shield studies receive the same hit as a held or timed gameplay guard" {
+    const maps = @import("world.zig");
+    var fixture = try maps.loadBundled(maps.fixture_map);
+    defer fixture.deinit();
+    var raised = maps.World{};
+    defer raised.deinit();
+    @memset(&raised.terrain.levels, 1);
+    _ = try raised.add(.{ .kind = .pier, .x = 0, .z = 0.65, .shape = .{ .w = 0.5, .d = 0.4, .top = 2.0 } });
+    try arena.loadEditor(&raised);
+    defer arena.load(&fixture) catch unreachable;
+    const raised_ground = arena.groundMap();
     for ([_]Clip{ .block, .parry }) |clip| {
         var viewer = Viewer{};
         for (0..54) |_| viewer.advance(clip, sim.tick);
         try std.testing.expectEqual(if (clip == .block) sim.Feedback.block else sim.Feedback.parry, viewer.game.feedback);
-        try std.testing.expect(viewer.game.guard);
+        try std.testing.expectEqual(clip == .block, viewer.game.guard);
+        try std.testing.expectEqual(raised_ground, arena.groundMap());
+        try std.testing.expect(arena.blocks().len > 0);
     }
 }
 
@@ -366,7 +418,7 @@ test "running keeps the gaze within six degrees of horizontal" {
         viewer.advance(.run, sim.tick);
         const actors = art.Actors.init(&viewer.game);
         const r = actors.rig;
-        const pitch = actors.hero.body.tilt + std.math.atan2(r.bend_sin, r.bend_cos) + std.math.atan2(r.head_sin, r.head_cos);
+        const pitch = actors.hero.body.tilt + std.math.atan2(r.bend.s, r.bend.c) + std.math.atan2(r.head.s, r.head.c);
         try std.testing.expect(@abs(pitch) < std.math.degreesToRadians(@as(f32, 6)));
     }
     try std.testing.expect(viewer.game.motion.run() > 0.99);

@@ -26,27 +26,47 @@ const sim = @import("game.zig");
 const melee = @import("melee.zig");
 const motion = @import("hero_motion.zig");
 const Folds = motion.Folds;
+const hem_row = motion.fold_rows - 1;
 const Joint = struct { hip: V, knee: V, ankle: V, pitch: f32 };
 const toe_length: f32 = 0.27;
 const heel_length: f32 = 0.144;
 const sole_drop: f32 = 0.135;
 const hip_y: f32 = 0.84;
+const head_pivot_y: f32 = 1.25;
 const blade_half_width: f32 = 0.09;
+const blade_back: f32 = -0.087;
 const ridge_offset: f32 = 0.023;
 const ridge_height: f32 = 0.018;
 const bevel_fraction: f32 = 0.75;
+const bevel_outer: f32 = 0.088;
+const bevel_inner: f32 = -0.078;
+const bevel_ridge_offset: f32 = 0.021;
+const bevel_ridge_height: f32 = 0.016;
 
-fn sample(keys: [8]f32, phase: f32) f32 {
-    const u = @mod(phase, 1) * keys.len;
-    const index: usize = @intFromFloat(u);
-    return std.math.degreesToRadians(std.math.lerp(keys[index], keys[(index + 1) % keys.len], u - @floor(u)));
-}
+const Rotation = melee.Rotation;
 
-pub const Rig = struct {
+const Frame = struct {
     origin: V,
     x: V,
     y: V,
     z: V,
+
+    fn point(f: Frame, a: V) V {
+        return along(along(along(f.origin, f.x, a.x), f.y, a.y), f.z, a.z);
+    }
+};
+
+const bendPoint = paper.bendPoint;
+
+const RollFlip = struct {
+    const tuck_degrees: f32 = 85;
+    const spin_degrees: f32 = 158;
+    const land_degrees: f32 = 360 - tuck_degrees - spin_degrees;
+    const end: f32 = 0.80;
+};
+
+pub const Rig = struct {
+    frame: Frame,
     legs: [2]Joint,
     folds: Folds,
     grip: V,
@@ -56,54 +76,50 @@ pub const Rig = struct {
     edge: V,
     shield_yaw: f32,
     shield_pitch: f32,
-    lamp_x: V,
-    lamp_y: V,
-    lamp_z: V,
-    bend_sin: f32,
-    bend_cos: f32,
-    twist_sin: f32,
-    twist_cos: f32,
-    head_sin: f32,
-    head_cos: f32,
-    look_sin: f32,
-    look_cos: f32,
+    lamp: Frame,
+    bend: Rotation,
+    twist: Rotation,
+    head: Rotation,
+    look: Rotation,
     breath: f32,
 
     pub fn init(g: *const sim.Game, tilt: f32, bob: f32, stroke: melee.Stroke) Rig {
         const t = g.actionProgress();
-        const tuck = if (g.action == .roll) melee.ease(t, 0, 0.19) * (1 - melee.ease(t, 0.43, 0.86)) else 0;
+        const tuck = if (g.action == .roll) melee.window(t, 0, 0.19, 0.43, 0.86) else 0;
         const c = @cos(tilt);
         const s = @sin(tilt);
         const f = g.face;
         const m = &g.motion;
+        const climb = @import("arena.zig").Climb.pose(g.climb);
         const swing = m.armSwing();
         const run = m.run();
         const striking = g.action.strike() != null;
-        const guard = m.guard;
+        const parrying = g.action == .parry;
+        const parry = if (parrying) melee.window(t, 0, sim.parry_open, sim.parry_close, 1) else 0;
+        const guard = @max(m.guard, parry);
         const impact = m.reaction_age;
         const u = std.math.clamp(impact / motion.reaction_time, 0, 1);
         const w = std.math.clamp((u - 0.33) / 0.67, 0, 1);
         const recoil = melee.ease(u, 0, 0.33) * (1 - w) * (1 - w) * @cos(std.math.tau * 0.75 * w) * guard;
         const block = if (m.reaction == .block) recoil else 0;
-        const parry = if (m.reaction == .parry) recoil else 0;
-        const sweep = if (m.reaction == .parry) (2 * melee.ease(u, 0.17, 0.49) - melee.ease(u, 0, 0.17)) * (1 - melee.ease(u, 0.49, 1)) * guard else 0;
+        const sweep = if (parrying) (2 * melee.ease(t, sim.parry_open, sim.parry_close) - melee.ease(t, 0, sim.parry_open)) * parry else 0;
         const hurt = g.staggerArc();
         const fall = g.slump();
         const bend = if (striking) stroke.bend else 0.76 * tuck + std.math.lerp(0.052 * m.forward, 0.419, run) * m.moving + 0.07 * guard - 0.15 * block - 0.22 * hurt + 0.977 * fall;
-        const landing_roll = g.action == .roll and t >= 0.80;
-        const gait_blend: f32 = if (landing_roll) melee.ease(t, 0.80, 0.96) else if (g.action == .idle and g.state == .playing and !g.guard) 1 else 0;
+        const landing_roll = g.action == .roll and t >= RollFlip.end;
+        const gait_blend: f32 = if (landing_roll) melee.ease(t, RollFlip.end, sim.roll_exit_end) else if (g.action == .idle and g.state == .playing and !g.guard) 1 else 0;
         const upright_tilt = if (landing_roll) tilt - std.math.tau else tilt;
-        const lift = if (g.action == .heavy) melee.ease(t, 0.015, 0.29) * (1 - melee.ease(t, 0.42, 0.62)) else 0;
-        const slash = if (g.action == .swing) melee.ease(t, 0.03, 0.26) * (1 - melee.ease(t, 0.32, 0.55)) else 0;
+        const lift = if (g.action == .heavy) melee.window(t, 0.015, 0.29, 0.42, 0.62) else 0;
+        const slash = if (g.action == .swing) melee.window(t, 0.03, 0.26, 0.32, 0.55) else 0;
         const head_pitch = 0.45 * fall - 0.39 * lift - gait_blend * @max(0, upright_tilt + bend - 0.075);
         const look = 0.98 * lift - 0.22 * slash;
         const twist: f32 = switch (g.action) {
             .swing, .heavy => stroke.twist,
             .roll => -0.28 * tuck,
-            else => 0.061 * @sin(m.gait * std.math.tau) * m.moving + 0.33 * guard - 0.18 * block - 0.60 * sweep + 0.21 * fall,
+            else => 0.061 * @sin(m.gait * std.math.tau) * m.moving * (1 - 0.8 * @abs(m.lateral)) + 0.33 * guard - 0.18 * block - 0.60 * sweep + 0.21 * fall,
         };
-        const off_ready = v(-0.405, 0.855 + 0.16 * run + 0.13 * hurt, 0.155 - (0.08 + 0.15 * run) * swing);
-        const off_block = v(-0.115 - 0.14 * parry, 1.075 + 0.065 * block + 0.07 * parry, 0.405 - 0.12 * block + 0.075 * parry);
+        const off_ready = add(ready_hand, v(0, 0.16 * run + 0.13 * hurt, -(0.08 + 0.15 * run) * swing));
+        const off_block = v(-0.115 - 0.29 * sweep, 1.075 + 0.065 * block + 0.07 * parry, 0.405 - 0.12 * block + 0.075 * parry);
         const shield_hand = rl.math.vector3Lerp(off_ready, off_block, guard);
         const brace = if (striking) stroke.brace else guard * 0.50;
         const sx = @sin(m.lamp_side.value);
@@ -111,38 +127,43 @@ pub const Rig = struct {
         const sz = @sin(m.lamp_fore.value);
         const cz = @cos(m.lamp_fore.value);
         var r = Rig{
-            .origin = melee.worldPoint(g.pos, f, bob, melee.posePoint(v(0, 0, 0), tilt)),
-            .x = v(-f.z, 0, f.x),
-            .y = v(s * f.x, c, s * f.z),
-            .z = v(c * f.x, -s, c * f.z),
+            .frame = .{
+                .origin = melee.worldPoint(g.pos, f, bob, melee.posePoint(v(0, 0, 0), tilt)),
+                .x = v(-f.z, 0, f.x),
+                .y = v(s * f.x, c, s * f.z),
+                .z = v(c * f.x, -s, c * f.z),
+            },
             .legs = undefined,
             .folds = m.folds(),
             .edge = stroke.edgeDirection(),
-            .shield_yaw = std.math.lerp(@as(f32, -0.95), -0.17, guard) - 0.64 * sweep,
-            .shield_pitch = std.math.lerp(@as(f32, 0.08), 0.18, guard) + 0.27 * block - 0.62 * fall,
-            .lamp_x = v(cx, sx, 0),
-            .lamp_y = v(-sx * cz, cx * cz, -sz),
-            .lamp_z = v(-sx * sz, cx * sz, cz),
-            .bend_sin = @sin(bend),
-            .bend_cos = @cos(bend),
-            .twist_sin = @sin(twist),
-            .twist_cos = @cos(twist),
-            .head_sin = @sin(head_pitch),
-            .head_cos = @cos(head_pitch),
-            .look_sin = @sin(look),
-            .look_cos = @cos(look),
+            .shield_yaw = std.math.lerp(ready_shield_yaw, -0.17, guard) - 0.64 * sweep,
+            .shield_pitch = std.math.lerp(ready_shield_pitch, 0.18, guard) + 0.27 * block - 0.62 * fall,
+            .lamp = .{ .origin = undefined, .x = v(cx, sx, 0), .y = v(-sx * cz, cx * cz, -sz), .z = v(-sx * sz, cx * sz, cz) },
+            .bend = .of(bend),
+            .twist = .of(twist),
+            .head = .of(head_pitch),
+            .look = .of(look),
             .breath = 0.009 * m.breath * (1 - m.moving),
             .grip = stroke.grip(),
             .hand = add(shield_hand, v(-0.07 * brace + 0.08 * tuck, -0.055 * brace + 0.13 * tuck + 0.10 * fall, -0.09 * brace + 0.11 * tuck)),
             .axis = stroke.axis(),
             .reach = stroke.reach,
         };
+        r.lamp.origin = r.torso(hook);
+        if (climb.weight > 0) {
+            const carry = melee.blend(stroke, melee.heroPose(v(0.38, 0.91 - 0.035 * climb.beat, 0.19), 1.52, 0.92, 0), climb.weight);
+            r.grip = carry.grip();
+            r.axis = carry.axis();
+            r.edge = carry.edgeDirection();
+            r.hand = rl.math.vector3Lerp(r.hand, v(-0.25, 1.16 + 0.085 * climb.beat, 0.31), climb.weight);
+        }
         if (g.action == .roll) {
-            const bank = 0.46 * melee.ease(t, 0, 0.19) * (1 - melee.ease(t, 0.44, 0.79));
-            const old_y = r.y;
-            r.y = along(rl.math.vector3Scale(old_y, @cos(bank)), r.x, -@sin(bank));
-            r.x = along(rl.math.vector3Scale(r.x, @cos(bank)), old_y, @sin(bank));
-            r.origin = along(r.origin, difference(old_y, r.y), melee.pitch_pivot_y);
+            const bank = 0.46 * melee.window(t, 0, 0.19, 0.44, 0.79);
+            const body = &r.frame;
+            const old_y = body.y;
+            body.y = along(rl.math.vector3Scale(old_y, @cos(bank)), body.x, -@sin(bank));
+            body.x = along(rl.math.vector3Scale(body.x, @cos(bank)), old_y, @sin(bank));
+            body.origin = along(body.origin, difference(old_y, body.y), melee.pitch_pivot_y);
             r.hand = add(r.hand, v(-0.05 * tuck, 0.025 * tuck, 0.13 * tuck));
             r.shield_pitch -= 0.30 * tuck;
         }
@@ -150,7 +171,7 @@ pub const Rig = struct {
             var hand = r.hand;
             hand.y += 0.075 * lift + 0.045 * slash;
             hand.x -= 0.055 * lift;
-            if (g.action == .swing) hand.z -= 0.19 * melee.ease(t, melee.light_start, 0.51) * (1 - melee.ease(t, melee.light_recover, 1));
+            if (g.action == .swing) hand.z -= 0.19 * melee.window(t, melee.light_start, 0.51, melee.light_recover, 1);
             r.hand = r.chest(hand);
             r.shield_yaw += stroke.twist;
             r.shield_pitch -= 0.22 * lift + 0.16 * slash;
@@ -158,19 +179,16 @@ pub const Rig = struct {
         for (&r.legs, [_]f32{ -1, 1 }, 0..) |*leg, side, i| {
             const phase = m.gait + @as(f32, @floatFromInt(i)) * 0.5;
             const ph = if (m.forward >= 0) phase else -phase;
-            const hip_angle = std.math.lerp(sample(.{ 25, 13, 3, -5, -10, -3, 12, 22 }, ph), sample(.{ 42, 25, 8, -8, 5, 35, 60, 55 }, ph), run);
-            const knee_angle = std.math.lerp(sample(.{ 5, 18, 10, 4, 10, 38, 62, 30 }, ph), sample(.{ 26, 48, 40, 28, 62, 98, 80, 44 }, ph), run);
-            const foot_angle = std.math.lerp(sample(.{ -2, -6, 2, 9, 6, -14, -6, -1 }, ph), sample(.{ -3, 10, 22, 2, -18, -6, 0, -2 }, ph), run);
+            const angles = motion.stride(ph, run);
+            const hip_angle = angles.hip;
+            const knee_angle = angles.knee;
+            const foot_angle = angles.foot;
             const sagittal = m.moving * @abs(m.forward);
-            const q = @mod(phase, 1);
-            const stance = motion.Motion.stance;
-            const flight = @max(0, (q - stance) / (1 - stance));
-            const arc = @sin(std.math.pi * flight);
-            const sweep_x = if (q < stance) 1 - 2 * q / stance else -1 + 2 * melee.ease(flight, 0, 1) - 2 * (1 - stance) / stance * flight * (1 - flight) * (1 - flight);
-            const cross = sweep_x * motion.Motion.strafe_reach * m.lateral * m.moving;
-            const landing = if (q < stance) 0.122 * sweep_x else 0;
-            const passing = if (side * m.lateral < 0) 0.663 * arc + landing else -0.175 * arc;
-            const flex = sagittal * hip_angle + passing * @abs(m.lateral) * m.moving + tuck * (1.15 - side * 0.49) + brace * (0.18 - side * 0.20) + (1.134 - side * 0.087) * fall;
+            const side_wave = @sin(phase * std.math.tau);
+            const side_swing = @max(0, @cos(phase * std.math.tau));
+            const cross = 0.095 * side_wave * m.lateral * m.moving;
+            const side_lift = 0.021 * side_swing * side_swing * @abs(m.lateral) * m.moving;
+            const flex = sagittal * hip_angle + tuck * (1.15 - side * 0.49) + brace * (0.18 - side * 0.20) + (1.134 - side * 0.087) * fall;
             const shin = flex - (sagittal * knee_angle + (1.57 + side * 0.15) * tuck + brace * 0.24 + (1.833 - side * 0.087) * fall);
             const hip = v(side * 0.14, hip_y, 0);
             const thigh = motion.Motion.thigh_length;
@@ -183,34 +201,57 @@ pub const Rig = struct {
                 const pitch = leg.pitch - tilt;
                 const sole = sole_drop * @cos(pitch) + @max(heel_length * @sin(pitch), -toe_length * @sin(pitch));
                 const walk_height = @max(sole, r.point(ankle).y - g.pos.y);
-                const goal = g.pos.y + std.math.lerp(sole + arc * 0.052 * @abs(m.lateral) * m.moving, walk_height, sagittal);
+                const goal = g.pos.y + std.math.lerp(sole + side_lift, walk_height, sagittal);
                 const plant = if (landing_roll) gait_blend else 1;
                 const dy = (goal - r.point(ankle).y) * plant;
                 leg.ankle.y += dy * c;
                 leg.ankle.z -= dy * s;
+                leg.ankle = rl.math.vector3Lerp(leg.ankle, v(side * 0.15, sole_drop + 0.12 + side * 0.085 * climb.beat, 0.12), climb.weight);
                 const line = difference(leg.ankle, hip);
                 const aim = rl.math.vector3Normalize(line);
                 const span = @min(rl.math.vector3Length(line), motion.Motion.leg_length);
-                const along_leg = (span * span + thigh * thigh - shin_length * shin_length) / (2 * span);
                 const pole = rl.math.vector3Normalize(along(v(0, 0, 1), aim, -aim.z));
-                leg.knee = along(along(hip, aim, along_leg), pole, @sqrt(@max(0, thigh * thigh - along_leg * along_leg)));
+                leg.knee = bendPoint(hip, aim, span, thigh, shin_length, pole);
                 leg.ankle = along(hip, aim, span);
             }
         }
         return r;
     }
 
+    const ready_hand = v(-0.405, 0.855, 0.155);
+    const ready_shield_yaw: f32 = -0.95;
+    const ready_shield_pitch: f32 = 0.08;
+
+    // The hero standing still with the sword at carry: where its texture is laid out.
+    fn resting(r: Rig) Rig {
+        var rest = r;
+        for (&rest.legs, [_]f32{ -1, 1 }) |*leg, side| {
+            const hip = v(side * 0.14, hip_y, 0);
+            const knee = add(hip, v(side * 0.015, -motion.Motion.thigh_length, 0));
+            leg.* = .{ .hip = hip, .knee = knee, .ankle = add(knee, v(side * 0.023, -motion.Motion.shin_length, side * 0.033)), .pitch = 0 };
+        }
+        rest.folds = @splat(@splat(v(0, 0, 0)));
+        rest.grip = melee.carry.grip();
+        rest.axis = melee.carry.axis();
+        rest.edge = melee.carry.edgeDirection();
+        rest.reach = melee.carry.reach;
+        rest.hand = ready_hand;
+        rest.shield_yaw = ready_shield_yaw;
+        rest.shield_pitch = ready_shield_pitch;
+        rest.bend = .{};
+        rest.twist = .{};
+        rest.breath = 0;
+        return rest;
+    }
+
     fn headLocal(r: *const Rig, a: V) V {
-        const h = a.y - 1.25;
-        const x = a.x * r.look_cos + a.z * r.look_sin;
-        const z = a.z * r.look_cos - a.x * r.look_sin;
-        return v(x, 1.25 + h * r.head_cos - z * r.head_sin, h * r.head_sin + z * r.head_cos);
+        return r.head.pitchAbout(r.look.yaw(a), head_pivot_y);
     }
 
     fn chest(r: *const Rig, a: V) V {
-        const h = a.y - melee.chest_pivot.y;
-        const z = h * r.bend_sin + a.z * r.bend_cos;
-        return v(a.x * r.twist_cos + z * r.twist_sin, melee.chest_pivot.y + h * r.bend_cos - a.z * r.bend_sin + r.breath, z * r.twist_cos - a.x * r.twist_sin);
+        var p = r.twist.yaw(r.bend.pitchAbout(a, melee.chest_pivot.y));
+        p.y += r.breath;
+        return p;
     }
 
     fn torso(r: *const Rig, a: V) V {
@@ -219,15 +260,12 @@ pub const Rig = struct {
 
     const hook = v(0.244, 0.946, 0.222);
     const lamp_drop: f32 = 0.172;
-    fn lampLocal(r: *const Rig, a: V) V {
-        return along(along(along(r.torso(hook), r.lamp_x, a.x), r.lamp_y, a.y), r.lamp_z, a.z);
-    }
     pub fn lampCenter(r: *const Rig) V {
-        return r.point(r.lampLocal(v(0, -lamp_drop, 0)));
+        return r.point(r.lamp.point(v(0, -lamp_drop, 0)));
     }
 
     pub fn point(r: *const Rig, a: V) V {
-        return along(along(along(r.origin, r.x, a.x), r.y, a.y), r.z, a.z);
+        return r.frame.point(a);
     }
 
     pub fn bladePoint(r: *const Rig, fraction: f32) V {
@@ -237,39 +275,30 @@ pub const Rig = struct {
 };
 
 pub fn rollPitch(t: f32) f32 {
-    return std.math.degreesToRadians(85 * (1 - std.math.pow(f32, 1 - @min(1, t / 0.32), 2)) + 158 * melee.ease(t, 0.06, 0.48) + 117 * melee.ease(t, 0.37, 0.80));
+    return std.math.degreesToRadians(RollFlip.tuck_degrees * (1 - std.math.pow(f32, 1 - @min(1, t / 0.32), 2)) + RollFlip.spin_degrees * melee.ease(t, 0.06, 0.48) + RollFlip.land_degrees * melee.ease(t, 0.37, RollFlip.end));
 }
 
-const Paper = struct {
+const Map = struct {
     rig: *const Rig,
-    flash: bool,
-    sink: paper.Sink = .immediate,
     upper: bool = false,
     on_head: bool = false,
     on_lamp: bool = false,
-    band: u8 = 0,
 
-    const painted = paper.painted;
-    const banded = paper.banded;
+    pub const rod_sides = 6;
 
-    pub fn vertex(p: Paper, a: V) void {
-        const t = if (p.band == wardrobe.steel_band) blk: {
-            const local = difference(a, p.rig.grip);
-            break :blk rl.Vector2.init(wardrobe.bandOffset(wardrobe.steel_band) + rl.math.vector3DotProduct(local, p.rig.edge), rl.math.vector3DotProduct(local, p.rig.axis));
-        } else paper.uv(p.band, a);
-        const local = if (p.on_head) p.rig.headLocal(a) else a;
-        p.sink.vertex(t, p.rig.point(if (p.on_lamp) p.rig.lampLocal(a) else if (p.upper) p.rig.torso(local) else a));
+    pub fn point(m: Map, a: V) V {
+        const local = if (m.on_head) m.rig.headLocal(a) else a;
+        return m.rig.point(if (m.on_lamp) m.rig.lamp.point(a) else if (m.upper) m.rig.torso(local) else a);
     }
 
-    pub const tri = paper.tri;
-    const quad = paper.quad;
-    const join = paper.join;
-    const fan = paper.fan;
-
-    fn rod(p: Paper, a: V, b: V, radius: f32, color: u24) void {
-        paper.rod(p, 6, a, b, radius, radius, color);
+    pub fn uv(m: Map, band: u8, a: V) rl.Vector2 {
+        if (band != wardrobe.steel_band) return paper.uv(band, a);
+        const local = difference(a, m.rig.grip);
+        return .init(wardrobe.bandOffset(wardrobe.steel_band) + rl.math.vector3DotProduct(local, m.rig.edge), rl.math.vector3DotProduct(local, m.rig.axis));
     }
 };
+
+const Paper = paper.Figure(Map);
 
 // Edge 2–3 runs across the front of the brim on the shield-hand side.
 fn brimWithNotch(edge: [8]V, tip: V) [11]V {
@@ -371,22 +400,22 @@ fn clothes(body: Paper) void {
         const side = @sin(angle);
         const depth = @cos(angle);
         neck[i] = v(0.168 * side, 1.27, 0.135 * depth);
-        a.* = v(0.33 * side, 1.14, 0.20 * depth);
-        const loose = p.rig.folds[1][if (side < 0) @as(usize, 0) else 3];
-        b.* = along(v(0.337 * side, y, 0.211 * depth + 0.052 * @max(0, depth)), loose, (1.14 - y) * 0.16);
+        a.* = v(0.33 * side, melee.shoulder_y, 0.20 * depth);
+        const loose = p.map.rig.folds[hem_row][if (side < 0) @as(usize, 0) else motion.fold_columns - 1];
+        b.* = along(v(0.337 * side, y, 0.211 * depth + 0.052 * @max(0, depth)), loose, (melee.shoulder_y - y) * 0.16);
     }
     p = body.painted(.coat);
     p.join(&skirt, &upper, plum);
     p.join(&upper, &neck, plum);
     p = body.painted(.cape);
     const seam = [_]V{ v(-0.315, 1.13, -0.104), v(-0.147, 1.245, -0.189), v(0.06, 1.255, -0.19), v(0.302, 1.15, -0.105) };
-    var fold = [_]V{ v(-0.346, 0.83, -0.216), v(-0.134, 0.85, -0.281), v(0.073, 0.87, -0.295), v(0.322, 0.78, -0.239) };
-    var hem = [_]V{ v(-0.358, 0.53, -0.262), v(-0.153, 0.631, -0.323), v(0.101, 0.408, -0.348), v(0.394, 0.245, -0.34) };
-    for (&fold, &hem, 0..) |*a, *b, i| {
-        a.* = add(a.*, p.rig.folds[0][i]);
-        b.* = add(b.*, p.rig.folds[1][i]);
+    var fold = [motion.fold_columns]V{ v(-0.346, 0.83, -0.216), v(-0.134, 0.85, -0.281), v(0.073, 0.87, -0.295), v(0.322, 0.78, -0.239) };
+    var hem = [motion.fold_columns]V{ v(-0.358, 0.53, -0.262), v(-0.153, 0.631, -0.323), v(0.101, 0.408, -0.348), v(0.394, 0.245, -0.34) };
+    for (&fold, &hem, p.map.rig.folds[0], p.map.rig.folds[hem_row]) |*a, *b, top, bottom| {
+        a.* = add(a.*, top);
+        b.* = add(b.*, bottom);
     }
-    for (0..3) |i| {
+    for (0..motion.fold_columns - 1) |i| {
         const col = if (i == 0) @as(u24, 0x81926a) else moss;
         p.quad(seam[i], seam[i + 1], fold[i + 1], fold[i], col);
         if (i == 2) {
@@ -414,7 +443,7 @@ fn bootRim(leg: Joint, height: f32) [5]V {
 }
 
 fn boots(p: Paper) void {
-    for ([_]f32{ -1, 1 }, p.rig.legs) |s, leg| {
+    for ([_]f32{ -1, 1 }, p.map.rig.legs) |s, leg| {
         const sole = bootRim(leg, -sole_drop);
         const upper = bootRim(leg, -0.080);
         const foot = rl.math.vector3Lerp(sole[1], rl.math.vector3Lerp(sole[3], sole[4], 0.5), 0.5);
@@ -445,17 +474,14 @@ const Arm = struct {
         const aim = rl.math.vector3Scale(line, 1 / distance);
         const pole = v(0.58 * side, -0.80, -0.68);
         const out = rl.math.vector3Normalize(along(pole, aim, -rl.math.vector3DotProduct(pole, aim)));
-        const upper = melee.upper_arm_length;
-        const lower = melee.forearm_length;
-        const projected = (distance * distance + upper * upper - lower * lower) / (2 * distance);
-        const elbow = along(along(shoulder, aim, projected), out, @sqrt(@max(0, upper * upper - projected * projected)));
+        const elbow = bendPoint(shoulder, aim, distance, melee.upper_arm_length, melee.forearm_length, out);
         return .{ .shoulder = shoulder, .elbow = elbow, .wrist = wrist, .hinge = rl.math.vector3Normalize(rl.math.vector3CrossProduct(aim, out)) };
     }
 };
 
 fn armAndGlove(p: Paper, hand: V, axis: V, side: f32) void {
     const sleeve = p.painted(.coat);
-    const arm = Arm.solve(p.rig.torso(melee.shoulderSocket(side)), hand, axis, side);
+    const arm = Arm.solve(p.map.rig.torso(melee.shoulderSocket(side)), hand, axis, side);
     const upper = rl.math.vector3Normalize(difference(arm.elbow, arm.shoulder));
     const lower = rl.math.vector3Normalize(difference(arm.wrist, arm.elbow));
     const bend = rl.math.vector3Normalize(add(upper, lower));
@@ -512,35 +538,35 @@ fn buckler(p: Paper, hand: V, frame: Shield) void {
     p.fan(along(center, n, 0.056), &boss, 0x897155);
     for ([_]f32{ -1, 1 }) |sign| {
         const end = along(hand, frame.handle, 0.118 * sign);
-        p.rod(end, along(end, n, 0.096), 0.019, 0x62513f);
+        p.rod(end, along(end, n, 0.096), 0.019, 0.019, 0x62513f);
     }
-    p.rod(along(hand, frame.handle, -0.121), along(hand, frame.handle, 0.121), 0.028, 0x594533);
+    p.rod(along(hand, frame.handle, -0.121), along(hand, frame.handle, 0.121), 0.028, 0.028, 0x594533);
 }
 
 fn blade(p: Paper) void {
-    const hand = p.rig.grip;
-    const axis = p.rig.axis;
-    const across = p.rig.edge;
+    const hand = p.map.rig.grip;
+    const axis = p.map.rig.axis;
+    const across = p.map.rig.edge;
     const normal = rl.math.vector3CrossProduct(across, axis);
-    const base = p.rig.bladePoint(0);
-    const bevel = p.rig.bladePoint(bevel_fraction);
-    const tip = p.rig.bladePoint(1);
-    const left = along(base, across, -0.087);
+    const base = p.map.rig.bladePoint(0);
+    const bevel = p.map.rig.bladePoint(bevel_fraction);
+    const tip = p.map.rig.bladePoint(1);
+    const left = along(base, across, blade_back);
     const right = along(base, across, blade_half_width);
-    const outer = along(bevel, across, 0.088);
-    const inner = along(bevel, across, -0.078);
+    const outer = along(bevel, across, bevel_outer);
+    const inner = along(bevel, across, bevel_inner);
     const steel = p.banded(wardrobe.steel_band);
     for ([_]f32{ -1, 1 }) |side| {
         const ridge = along(along(base, across, ridge_offset), normal, side * ridge_height);
-        const ridge_end = along(along(bevel, across, 0.021), normal, side * 0.016);
+        const ridge_end = along(along(bevel, across, bevel_ridge_offset), normal, side * bevel_ridge_height);
         steel.quad(left, ridge, ridge_end, inner, 0xf0e9d6);
         steel.quad(ridge, right, outer, ridge_end, 0x91b3ac);
         steel.tri(inner, ridge_end, tip, 0xe8e8d6);
         steel.tri(ridge_end, outer, tip, 0x819e95);
     }
     const pommel = along(hand, axis, -0.112);
-    p.rod(pommel, base, 0.033, 0x624b39);
-    p.rod(along(pommel, axis, -0.018), along(pommel, axis, 0.014), 0.044, 0x88725c);
+    p.rod(pommel, base, 0.033, 0.033, 0x624b39);
+    p.rod(along(pommel, axis, -0.018), along(pommel, axis, 0.014), 0.044, 0.044, 0x88725c);
     const lip = [_]V{ along(along(base, across, -0.155), axis, -0.038), along(base, across, -0.152), along(base, across, 0.148), along(along(base, across, 0.154), axis, -0.044) };
     var front = lip;
     var back = lip;
@@ -555,13 +581,13 @@ fn blade(p: Paper) void {
 
 fn beltLantern(body: Paper) void {
     var tab = body;
-    tab.upper = true;
+    tab.map.upper = true;
     const pin = Rig.hook;
     const tangent = v(0.021, 0, -0.013);
     const anchor = add(pin, v(-0.031, 0.048, -0.067));
     tab.quad(along(anchor, tangent, -1), along(anchor, tangent, 1), along(pin, tangent, 1), along(pin, tangent, -1), 0x614338);
     var p = body;
-    p.on_lamp = true;
+    p.map.on_lamp = true;
     p.flash = false;
     const metal: u24 = 0x4f443c;
     const brass: u24 = 0x8c704c;
@@ -613,29 +639,30 @@ pub fn loadPaper() !rl.Texture2D {
     return texture;
 }
 
-pub fn draw(rig: *const Rig, texture: u32, flash: bool) void {
-    paper.begin(texture);
-    defer paper.end();
-    emit(.{ .rig = rig, .flash = flash });
+fn dress(rig: *const Rig, flash: bool, mesh: *paper.Mesh) void {
+    emit(.{ .map = .{ .rig = rig }, .flash = flash, .mesh = mesh.start() });
+    const rest = rig.resting();
+    emit(.{ .map = .{ .rig = &rest }, .flash = flash, .mesh = paper.restLayout() });
+    paper.drape(mesh);
 }
 
 pub fn build(rig: *const Rig, flash: bool, mesh: *paper.Mesh) !void {
-    emit(.{ .rig = rig, .flash = flash, .sink = mesh.start() });
+    dress(rig, flash, mesh);
     try mesh.upload();
 }
 
 fn emit(p: Paper) void {
-    const rig = p.rig;
+    const rig = p.map.rig;
     const grip = rig.grip;
     const hand = rig.hand;
     boots(p);
     var upper = p;
-    upper.upper = true;
+    upper.map.upper = true;
     clothes(upper);
     const shield = Shield.init(rig);
     armAndGlove(p, grip, rig.axis, 1);
     armAndGlove(p, hand, shield.handle, -1);
-    upper.on_head = true;
+    upper.map.on_head = true;
     head(upper);
     hat(upper.painted(.hat), lavender);
     beltLantern(p);
@@ -643,8 +670,24 @@ fn emit(p: Paper) void {
     blade(p);
 }
 
+test "texture rides with the hero's legs, arms, cape and sword instead of sliding over them" {
+    const art = @import("art.zig");
+    var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
+    g.clearFoes();
+    var still = paper.Mesh{};
+    defer still.deinit();
+    var moving = paper.Mesh{};
+    defer moving.deinit();
+    dress(&art.Actors.init(&g).rig, false, &still);
+    for (0..40) |_| g.update(.{ .move = v(1, 0, 0.4), .aim = v(0, 0, 1) });
+    g.update(.{ .attack = true, .aim = v(0, 0, 1) });
+    for (0..12) |_| g.update(.{ .move = v(1, 0, 0.4) });
+    dress(&art.Actors.init(&g).rig, false, &moving);
+    try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
+}
+
 test "hip lantern stays suspended at fixed length as the hero moves and guards" {
-    var g = sim.Game{};
+    var g = sim.Game.fresh();
     for (0..36) |_| g.update(.{ .guard = true, .move = v(1, 0, 0) });
     const r = Rig.init(&g, 0.19, 0.03, .{ .yaw = 0.4, .pitch = 0.6, .reach = 1 });
     const pin = r.point(r.torso(Rig.hook));
@@ -654,10 +697,34 @@ test "hip lantern stays suspended at fixed length as the hero moves and guards" 
     try std.testing.expectEqual(r.lampCenter(), same.lampCenter());
 }
 
+test "sidesteps stay low and uncrossed at a measured cadence in either direction" {
+    for ([_]f32{ -1, 1 }) |dir| for ([_]bool{ false, true }) |guard| {
+        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
+        const speed = if (guard) motion.guard_speed else motion.walk_speed;
+        const delta = v(dir * speed * sim.tick, 0, 0);
+        var cycles: f32 = 0;
+        for (0..240) |i| {
+            const before = g.motion.gait;
+            g.motion.step(delta, g.face, g.face, true, guard, 0, @as(f32, @floatFromInt(i)) * sim.tick, sim.tick);
+            if (i < 120) continue;
+            cycles += @mod(g.motion.gait - before, 1);
+            const r = @import("art.zig").Actors.init(&g).rig;
+            try std.testing.expect(r.legs[1].ankle.x - r.legs[0].ankle.x > 0.14);
+            for (r.legs) |leg| {
+                try std.testing.expect(@abs(leg.ankle.z) < 0.10);
+                var clearance = std.math.inf(f32);
+                for (bootRim(leg, -sole_drop)) |p| clearance = @min(clearance, r.point(p).y - g.pos.y);
+                try std.testing.expect(clearance >= -0.003 and clearance <= 0.024);
+            }
+        }
+        try std.testing.expectApproxEqAbs(if (guard) @as(f32, 0.93) else 1.2, cycles, 0.015);
+    };
+}
+
 test "directional gait keeps both leg segments rigid and the carried sword above ground" {
     const art = @import("art.zig");
     for ([_]V{ v(0, 0, 0.46), v(0, 0, 1), v(0, 0, -1), v(1, 0, 0), v(-0.7, 0, 0.7) }) |move| {
-        var g = sim.Game{ .pos = sim.zero, .face = v(0, 0, 1) };
+        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
         g.clearFoes();
         for (0..120) |_| {
             g.update(.{ .move = move, .aim = v(0, 0, 1) });
@@ -674,7 +741,7 @@ test "directional gait keeps both leg segments rigid and the carried sword above
 test "arms keep their bone lengths and the blade clears the floor and buckler during combat" {
     const art = @import("art.zig");
     for ([_]sim.Action{ .idle, .swing, .heavy, .roll }) |action| {
-        var g = sim.Game{ .pos = sim.zero, .face = v(0, 0, 1), .action = action, .duration = 1 };
+        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1), .action = action, .duration = 1 });
         for (0..101) |i| {
             const t = @as(f32, @floatFromInt(i)) / 100;
             g.timer = 1 - t;
@@ -693,7 +760,7 @@ test "arms keep their bone lengths and the blade clears the floor and buckler du
                 const fraction = @as(f32, @floatFromInt(j)) / 24;
                 const spine = rig.bladePoint(fraction);
                 for ([_]f32{ -1, 0, 1 }) |edge| {
-                    const p = along(spine, rig.edge, edge * blade_half_width * @min(1, 4 * (1 - fraction)));
+                    const p = along(spine, rig.edge, edge * blade_half_width * @min(1, (1 - fraction) / (1 - bevel_fraction)));
                     if (rig.point(p).y < 0) {
                         std.debug.print("floor contact {s} t={d:.2} height={d:.3}\n", .{ @tagName(action), t, rig.point(p).y });
                         return error.SwordTouchesFloor;
@@ -714,7 +781,7 @@ test "arms keep their bone lengths and the blade clears the floor and buckler du
 test "both toes point forward through walk and run" {
     const art = @import("art.zig");
     for ([_]bool{ false, true }) |running| {
-        var g = sim.Game{ .face = v(1, 0, 0) };
+        var g = sim.Game.with(.{ .face = v(1, 0, 0) });
         for (0..180) |_| {
             g.update(.{ .move = v(1, 0, 0), .run = running });
             const r = art.Actors.init(&g).rig;
@@ -742,10 +809,14 @@ test "the heavy swing clears the hat through the lift and follow-through" {
             const bevel = r.bladePoint(bevel_fraction);
             const tip = r.bladePoint(1);
             const normal = rl.math.vector3CrossProduct(r.edge, r.axis);
-            const w = blade_half_width;
-            for ([_]f32{ -w, -w / 2, ridge_offset, ridge_offset, w / 2, w }, [_]f32{ 0, 0, -ridge_height, ridge_height, 0, 0 }) |offset, ridge| {
+            for (
+                [_]f32{ blade_back, blade_back / 2, ridge_offset, ridge_offset, blade_half_width / 2, blade_half_width },
+                [_]f32{ 0, 0, -ridge_height, ridge_height, 0, 0 },
+                [_]f32{ bevel_inner, bevel_inner / 2, bevel_ridge_offset, bevel_ridge_offset, bevel_outer / 2, bevel_outer },
+                [_]f32{ 0, 0, -bevel_ridge_height, bevel_ridge_height, 0, 0 },
+            ) |offset, ridge, bevel_offset, bevel_ridge| {
                 const root = along(along(base, r.edge, offset), normal, ridge);
-                const mid = along(along(bevel, r.edge, offset * 0.96), normal, ridge * 0.9);
+                const mid = along(along(bevel, r.edge, bevel_offset), normal, bevel_ridge);
                 for ([_]V{ root, mid }, [_]V{ mid, tip }) |from, to| {
                     const ray = rl.Ray{ .position = from, .direction = rl.math.vector3Normalize(difference(to, from)) };
                     const hit = rl.getRayCollisionTriangle(ray, va, vb, vc);
@@ -759,7 +830,7 @@ test "the heavy swing clears the hat through the lift and follow-through" {
         const fan = paper.fan;
         const join = paper.join;
     };
-    var g = sim.Game{ .action = .heavy, .duration = 1 };
+    var g = sim.Game.with(.{ .action = .heavy, .duration = 1 });
     for (0..201) |i| {
         g.timer = 1 - @as(f32, @floatFromInt(i)) / 200;
         const r = @import("art.zig").Actors.init(&g).rig;
@@ -772,7 +843,7 @@ test "the heavy swing clears the hat through the lift and follow-through" {
     }
 }
 
-test "the hat clears the court during a roll out of a guarded strafe" {
+test "the hat clears the ground during a roll out of a guarded strafe" {
     const FloorProbe = struct {
         rig: *const Rig,
         min_y: f32 = std.math.inf(f32),
@@ -789,7 +860,7 @@ test "the hat clears the court during a roll out of a guarded strafe" {
         const fan = paper.fan;
         const join = paper.join;
     };
-    var g = sim.Game{ .pos = sim.zero, .face = v(0, 0, 1) };
+    var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
     g.clearFoes();
     for (0..68) |_| g.update(.{ .guard = true, .move = v(1, 0, 0), .aim = v(0, 0, 1) });
     g.update(.{ .roll = true, .move = v(1, 0, 0) });

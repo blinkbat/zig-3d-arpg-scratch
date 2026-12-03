@@ -1,6 +1,6 @@
 .{
-    .name = .cinder_court,
-    .fingerprint = 0x7a890f9c3fff6d85,
+    .name = .wanderer,
+    .fingerprint = 0x4d368beb38101c0f,
     .version = "0.1.0",
     .minimum_zig_version = "0.14.1",
     .dependencies = .{
@@ -9,5 +9,5 @@
             .hash = "raylib_zig-5.6.0-dev-KE8REPE1BQChb1aqFIBZFfA6gyqq8mpQQ3it3g5xSGuJ",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "worlds", "README.md" },
 }

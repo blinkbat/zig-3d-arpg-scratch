@@ -1,3 +1,4 @@
 *.cmd text eol=crlf
 *.sh text eol=lf
 src/assets/looks.json text eol=lf
+worlds/*.world text eol=lf

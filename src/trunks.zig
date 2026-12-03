@@ -7,24 +7,82 @@ const v = V.init;
 const vec = rl.math;
 const Random = std.Random;
 const tau: f32 = std.math.tau;
+const toByte = @import("arena.zig").toByte;
+const between = @import("arena.zig").between;
+
+// A tilt of `angle` radians toward the compass bearing `toward`, about a foot on the floor.
+pub const Lean = struct {
+    angle: f32 = 0,
+    toward: f32 = 0,
+
+    pub fn degrees(angle: f32, toward: f32) Lean {
+        return .{ .angle = std.math.degreesToRadians(angle), .toward = std.math.degreesToRadians(toward) };
+    }
+
+    // `d` is relative to the foot.
+    pub fn apply(l: Lean, d: V) V {
+        if (l.angle == 0) return d;
+        const ux = @sin(l.toward);
+        const uz = @cos(l.toward);
+        const along = d.x * ux + d.z * uz;
+        const cl = @cos(l.angle);
+        const sl = @sin(l.angle);
+        const shift = along * cl + d.y * sl - along;
+        return v(d.x + shift * ux, -along * sl + d.y * cl, d.z + shift * uz);
+    }
+
+    pub fn about(l: Lean, foot_x: f32, foot_z: f32, p: V) V {
+        const d = l.apply(v(p.x - foot_x, p.y - masonry.floor_y, p.z - foot_z));
+        return v(foot_x + d.x, masonry.floor_y + d.y, foot_z + d.z);
+    }
+};
 
 pub const Tree = struct {
     x: f32,
     z: f32,
-    radius: f32,
     scale: f32,
     seed: u64,
     snag: bool,
+    turn: masonry.Turn = .{},
+    lean: Lean = .{},
+    // Raises the grown tree; `grow` stays on the floor and callers shift by it.
+    lift: f32 = 0,
+    style: ?gen.Style = null,
+
+    pub fn radius(t: Tree) f32 {
+        return (if (t.snag) @as(f32, 0.275) else 0.205) * t.scale;
+    }
 
     pub fn footRadius(t: Tree) f32 {
-        return t.radius * (if (t.snag) @as(f32, 1.45) else 1.3);
+        return t.radius() * (if (t.snag) @as(f32, 1.45) else 1.3);
+    }
+
+    pub fn upright(t: Tree) bool {
+        return std.meta.eql(t.turn, masonry.Turn{}) and t.lean.angle == 0;
+    }
+
+    // A turn about the trunk axis, then the lean.
+    pub fn pose(t: Tree, p: V) V {
+        const o = t.turn.apply(p.x - t.x, p.z - t.z);
+        return t.lean.about(t.x, t.z, v(t.x + o.x, p.y, t.z + o.y));
+    }
+
+    pub fn unpose(t: Tree, p: V) V {
+        const q = (Lean{ .angle = -t.lean.angle, .toward = t.lean.toward }).about(t.x, t.z, p);
+        const o = t.turn.undo(q.x - t.x, q.z - t.z);
+        return v(t.x + o.x, q.y, t.z + o.y);
     }
 };
 
 pub const corner: f32 = std.math.sqrt2 - 1;
 pub const apothem_ratio: f32 = @cos(@as(f32, std.math.pi) / rim.len);
 pub const rim = [_]V{ v(1, 0, corner), v(corner, 0, 1), v(-corner, 0, 1), v(-1, 0, corner), v(-1, 0, -corner), v(-corner, 0, -1), v(corner, 0, -1), v(1, 0, -corner) };
-pub const normals = [_]V{ v(1, 0, 0), v(0, 0, 1), v(1.0 / std.math.sqrt2, 0, 1.0 / std.math.sqrt2), v(-1.0 / std.math.sqrt2, 0, 1.0 / std.math.sqrt2) };
+pub const diagonal: f32 = 1.0 / std.math.sqrt2;
+pub const normals = [_]V{ v(1, 0, 0), v(0, 0, 1), v(diagonal, 0, diagonal), v(-diagonal, 0, diagonal) };
+
+pub fn gauge(dx: f32, dz: f32) f32 {
+    return @max(@abs(dx), @abs(dz), (@abs(dx) + @abs(dz)) / std.math.sqrt2);
+}
 
 const max_nodes = 8;
 const Node = struct { p: V, r: f32 };
@@ -46,16 +104,17 @@ pub const Limb = struct {
     }
 };
 
-fn between(r: Random, lo: f32, hi: f32) f32 {
-    return lo + r.float(f32) * (hi - lo);
-}
+// The golden-ratio increment that decorrelates derived seeds.
+pub const seed_mix: u64 = 0x9e3779b97f4a7c15;
 
-fn heading(azimuth: f32, elevation: f32) V {
+pub fn heading(azimuth: f32, elevation: f32) V {
     return v(@cos(elevation) * @cos(azimuth), @sin(elevation), @cos(elevation) * @sin(azimuth));
 }
 
 pub const Growth = struct {
     trunk: Limb,
+    // `trunk` before yaw and lean; branches grow from it and are posed with the rest of the crown.
+    upright: Limb,
     prng: Random.DefaultPrng,
     sample: [2]u8,
     leaf_sample: [2]u8,
@@ -63,29 +122,68 @@ pub const Growth = struct {
     bearing: f32,
 };
 
-pub fn grow(t: Tree, recipes: gen.Recipes) Growth {
+pub fn grow(t: Tree, shared: gen.Recipes) Growth {
+    const recipes = shared.with(t.style);
     const variation = if (t.snag) recipes.snag.seed_variation else recipes.tree.seed_variation;
-    const seed = t.seed ^ (@as(u64, variation) *% 0x9e3779b97f4a7c15);
+    const seed = t.seed ^ (@as(u64, variation) *% seed_mix);
     var prng = Random.DefaultPrng.init(seed);
     const r = prng.random();
-    const sample = [2]u8{ @intFromFloat(@round(255 * r.float(f32))), @truncate(seed >> 8) };
-    const leaves: [2]u8 = if (t.snag) .{ 128, 128 } else .{ @intFromFloat(@round(255 * r.float(f32))), r.int(u8) };
+    const sample = [2]u8{ toByte(r.float(f32)), @truncate(seed >> 8) };
+    const leaves: [2]u8 = if (t.snag) @import("wardrobe.zig").neutral_sample else .{ toByte(r.float(f32)), r.int(u8) };
     var bearing: f32 = 0;
     var limb = if (t.snag) snag(t, r, recipes.snag) else leafy(t, r, recipes.tree, &bearing);
-    // The basal flare contains the entire bole at walking height. Bending resumes above it.
-    // Its horizontal octagon is consequently the exact standing-body projection for every recipe.
+    pin(t, &limb);
+    var posed = limb;
+    if (!t.upright()) {
+        for (posed.nodes[0..posed.len]) |*node| node.p = t.pose(node.p);
+        pin(t, &posed);
+        for (limb.nodes[0..limb.len], posed.nodes[0..posed.len]) |*node, at| node.p = t.unpose(at.p);
+    }
+    return .{ .trunk = posed, .upright = limb, .prng = prng, .seed = seed, .sample = sample, .leaf_sample = leaves, .bearing = bearing };
+}
+
+// The basal flare contains the entire bole at walking height. Bending and leaning resume above it.
+// Its horizontal octagon is consequently the exact standing-body projection for every recipe.
+fn pin(t: Tree, limb: *Limb) void {
     limb.nodes[0].p = v(t.x, masonry.floor_y, t.z);
     limb.nodes[0].r = t.footRadius();
     for (limb.nodes[1..limb.len], limb.nodes[0 .. limb.len - 1]) |*node, prior| {
         if (prior.p.y >= masonry.body_height) break;
         const dx = node.p.x - t.x;
         const dz = node.p.z - t.z;
-        const reach = @max(@abs(dx), @abs(dz), (@abs(dx) + @abs(dz)) / std.math.sqrt2);
+        const reach = gauge(dx, dz);
         const factor = @min(1, (t.footRadius() - node.r) / @max(0.00001, reach));
         node.p.x = t.x + dx * factor;
         node.p.z = t.z + dz * factor;
     }
-    return .{ .trunk = limb, .prng = prng, .seed = seed, .sample = sample, .leaf_sample = leaves, .bearing = bearing };
+}
+
+test "a tree leaning 4 degrees keeps its trunk foot at its site and tips its crown toward the lean" {
+    const upright = Tree{ .x = 3, .z = -2, .scale = 1, .seed = 77, .snag = false };
+    var leaning = upright;
+    leaning.lean = .degrees(4, 90);
+    const before = grow(upright, .{}).trunk;
+    const after = grow(leaning, .{}).trunk;
+    try std.testing.expectEqual(v(3, masonry.floor_y, -2), after.nodes[0].p);
+    for (after.nodes[1..after.len], after.nodes[0 .. after.len - 1]) |node, prior| {
+        if (prior.p.y >= masonry.body_height) break;
+        const reach = gauge(node.p.x - leaning.x, node.p.z - leaning.z);
+        try std.testing.expect(reach <= leaning.footRadius() - node.r + 0.0001);
+    }
+    const tip_height = before.tip().y - masonry.floor_y;
+    const shift = after.tip().x - before.tip().x;
+    try std.testing.expectApproxEqAbs(tip_height * @sin(leaning.lean.angle), shift, 0.05);
+}
+
+test "a leaning, turned tree's crown roots pose onto its pinned trunk" {
+    for ([_]bool{ false, true }) |is_snag| {
+        var t = Tree{ .x = 3, .z = -2, .scale = 1.2, .seed = 41, .snag = is_snag, .turn = .of(30) };
+        t.lean = .degrees(25, 120);
+        const g = grow(t, .{});
+        for (g.trunk.nodes[0..g.trunk.len], g.upright.nodes[0..g.upright.len]) |node, root| {
+            try std.testing.expect(vec.vector3Distance(node.p, t.pose(root.p)) < 1e-4);
+        }
+    }
 }
 
 const Stem = struct {
@@ -106,14 +204,14 @@ const Stem = struct {
         var tilt = tilt_start;
         trunk.add(base, t.footRadius());
         var p = vec.vector3Add(base, v(0, stem.rise * t.scale, 0));
-        trunk.add(p, t.radius);
+        trunk.add(p, t.radius());
         const segments: f32 = @floatFromInt(stem.segments);
         for (2..stem.segments + 1) |i| {
             azimuth += between(r, -stem.swing, stem.swing);
             tilt = std.math.clamp(tilt + between(r, stem.tilt_low, stem.tilt_high) + stem.tilt_drift, stem.tilt_min, stem.tilt_max);
             p = vec.vector3Add(p, vec.vector3Scale(heading(azimuth, std.math.pi / 2.0 - tilt), length / segments));
             const k = @as(f32, @floatFromInt(i)) / segments;
-            trunk.add(p, t.radius * std.math.lerp(stem.taper_start, stem.taper_end, k));
+            trunk.add(p, t.radius() * std.math.lerp(stem.taper_start, stem.taper_end, k));
         }
         return azimuth;
     }

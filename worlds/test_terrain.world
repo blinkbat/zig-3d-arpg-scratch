@@ -1,0 +1,99 @@
+version: 2
+name: test_terrain
+floor: 30 30
+start: 0 -1 0
+ground: 44 0*52 -1*24 0*52
+ground: 45 0*52 -1*24 0*52
+ground: 46 0*52 -1*24 0*52
+ground: 47 0*52 -1*24 0*52
+ground: 48 0*52 -1*24 0*52
+ground: 49 0*52 -1*24 0*52
+ground: 50 0*52 -1*24 0*52
+ground: 51 0*52 -1*24 0*52
+ground: 52 0*52 -1*24 0*52
+ground: 53 0*52 -1*24 0*52
+ground: 54 0*52 -1*24 0*52
+ground: 55 0*52 -1*24 0*52
+ground: 59 0*38 1*10 0*80
+ground: 60 0*38 1*10 0*80
+ground: 61 0*38 1*10 0*80
+ground: 62 0*38 1*10 0*80
+ground: 63 0*38 1*10 0*80
+ground: 64 0*38 1*10 0*80
+ground: 68 1*128
+ground: 69 1*128
+ground: 70 1*128
+ground: 71 1*128
+ground: 72 1*128
+ground: 73 1*128
+ground: 74 1*128
+ground: 75 1*128
+ground: 76 1*128
+ground: 77 1*128
+ground: 78 1*128
+ground: 79 1*128
+ground: 80 1*128
+ground: 81 1*128
+ground: 82 1*128
+ground: 83 1*128
+ground: 84 1*128
+ground: 85 1*128
+ground: 86 1*128
+ground: 87 1*128
+ground: 88 1*128
+ground: 89 1*128
+ground: 90 1*128
+ground: 91 1*128
+ground: 92 1*128
+ground: 93 1*128
+ground: 94 1*128
+ground: 95 1*128
+ground: 96 1*128
+ground: 97 1*128
+ground: 98 1*128
+ground: 99 1*128
+ground: 100 1*128
+ground: 101 1*128
+ground: 102 1*128
+ground: 103 1*128
+ground: 104 1*128
+ground: 105 1*128
+ground: 106 1*128
+ground: 107 1*128
+ground: 108 1*128
+ground: 109 1*128
+ground: 110 1*128
+ground: 111 1*128
+ground: 112 1*128
+ground: 113 1*128
+ground: 114 1*128
+ground: 115 1*128
+ground: 116 1*128
+ground: 117 1*128
+ground: 118 1*128
+ground: 119 1*128
+ground: 120 1*128
+ground: 121 1*128
+ground: 122 1*128
+ground: 123 1*128
+ground: 124 1*128
+ground: 125 1*128
+ground: 126 1*128
+ground: 127 1*128
+water: 44 _*52 0*24 _*52
+water: 45 _*52 0*24 _*52
+water: 46 _*52 0*24 _*52
+water: 47 _*52 0*24 _*52
+water: 48 _*52 0*24 _*52
+water: 49 _*52 0*24 _*52
+water: 50 _*52 0*24 _*52
+water: 51 _*52 0*24 _*52
+water: 52 _*52 0*24 _*52
+water: 53 _*52 0*24 _*52
+water: 54 _*52 0*24 _*52
+water: 55 _*52 0*24 _*52
+at: ramp 6 2 90 w=1.5 d=1
+at: ladder 0.25 1.75 0
+at: tree -8 6 0 1 seed=7
+at: brazier -3 5 0 1 seed=3
+at: arch 9 6 0 1 w=1.7 d=0.46 top=3.1 seed=4

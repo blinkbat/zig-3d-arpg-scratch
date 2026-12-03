@@ -12,6 +12,19 @@ pub fn readScreen() !rl.Image {
     return rl.loadImageFromScreen();
 }
 
+// `scene.draw()` over black, with backface culling off, read back from `target`.
+pub fn renderTarget(target: rl.RenderTexture2D, camera: rl.Camera3D, scene: anytype) !rl.Image {
+    rl.beginTextureMode(target);
+    rl.clearBackground(.black);
+    rl.beginMode3D(camera);
+    rl.gl.rlDisableBackfaceCulling();
+    scene.draw();
+    rl.gl.rlEnableBackfaceCulling();
+    rl.endMode3D();
+    rl.endTextureMode();
+    return rl.loadImageFromTexture(target.texture);
+}
+
 pub fn saveImage(image: rl.Image, comptime name: []const u8) !void {
     if (!rl.exportImage(image, dir ++ "/" ++ name)) return error.CaptureFailed;
 }
@@ -44,14 +57,13 @@ pub const Sheet = struct {
         rl.unloadImage(s.image);
     }
 
-    pub fn add(s: *Sheet, frame: rl.Image, source: rl.Rectangle, index: usize) void {
+    pub fn addScreen(s: *Sheet, source: ?rl.Rectangle, index: usize) !void {
+        const frame = try readScreen();
+        defer rl.unloadImage(frame);
+        const from = source orelse rl.Rectangle.init(0, 0, @floatFromInt(frame.width), @floatFromInt(frame.height));
         const x = @as(f32, @floatFromInt(index % s.columns)) * s.cell.x;
         const y = @as(f32, @floatFromInt(index / s.columns)) * s.cell.y;
-        rl.imageDraw(&s.image, frame, source, rl.Rectangle.init(x, y, s.cell.x, s.cell.y), .white);
-    }
-
-    pub fn addWhole(s: *Sheet, frame: rl.Image, index: usize) void {
-        s.add(frame, rl.Rectangle.init(0, 0, @floatFromInt(frame.width), @floatFromInt(frame.height)), index);
+        rl.imageDraw(&s.image, frame, from, rl.Rectangle.init(x, y, s.cell.x, s.cell.y), .white);
     }
 
     pub fn save(s: Sheet, comptime name: []const u8) !void {
