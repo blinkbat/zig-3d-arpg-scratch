@@ -46,6 +46,7 @@ fn bundledWorlds(b: *std.Build) *std.Build.Module {
     const files = b.addWriteFiles();
     var names = std.ArrayList([]const u8).init(b.allocator);
     map_files.appendNames(b.build_root.handle, b.allocator, &names, std.math.maxInt(usize)) catch |err| std.debug.panic("Reading {s}: {s}", .{ map_files.dir_name, @errorName(err) });
+    for (names.items) |name| if (name.len > map_files.max_name) std.debug.panic("{s}: map names are at most {d} bytes", .{ name, map_files.max_name });
     map_files.sortNames(names.items);
     var source = std.ArrayList(u8).init(b.allocator);
     source.appendSlice("const Map = struct { name: []const u8, text: []const u8 };\n") catch @panic("OOM");

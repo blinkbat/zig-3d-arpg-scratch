@@ -60,6 +60,8 @@ fn vary(comptime T: type, bounds: [2]T, seed: u32) T {
 }
 
 const gust_rate: f32 = 0.35;
+// The 32-bit golden-ratio step that decorrelates successive seeds.
+const seed_step: u32 = 0x9e3779b9;
 const spell_ramp: f32 = 6;
 
 pub const Weather = struct {
@@ -84,7 +86,7 @@ pub const Weather = struct {
         w.age += dt;
         while (w.age >= w.duration) {
             w.age -= w.duration;
-            w.seed +%= 0x9e3779b9;
+            w.seed +%= seed_step;
             const roll = unit(w.seed);
             w.phase = switch (w.phase) {
                 .light => if (roll < 0.43) .moderate else .clearing,
@@ -100,8 +102,7 @@ pub const Weather = struct {
     }
 
     fn envelope(w: Weather) f32 {
-        const t = std.math.clamp(@min(w.age, w.duration - w.age) / spell_ramp, 0, 1);
-        return t * t * (3 - 2 * t);
+        return arena.ease(@min(w.age, w.duration - w.age), 0, spell_ramp);
     }
 
     pub fn rain(w: Weather) f32 {
@@ -122,22 +123,22 @@ fn tint(r: u8, g: u8, b: u8, alpha: f32) rl.Color {
 
 const ripple_depth: f32 = 0.6;
 
-fn shower(w: Weather, eye: V, fog: *const vision.Vision) void {
-    const ground = arena.groundMap();
+fn shower(w: Weather, eye: V, fog: *const vision.Vision, area: *arena.Arena) void {
+    const ground = area.groundMap();
     const col: i32 = @intFromFloat(@floor(eye.x / 2));
     const row: i32 = @intFromFloat(@floor(eye.z / 2));
     const s = w.rainfall();
     const strength = w.rain();
     const lull = s.gust * (0.5 + 0.5 * @sin(w.age * gust_rate + std.math.tau * unit(w.seed +% 31)));
     const density = s.density * (1 - lull);
-    const hx = arena.halfX();
-    const hz = arena.halfZ();
+    const hx = area.halfX();
+    const hz = area.halfZ();
     for (0..15) |j| for (0..15) |i| {
         const cx = col + @as(i32, @intCast(i)) - 7;
         const cz = row + @as(i32, @intCast(j)) - 7;
         const tile = w.seed +% (@as(u32, @bitCast(cx)) *% 73856093) +% (@as(u32, @bitCast(cz)) *% 19349663);
         const clock = w.age * s.fall + unit(tile);
-        const event = tile +% (@as(u32, @intFromFloat(clock)) *% 0x9e3779b9);
+        const event = tile +% (@as(u32, @intFromFloat(clock)) *% seed_step);
         if (unit(event +% 3) > density) continue;
         const x = 2 * (@as(f32, @floatFromInt(cx)) + unit(event +% 5));
         const z = 2 * (@as(f32, @floatFromInt(cz)) + unit(event +% 9));
@@ -197,7 +198,7 @@ fn beamVertex(p: V, alpha: f32) void {
     gl.rlVertex3f(p.x, p.y, p.z);
 }
 
-fn beams(w: Weather, sun: V, day: f32) void {
+fn beams(w: Weather, sun: V, day: f32, area: *arena.Arena) void {
     const b = vary(Beams, beam_bounds, w.seed);
     const alpha = b.brightness * day * w.envelope();
     if (alpha < 1) return;
@@ -208,7 +209,7 @@ fn beams(w: Weather, sun: V, day: f32) void {
         const n = w.seed +% @as(u32, @intCast(i)) *% 23;
         const x = w.anchor.x + (unit(n) - 0.5) * b.spread + b.drift * w.age;
         const z = w.anchor.z + (unit(n +% 1) - 0.5) * 9;
-        const foot = v(x, arena.floor_y + arena.groundMap().top(x, z), z);
+        const foot = v(x, arena.floor_y + area.groundMap().top(x, z), z);
         const width = 0.32 + 0.55 * unit(n +% 7);
         const levels = [_]f32{ 0, 1.2, 8 };
         for (0..2) |band| for (0..2) |half| {
@@ -248,10 +249,10 @@ pub fn flyover(w: Weather) [flyover_slots]?BirdPose {
     return poses;
 }
 
-pub fn draw(w: Weather, pos: V, fog: *const vision.Vision, sun: V, elevation: f32) void {
+pub fn draw(w: Weather, pos: V, fog: *const vision.Vision, sun: V, elevation: f32, area: *arena.Arena) void {
     switch (w.phase) {
-        .light, .moderate => shower(w, pos, fog),
-        .clearing => beams(w, sun, std.math.clamp(elevation * 3, 0, 1)),
+        .light, .moderate => shower(w, pos, fog, area),
+        .clearing => beams(w, sun, std.math.clamp(elevation * 3, 0, 1), area),
         else => {},
     }
 }
@@ -281,7 +282,7 @@ fn expectSpread(comptime T: type, bounds: [2]T) !void {
         var least = hi;
         var most = lo;
         for (0..64) |seed| {
-            const value = @field(vary(T, bounds, @as(u32, @intCast(seed)) *% 0x9e3779b9), field.name);
+            const value = @field(vary(T, bounds, @as(u32, @intCast(seed)) *% seed_step), field.name);
             try std.testing.expect(value >= @min(lo, hi) and value <= @max(lo, hi));
             least = @min(least, value);
             most = @max(most, value);

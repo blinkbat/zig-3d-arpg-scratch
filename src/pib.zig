@@ -20,7 +20,7 @@ const brow_ink = 0x2e2022;
 const eye = 0x140e0f;
 const blade = 0xbfc2bc;
 const edge_glint = 0xe4e4dc;
-const tell_glow = 0xffa153;
+const tell_glow = paper.tell_glow;
 const wrap_dark = 0x2b2423;
 const wrap_light = 0x6b5b4e;
 const hip_y: f32 = 0.28;
@@ -28,6 +28,7 @@ const blade_length: f32 = 0.62;
 const collar_offset: f32 = 0.1;
 const pommel_offset: f32 = -0.13;
 const pommel_cap: f32 = 0.025;
+const grip_wraps = 5;
 const column_sides = 10;
 const leg_sides = 6;
 const crown = v(0, 1.28, 0.03);
@@ -45,6 +46,7 @@ pub const Pose = struct {
     lunge: f32 = 0,
     drop: f32 = 0,
     fall: f32 = 0,
+    shiver: f32 = 0,
     fitting: @import("wardrobe.zig").Fitting = .{},
 
     pub fn bounds(p: Pose) paper.Bounds {
@@ -56,7 +58,7 @@ pub const Pose = struct {
 
     fn lean(p: Pose) Lean {
         const stride = @sin(p.stride) * (1 - p.climb.weight);
-        return .{ .tilt = .of(p.tilt), .sway = .of(0.08 * stride), .lift = 0.025 * @abs(stride) - p.drop, .fall = .of(1.48 * p.fall) };
+        return .{ .tilt = .of(p.tilt), .sway = .of(0.08 * stride + p.shiver), .lift = 0.025 * @abs(stride) - p.drop, .fall = .of(1.48 * p.fall) };
     }
 
     fn point(p: Pose, a: V, grounded: bool, lean_pose: Lean) V {
@@ -220,9 +222,10 @@ fn arms(p: Paper, glint: bool) void {
 
     const pommel = along(g, axis, pommel_offset);
     ink.rod(along(pommel, axis, -pommel_cap), pommel, 0.03, 0.03, wrap_dark);
-    for (0..5) |k| {
-        const from = along(pommel, axis, 0.046 * @as(f32, @floatFromInt(k)));
-        ink.rod(from, along(from, axis, 0.046), 0.024, 0.024, if (k % 2 == 0) wrap_dark else wrap_light);
+    const wrap = (collar_offset - pommel_offset) / grip_wraps;
+    for (0..grip_wraps) |k| {
+        const from = along(pommel, axis, wrap * @as(f32, @floatFromInt(k)));
+        ink.rod(from, along(from, axis, wrap), 0.024, 0.024, if (k % 2 == 0) wrap_dark else wrap_light);
     }
     const collar = along(g, axis, collar_offset);
     ink.rod(along(collar, axis, -0.02), collar, 0.042, 0.042, wrap_dark);

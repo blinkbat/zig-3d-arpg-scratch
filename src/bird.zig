@@ -4,6 +4,7 @@ const paper = @import("paper.zig");
 const world = @import("world.zig");
 const arena = @import("arena.zig");
 const wardrobe = @import("wardrobe.zig");
+const melee = @import("melee.zig");
 const V = rl.Vector3;
 const v = V.init;
 const plumage = @import("wardrobe.zig").Part.plumage.pigment();
@@ -30,7 +31,7 @@ pub const Bird = struct {
         return .{ .pos = v(p.x, arena.floor_y + p.lift, p.z), .yaw = std.math.degreesToRadians(p.yaw), .scale = p.scale, .phase = phase, .shade = brightness(random.random().float(f32)), .fitting = fitting };
     }
 
-    pub fn update(b: *Bird, player: V, dt: f32) void {
+    pub fn update(b: *Bird, player: V, dt: f32, area: *arena.Arena) void {
         if (b.flight == null) {
             const delta = b.pos.subtract(player);
             if (delta.lengthSqr() > 3.2 * 3.2) return;
@@ -49,7 +50,7 @@ pub const Bird = struct {
         const x = b.pos.x + @sin(b.departure_yaw) * stride;
         const z = b.pos.z + @cos(b.departure_yaw) * stride;
         b.pos.y += (2.2 + 1.4 * @exp(-2 * t)) * dt;
-        if (b.pos.y >= arena.floorAt(x, z)) {
+        if (b.pos.y >= area.floorAt(x, z)) {
             b.pos.x = x;
             b.pos.z = z;
         }
@@ -69,6 +70,8 @@ pub const Bird = struct {
 };
 
 test "a placed bird shifts and pecks, then climbs away once startled" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var bird = Bird.spawn(.{ .kind = .bird, .x = 1, .z = 1, .yaw = 90, .seed = 17 }, .{});
     const perch = bird.pos;
     const perched_shade = bird.pose(0).?.shade;
@@ -76,19 +79,19 @@ test "a placed bird shifts and pecks, then climbs away once startled" {
     var pecks: f32 = 0;
     var shifts: f32 = 0;
     for (0..900) |i| {
-        bird.update(v(-8, 0, 1), 1.0 / 120.0);
+        bird.update(v(-8, 0, 1), 1.0 / 120.0, area);
         const pose = bird.pose(@as(f32, @floatFromInt(i)) / 120).?;
         pecks = @max(pecks, pose.peck);
         shifts = @max(shifts, @abs(pose.shift));
     }
     try std.testing.expect(pecks > 0.85 and shifts > 0.85);
     try std.testing.expectEqual(perch, bird.pos);
-    bird.update(v(2, 0, 1), 1.0 / 120.0);
-    for (0..120) |_| bird.update(v(-8, 0, 1), 1.0 / 120.0);
+    bird.update(v(2, 0, 1), 1.0 / 120.0, area);
+    for (0..120) |_| bird.update(v(-8, 0, 1), 1.0 / 120.0, area);
     try std.testing.expect(bird.pos.x < perch.x - 2 and bird.pos.y > perch.y + 2);
     try std.testing.expectEqual(@as(f32, 1), bird.pose(1).?.spread);
     try std.testing.expectEqual(perched_shade, bird.pose(1).?.shade);
-    for (0..600) |_| bird.update(v(-8, 0, 1), 1.0 / 120.0);
+    for (0..600) |_| bird.update(v(-8, 0, 1), 1.0 / 120.0, area);
     try std.testing.expect(bird.pose(6) == null);
 }
 
@@ -105,12 +108,11 @@ pub const Pose = struct {
 
     const Map = struct {
         pose: Pose,
-        sin: f32,
-        cos: f32,
+        turn: melee.Rotation,
         pub const rod_sides = 4;
 
         pub fn point(m: Map, p: V) V {
-            return m.pose.pos.add(v(m.cos * p.x + m.sin * p.z, p.y, m.cos * p.z - m.sin * p.x).scale(m.pose.scale));
+            return m.pose.pos.add(m.turn.yaw(p).scale(m.pose.scale));
         }
     };
     const Pen = paper.Figure(Map);
@@ -134,7 +136,7 @@ pub const Pose = struct {
     }
 
     pub fn append(s: Pose, mesh: *paper.Mesh) void {
-        const p = Pen{ .mesh = mesh, .map = .{ .pose = s, .sin = @sin(s.yaw), .cos = @cos(s.yaw) }, .fitting = s.fitting };
+        const p = Pen{ .mesh = mesh, .map = .{ .pose = s, .turn = .of(s.yaw) }, .fitting = s.fitting };
         const feathers = p.painted(.plumage);
         const coat = s.tinted(plumage);
         const bill_color = s.tinted(orange);

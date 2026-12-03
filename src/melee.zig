@@ -242,7 +242,7 @@ pub const CuttingEdge = struct {
     }
 
     // `girth` is how far the target's body reaches out from its center.
-    pub fn touches(s: CuttingEdge, target: V, girth: f32) bool {
+    pub fn touches(s: CuttingEdge, target: V, girth: f32, area: *arena.Arena) bool {
         const dy = s.to.y - s.from.y;
         const low = target.y + 0.04;
         const high = target.y + 1.70;
@@ -258,8 +258,8 @@ pub const CuttingEdge = struct {
         const edge = arena.closestPointXZ(s.from, s.to, target, lo, hi);
         const reach = girth + edge_slop;
         if (arena.distSquaredXZ(edge, target) > reach * reach) return false;
-        return arena.clearStrike(s.shoulder, s.hand) and arena.clearStrike(s.hand, edge) and
-            arena.clearStrike(edge, v(target.x, edge.y, target.z));
+        return area.clearStrike(s.shoulder, s.hand) and area.clearStrike(s.hand, edge) and
+            area.clearStrike(edge, v(target.x, edge.y, target.z));
     }
 };
 

@@ -90,7 +90,9 @@ The LTTP sibling supplied the Zig/raylib build, fixed-step approach, camera orie
 | `src/controls.zig`, `src/xinput.zig` | Keyboard, mouse, analog input, controller discovery, and dual-motor rumble |
 | `src/game.zig` | 120 Hz combat, attack timing, stagger, stamina, enemy behavior, impulses, and contact resolution |
 | `src/world.zig`, `src/map_files.zig` | The `.world` map format, shipping and test maps, and map saves |
-| `src/arena.zig` | The loaded map's gameplay geometry: collision, floor bounds, sight blockers, strike obstruction and pursuit routes |
+| `src/arena.zig` | Arena ownership, staged map loads, collision, floor bounds and strike obstruction |
+| `src/arena_navigation.zig` | Waypoints, pursuit routes and terrain path caches |
+| `src/arena_sight.zig` | Sight blocker selection and transmission over loaded geometry |
 | `src/terrain.zig` | Ground levels, water, ramps and ladders, the stride and drop rules, and the route field across levels |
 | `src/grove.zig`, `src/wardrobe.zig` | Seeded vegetation meshes, editable model parts, and saved materials |
 | `src/melee.zig` | Shared sword pose and heavy-strike contact geometry |

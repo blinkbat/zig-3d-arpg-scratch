@@ -89,6 +89,10 @@ fn clampedCoord(x: f32) usize {
     return @intFromFloat(std.math.clamp(firstCell(x), 0, side - 1));
 }
 
+fn clampedLast(x: f32) usize {
+    return @intFromFloat(std.math.clamp(lastCell(x), 0, side - 1));
+}
+
 pub fn cellAt(x: f32, z: f32) ?usize {
     return index(coord(x) orelse return null, coord(z) orelse return null);
 }
@@ -209,6 +213,11 @@ pub const Window = struct {
 
     pub fn around(x: f32, z: f32, rx: f32, rz: f32) Window {
         return .{ .i0 = clampedCoord(x - rx), .i1 = clampedCoord(x + rx), .j0 = clampedCoord(z - rz), .j1 = clampedCoord(z + rz) };
+    }
+
+    // The cells a floor of half extents `hx` by `hz` covers, without the row past an edge on a cell boundary.
+    pub fn floor(hx: f32, hz: f32) Window {
+        return .{ .i0 = clampedCoord(-hx), .i1 = clampedLast(hx), .j0 = clampedCoord(-hz), .j1 = clampedLast(hz) };
     }
 };
 
@@ -852,6 +861,20 @@ pub const Paths = struct {
         return g.cells[b].at(b, x, z) <= g.cells[a].at(a, x, z) + stride_reach;
     }
 
+    const grid_moves = 9;
+
+    fn gridMove(k: usize) ?[2]isize {
+        const di = @as(isize, @intCast(k % 3)) - 1;
+        const dj = @as(isize, @intCast(k / 3)) - 1;
+        return if (di == 0 and dj == 0) null else .{ di, dj };
+    }
+
+    fn rung(g: *const Ground, l: Ladder, c: usize) ?usize {
+        if (!l.usable()) return null;
+        const other = if (c == l.top) l.foot else if (c == l.foot) l.top else return null;
+        return if (open(g, other)) other else null;
+    }
+
     fn move(g: *const Ground, a: usize, di: isize, dj: isize) ?usize {
         const b = neighbor(a, di, dj) orelse return null;
         if (!stride(g, a, b)) return null;
@@ -890,20 +913,17 @@ pub const Paths = struct {
             const item = paths.frontier.remove();
             const b: usize = item.c;
             if (item.d > paths.dist[b]) continue;
-            for ([_]isize{ -1, 0, 1 }) |dj| for ([_]isize{ -1, 0, 1 }) |di| {
-                if (di == 0 and dj == 0) continue;
+            for (0..grid_moves) |k| {
+                const di, const dj = gridMove(k) orelse continue;
                 const a = neighbor(b, di, dj) orelse continue;
                 if (!open(g, a)) continue;
                 if (move(g, a, -di, -dj) != b) continue;
                 const cost: f32 = if (di != 0 and dj != 0) std.math.sqrt2 else 1;
                 paths.relax(a, b, item.d + cost, -1);
-            };
+            }
             if (!paths.ladders) continue;
             for (g.ladders.constSlice(), 0..) |l, n| {
-                if (!l.usable()) continue;
-                const from: ?usize = if (b == l.top) l.foot else if (b == l.foot) l.top else null;
-                const a = from orelse continue;
-                if (!open(g, a)) continue;
+                const a = rung(g, l, b) orelse continue;
                 paths.relax(a, b, item.d + 2 + (l.high - l.low) / climb_speed, @intCast(n));
             }
         }
@@ -936,20 +956,15 @@ pub const Regions = struct {
 
     const Call = struct { c: u16, edge: u8 };
     pub const none = std.math.maxInt(u16);
-    const grid_moves = 9;
+    const grid_moves = Paths.grid_moves;
 
     fn edge(g: *const Ground, ladders: bool, a: usize, k: usize) ?usize {
         if (k < grid_moves) {
-            const di = @as(isize, @intCast(k % 3)) - 1;
-            const dj = @as(isize, @intCast(k / 3)) - 1;
-            if (di == 0 and dj == 0) return null;
+            const di, const dj = Paths.gridMove(k) orelse return null;
             return Paths.move(g, a, di, dj);
         }
         if (!ladders) return null;
-        const l = g.ladders.get(k - grid_moves);
-        if (!l.usable()) return null;
-        const b = if (a == l.top) l.foot else if (a == l.foot) l.top else return null;
-        return if (Paths.open(g, b)) b else null;
+        return Paths.rung(g, g.ladders.get(k - grid_moves), a);
     }
 
     // Tarjan's strongly connected components, iterative so the walk needs no call stack.

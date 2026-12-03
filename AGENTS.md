@@ -31,7 +31,7 @@ Prefer no code comments. Reuse existing helpers. Ask before making product or de
 - `src/map_files.zig` names the folder, extension and `test_` prefix for both `build.zig` and `world.zig`.
 - The build embeds every `worlds/*.world`. Names starting `test_` are fixtures, never shipping maps. Play boots the first shipping map by name (`worlds/start.world`), or an empty floor when there is none.
 - Tests and `--shot`/`--bench` run on `worlds/test_fixture.world`. Test with your own `worlds/test_*.world`; never edit a shipping map to try something out. `world.writeFile` refuses non-`test_` paths under test.
-- `arena.load(world)` builds stone footprints and the waypoint graph for play. Editor bakes use `arena.loadEditor` to skip pursuit routing. `arena.applyTrunks` builds profiles for the active recipes. Each successful load bumps `arena.version()` so the renderer refreshes the surface shader's map data texture.
+- `arena.load(world)` builds stone footprints and the waypoint graph for play. Editor bakes use `arena.loadEditor` to skip pursuit routing. `arena.applyTrunks` builds profiles for the active recipes. Each successful load advances its arena's generation. Map-dependent render and sight caches use the active ground's globally unique build serial.
 - Ground is a 0.5 m grid of levels, water and cover in `World.terrain` (`terrain.zig`), saved as `ground:`/`water:`/`cover:` rows. Each `terrain.Cover` is drawn by the `wardrobe.Part` of the same name; the surface shader reads covers from the second plane of the ground texture and never blends one across a step. `Ground.build` bakes ramps and ladders into it. Everything stands on it through `Ground.seat`, which adds the ground's rise to `lift`: build geometry and gameplay from seated placements.
 - The loader and editor share `arena.PlacementCap`. Ramp and ladder limits live in `terrain.zig`, and split foes must fit `game.foe_slots`. `SightBlocks` only touches the words the loaded map uses.
 - Ruins turn by any yaw. Every `Block` is an oriented box (`masonry.Turn`); collision, sight, strikes, waypoints and the surface shader work in its frame via `local`/`world`. Quarter turns are exact, so axis-aligned maps stay bit-identical.
@@ -44,7 +44,7 @@ Prefer no code comments. Reuse existing helpers. Ask before making product or de
 - A transform edit is a matrix, never a mesh. Edited objects leave their baked `grove` item (`Item.hidden`) and draw from a local specimen under `grove.matrixOf`; `editor_view` rebakes on a worker 0.25 s after the last edit and swaps the batches in.
 - Every map mutation goes through `Editor` so it lands in `changes` for the live tier. Undo is per gesture: `beginGesture` banks the selection, `endGesture` pushes one entry; a refused drag uses `cancelGesture`.
 - `Editor.changeLooks` groups live Look edits. `bankLooks` adds them to the shared undo stack when they settle or before the next map action. Ctrl+S saves the map and `looks.json` separately, each by its own location rules.
-- Editor bakes refresh shader map data through `arena.loadEditor`. F5 and leaving rebuild gameplay geometry and pursuit routes through `arena.load`.
+- Editor bakes refresh shader map data through `arena.loadEditor`. F5 uses `Arena.loadPlaytest` to validate the start before activation. Leaving uses `Arena.load`.
 - Stone UVs pack the fog point in their fraction and the variation sample in whole steps of 2 (`art.stoneUV`); the surface shader unpacks both.
 
 ## Look data (`wardrobe.zig`, `generation.zig`)

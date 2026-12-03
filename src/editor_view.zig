@@ -30,8 +30,8 @@ const Key = struct {
     style: ?gen.Style = null,
     fitting: wardrobe.Fitting = .{},
 
-    fn of(p: Placement, batch: *Collection) Key {
-        var k = Key{ .kind = p.kind, .seed = p.seed, .style = p.style, .fitting = arena.cuts().fitting(p) };
+    fn of(p: Placement, batch: *Collection, area: *arena.Arena) Key {
+        var k = Key{ .kind = p.kind, .seed = p.seed, .style = p.style, .fitting = area.cuts().fitting(p) };
         if (p.kind.ruin()) {
             k.shape = p.shape;
         } else if (wardrobe.Model.of(p.kind).generator()) |generator| k.recipe = batch.recipeHash(generator);
@@ -101,12 +101,12 @@ const Bake = struct {
     cuts: wardrobe.Cuts,
     stamp: u64,
     ground_serial: u32,
-    result: ?grove.Mesh = null,
+    result: anyerror!grove.Mesh = error.BakePending,
     done: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
     fn run(b: *Bake) void {
-        b.result = grove.Mesh.generate(&b.map, b.recipes, &b.cuts) catch null;
+        b.result = grove.Mesh.generate(&b.map, b.recipes, &b.cuts);
         b.done.store(true, .release);
     }
 
@@ -133,6 +133,7 @@ pub const View = struct {
     bake: ?*Bake = null,
     since_edit: f32 = 0,
     stale: bool = false,
+    bake_failure: ?anyerror = null,
     preview: bool = false,
     game: sim.Game = .{},
     revealed: bool = false,
@@ -144,13 +145,14 @@ pub const View = struct {
 
     fn markStale(view: *View) void {
         view.stale = true;
+        view.bake_failure = null;
         view.since_edit = 0;
     }
 
     fn dropBake(view: *View) void {
         const b = view.bake orelse return;
         b.wait();
-        if (b.result) |*m| m.deinit();
+        if (b.result) |*m| m.deinit() else |_| {}
         b.map.deinit();
         gpa.destroy(b);
         view.bake = null;
@@ -179,14 +181,14 @@ pub const View = struct {
         for (stale.items) |key| if (view.specimens.fetchRemove(key)) |gone| gone.value.batch.deinit();
     }
 
-    fn specimen(view: *View, p: Placement, c: *Collection) !grove.Batch {
-        const key = Key.of(p, c);
+    fn specimen(view: *View, p: Placement, c: *Collection, area: *arena.Arena) !grove.Batch {
+        const key = Key.of(p, c, area);
         if (view.specimens.getPtr(key)) |s| {
             if (s.used != view.collected) c.specimens_used += 1;
             s.used = view.collected;
             return s.batch;
         }
-        var batch = grove.Batch{ .vertices = try grove.localVertices(p, c.recipes, arena.cuts().fitting(p)), .items = &.{} };
+        var batch = grove.Batch{ .vertices = try grove.localVertices(p, c.recipes, area.cuts().fitting(p)), .items = &.{} };
         errdefer batch.deinit();
         batch.items = try gpa.alloc(grove.Item, 1);
         batch.items[0] = .{ .center = v(0, 0, 0), .radius = 0, .first = 0, .count = @intCast(batch.vertices.len) };
@@ -197,13 +199,15 @@ pub const View = struct {
     }
 
     // The renderer already holds the baked grove for this map.
-    pub fn adopt(view: *View, e: *editor.Editor, renderer: *lighting.Renderer) !void {
-        try renderer.loadEditorArena(&e.map);
+    pub fn adopt(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, area: *arena.Arena) !void {
+        try area.loadEditor(&e.map);
+        renderer.dropCachedShadows();
         view.last_collection = null;
         view.map_serial = e.map_serial;
         view.recipes = renderer.grove.recipes;
         view.live.clearRetainingCapacity();
         view.stale = false;
+        view.bake_failure = null;
         e.changes.clearRetainingCapacity();
         e.floor_changed = false;
         _ = e.groundNow();
@@ -211,12 +215,12 @@ pub const View = struct {
         view.seats = seatHash(e);
     }
 
-    fn sync(view: *View, e: *editor.Editor, renderer: *lighting.Renderer) !void {
+    fn sync(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, area: *arena.Arena) !void {
         if (e.map_serial != view.map_serial) {
             view.dropBake();
-            try arena.syncCuts(e.map.placements.items);
-            try renderer.grove.rebuild(&e.map, arena.cuts());
-            try view.adopt(e, renderer);
+            try area.syncCuts(e.map.placements.items);
+            try renderer.grove.rebuild(&e.map, area.cuts());
+            try view.adopt(e, renderer, area);
         }
         var it = e.changes.iterator();
         var shadows_moved = e.floor_changed;
@@ -271,20 +275,21 @@ pub const View = struct {
         return moved;
     }
 
-    fn startBake(view: *View, e: *const editor.Editor, recipes: gen.Recipes) !void {
-        try arena.syncCuts(e.map.placements.items);
+    fn startBake(view: *View, e: *const editor.Editor, recipes: gen.Recipes, area: *arena.Arena) !void {
+        try area.syncCuts(e.map.placements.items);
         const b = try gpa.create(Bake);
         errdefer gpa.destroy(b);
-        b.* = .{ .map = try e.map.clone(), .recipes = recipes, .cuts = arena.cuts().*, .stamp = view.stamp, .ground_serial = e.ground_serial };
+        b.* = .{ .map = try e.map.clone(), .recipes = recipes, .cuts = area.cuts().*, .stamp = view.stamp, .ground_serial = e.ground_serial };
         errdefer b.map.deinit();
         b.thread = try std.Thread.spawn(.{}, Bake.run, .{b});
         view.bake = b;
         view.seats = seatHash(e);
         view.stale = false;
+        view.bake_failure = null;
     }
 
     // Swaps a finished bake in; anything edited after the bake started stays live.
-    fn finishBake(view: *View, e: *editor.Editor, renderer: *lighting.Renderer) !void {
+    fn finishBake(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, area: *arena.Arena) void {
         const b = view.bake orelse return;
         if (!b.done.load(.acquire)) return;
         b.wait();
@@ -293,13 +298,23 @@ pub const View = struct {
             b.map.deinit();
             gpa.destroy(b);
         }
-        var mesh = b.result orelse {
-            view.markStale();
-            return;
+        view.installBake(b, e, renderer, area) catch |err| {
+            if (view.stale) return;
+            if (b.ground_serial != e.ground_serial) view.markStale() else view.bakeFailed(e, err);
         };
+    }
+
+    fn bakeFailed(view: *View, e: *editor.Editor, err: anyerror) void {
+        view.bake_failure = err;
+        e.say("Baking map failed: {s}", .{@errorName(err)});
+    }
+
+    fn installBake(view: *View, b: *Bake, e: *editor.Editor, renderer: *lighting.Renderer, area: *arena.Arena) !void {
+        var mesh = try b.result;
         errdefer mesh.deinit();
         try mesh.upload();
-        try renderer.loadEditorArena(&b.map);
+        try area.loadEditor(&b.map);
+        renderer.dropCachedShadows();
         renderer.grove.deinit();
         renderer.grove = mesh;
         var i: usize = 0;
@@ -315,31 +330,33 @@ pub const View = struct {
         if (e.ground_serial != b.ground_serial and !view.stale and renderer.grove.footingMoved(ground)) view.markStale();
     }
 
-    pub fn flush(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, recipes: gen.Recipes) !void {
-        try view.sync(e, renderer);
+    pub fn flush(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, recipes: gen.Recipes, area: *arena.Arena) !void {
+        try view.sync(e, renderer, area);
         if (view.bake) |b| {
             b.wait();
-            try view.finishBake(e, renderer);
+            view.finishBake(e, renderer, area);
         }
-        if (view.stale or view.live.count() > 0 or !std.meta.eql(renderer.grove.recipes, recipes)) {
-            try view.startBake(e, recipes);
+        if (view.bake_failure != null or view.stale or view.live.count() > 0 or !std.meta.eql(renderer.grove.recipes, recipes)) {
+            try view.startBake(e, recipes, area);
             view.bake.?.wait();
-            try view.finishBake(e, renderer);
-            if (view.stale) return error.BakeFailed;
+            view.finishBake(e, renderer, area);
+            if (view.bake_failure) |err| return err;
         }
     }
 
-    pub fn frame(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, looks: wardrobe.Looks, dt: f32) !void {
-        try view.sync(e, renderer);
+    pub fn frame(view: *View, e: *editor.Editor, renderer: *lighting.Renderer, looks: wardrobe.Looks, dt: f32, area: *arena.Arena) !void {
+        try view.sync(e, renderer, area);
         if (!std.meta.eql(view.recipes, looks.generators)) {
             view.recipes = looks.generators;
             view.markStale();
         }
         view.since_edit += dt;
-        try view.finishBake(e, renderer);
+        view.finishBake(e, renderer, area);
         const behind = !std.meta.eql(renderer.grove.recipes, looks.generators);
-        if ((view.stale or behind) and view.bake == null and view.since_edit >= bake_delay and e.gesture == null) try view.startBake(e, looks.generators);
-        try view.collect(e, looks.generators);
+        if (view.bake_failure == null and (view.stale or behind) and view.bake == null and view.since_edit >= bake_delay and e.gesture == null and e.stroke == null) {
+            view.startBake(e, looks.generators, area) catch |err| view.bakeFailed(e, err);
+        }
+        try view.collect(e, looks.generators, area);
         renderer.scene = .{
             .props = .{ .gates = view.gates.constSlice(), .braziers = view.braziers.constSlice(), .ground = &e.ground, .cull = false },
             .live = .{ .ctx = view, .draw = drawLive },
@@ -368,21 +385,21 @@ pub const View = struct {
         }
     }
 
-    fn collect(view: *View, e: *const editor.Editor, recipes: gen.Recipes) !void {
+    fn collect(view: *View, e: *const editor.Editor, recipes: gen.Recipes, area: *arena.Arena) !void {
         const inputs = CollectionInputs{ .revision = e.sceneRevision(), .ghost = e.ghost, .recipes = recipes };
         if (view.last_collection) |previous| {
             if (std.meta.eql(inputs, previous)) return;
         }
         view.last_collection = null;
-        try arena.syncCuts(e.map.placements.items);
+        try area.syncCuts(e.map.placements.items);
         view.draws.clearRetainingCapacity();
         view.collected += 1;
         view.gates = .{};
         view.braziers = .{};
         view.game.birds = .{};
         var c = Collection{ .recipes = recipes };
-        for (e.map.placements.items) |p| try view.collectOne(p, &e.ground, &c);
-        if (e.ghost) |p| try view.collectOne(p, &e.ground, &c);
+        for (e.map.placements.items) |p| try view.collectOne(p, &e.ground, &c, area);
+        if (e.ghost) |p| try view.collectOne(p, &e.ground, &c, area);
         view.trimSpecimens(c.specimens_used);
         view.pose(e, c.spawns.constSlice());
         try view.trackCasters();
@@ -397,8 +414,8 @@ pub const View = struct {
         view.sweep_at = @max(max_specimens, view.specimens.count() + max_specimens / 4);
     }
 
-    fn collectOne(view: *View, p: Placement, ground: *const arena.terrain.Ground, c: *Collection) !void {
-        const fitting = arena.cuts().fitting(p);
+    fn collectOne(view: *View, p: Placement, ground: *const arena.terrain.Ground, c: *Collection, area: *arena.Arena) !void {
+        const fitting = area.cuts().fitting(p);
         switch (p.kind) {
             .bird => view.game.birds.append(sim.Bird.spawn(ground.seat(p), fitting)) catch {},
             .gate => view.gates.append(arena.fitted(arena.gateOf(ground.seat(p)), fitting)) catch {},
@@ -406,7 +423,7 @@ pub const View = struct {
             else => if (p.kind.foe()) {
                 c.spawns.append(arena.fitted(arena.spawnOf(ground.seat(p)), fitting)) catch {};
             } else if (grove.baked(p.kind) and (p.id == world.unplaced_id or view.live.contains(p.id)))
-                try view.draws.append(gpa, .{ .batch = try view.specimen(p, c), .matrix = grove.matrixOf(ground.seat(p)), .casts_shadow = grove.castsShadow(p.kind) }),
+                try view.draws.append(gpa, .{ .batch = try view.specimen(p, c, area), .matrix = grove.matrixOf(ground.seat(p)), .casts_shadow = grove.castsShadow(p.kind) }),
         }
     }
 
@@ -421,10 +438,10 @@ pub const View = struct {
         g.placeFoes(spawns);
     }
 
-    pub fn draw(view: *View, renderer: *lighting.Renderer, camera: rl.Camera3D, looks: wardrobe.Looks, settings: *const retro.Settings, time: f32) !void {
+    pub fn draw(view: *View, renderer: *lighting.Renderer, camera: rl.Camera3D, looks: wardrobe.Looks, settings: *const retro.Settings, time: f32, area: *arena.Arena) !void {
         const off = retro.Settings{};
         view.game.time = time;
-        try renderer.draw(&view.game, camera, day_phase, if (view.preview) settings else &off, time, looks);
+        try renderer.draw(&view.game, camera, day_phase, if (view.preview) settings else &off, time, looks, area);
         view.live_moved = false;
     }
 };
@@ -480,6 +497,8 @@ pub fn drawOverlays(e: *const editor.Editor, tool: *const editor.Tool, camera: r
 }
 
 test "a generator rule change marks only that model's specimens dirty" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const kinds = [_]world.Kind{ .tree, .snag, .grass, .arch, .brazier };
     for ([_]gen.Kind{ .tree, .snag, .grass }) |changed| {
         var recipes = gen.Recipes{};
@@ -488,22 +507,26 @@ test "a generator rule change marks only that model's specimens dirty" {
         var edited = Collection{ .recipes = recipes };
         for (kinds) |kind| {
             const p = Placement{ .kind = kind, .x = 0, .z = 0, .seed = 7, .shape = .{ .w = 1.7, .d = 0.46, .top = 3.1 } };
-            const same = std.meta.eql(Key.of(p, &original), Key.of(p, &edited));
+            const same = std.meta.eql(Key.of(p, &original, area), Key.of(p, &edited, area));
             try std.testing.expectEqual(wardrobe.Model.of(kind).generator() != changed, same);
         }
     }
 }
 
 test "a tree's own style gives it its own specimen" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var c = Collection{ .recipes = .{} };
     const plain = Placement{ .kind = .tree, .x = 0, .z = 0, .seed = 7 };
     var styled = plain;
     styled.style = .{ .tree = .{ .crown = .weeping } };
-    try std.testing.expect(!KeyContext.eql(.{}, Key.of(plain, &c), Key.of(styled, &c)));
-    try std.testing.expect(KeyContext.hash(.{}, Key.of(plain, &c)) != KeyContext.hash(.{}, Key.of(styled, &c)));
+    try std.testing.expect(!KeyContext.eql(.{}, Key.of(plain, &c, area), Key.of(styled, &c, area)));
+    try std.testing.expect(KeyContext.hash(.{}, Key.of(plain, &c, area)) != KeyContext.hash(.{}, Key.of(styled, &c, area)));
 }
 
 test "moving the hero start and placing a foe updates the posed actors without a grove bake" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = editor.Editor{};
     defer e.deinit();
     var view = View{};
@@ -513,24 +536,24 @@ test "moving the hero start and placing a foe updates the posed actors without a
     try e.placeStart(3, 4);
     _ = try e.place(.{ .kind = .pib, .x = 1, .z = 2 });
     var renderer: lighting.Renderer = undefined;
-    try view.sync(&e, &renderer);
-    try view.collect(&e, .{});
+    try view.sync(&e, &renderer, area);
+    try view.collect(&e, .{}, area);
     try std.testing.expect(!view.stale and view.live.count() == 0);
     try std.testing.expectEqual(v(3, 0, 4), view.game.pos);
     try std.testing.expectEqual(v(1, 0, 2), view.game.foes[0].pos);
-    try view.collect(&e, .{});
+    try view.collect(&e, .{}, area);
     try std.testing.expectEqual(@as(u64, 1), view.collected);
     e.ghost = .{ .kind = .pib, .x = 2, .z = 3 };
-    try view.collect(&e, .{});
+    try view.collect(&e, .{}, area);
     try std.testing.expectEqual(v(2, 0, 3), view.game.foes[1].pos);
     e.ghost = null;
     e.moveStart(-2, 1);
-    try view.collect(&e, .{});
+    try view.collect(&e, .{}, area);
     try std.testing.expectEqual(v(-2, 0, 1), view.game.pos);
     try std.testing.expectEqual(@as(u8, 0), view.game.foes[1].hp);
     e.paint(-2, 1, false);
     _ = e.groundNow();
-    try view.collect(&e, .{});
+    try view.collect(&e, .{}, area);
     try std.testing.expectEqual(arena.terrain.step, view.game.pos.y);
 }
 
@@ -549,6 +572,8 @@ test "fixture ghosts invalidate cached shadows when placed, moved or removed" {
 }
 
 test "terrain edits compare object heights and plant footings to the latest bake" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = editor.Editor{};
     defer e.deinit();
     var view = View{};
@@ -561,7 +586,7 @@ test "terrain edits compare object heights and plant footings to the latest bake
     try std.testing.expect(view.groundChanged(&e, &bare));
     const flat = view.seats;
     e.map.get(id).?.x = 2.25;
-    try view.startBake(&e, .{});
+    try view.startBake(&e, .{}, area);
     var baked = try grove.Mesh.generate(&e.map, .{}, &.{});
     defer baked.deinit();
     try std.testing.expect(flat != view.seats and !view.stale);
@@ -602,11 +627,13 @@ test "moving grass leaves live shadow maps cached while caster additions and rem
 }
 
 test "an idle specimen cache retains active entries and eventually frees entries from the previous frame" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var view = View{ .collected = 2 };
     defer view.deinit();
     var c = Collection{ .recipes = .{} };
     for (0..max_specimens) |i| {
-        const key = Key.of(.{ .kind = .grass, .seed = i, .x = 0, .z = 0 }, &c);
+        const key = Key.of(.{ .kind = .grass, .seed = i, .x = 0, .z = 0 }, &c, area);
         try view.specimens.put(gpa, key, .{ .batch = .{ .items = &.{}, .vertices = &.{} }, .used = view.collected });
     }
     view.trimSpecimens(max_specimens);
@@ -656,4 +683,53 @@ fn ring(center: V, radius: f32, color: rl.Color) void {
     for (unit_circle[0..ring_segments], unit_circle[1..]) |a, b| {
         rl.drawLine3D(v(center.x + a[0] * radius, center.y, center.z + a[1] * radius), v(center.x + b[0] * radius, center.y, center.z + b[1] * radius), color);
     }
+}
+
+test "a failed bake keeps its cause until the input changes or a flush retries it" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var e = editor.Editor.init(null);
+    defer e.deinit();
+    var view = View{};
+    defer view.deinit();
+    var renderer: lighting.Renderer = undefined;
+    renderer.grove = try grove.Mesh.generate(&e.map, .{}, &.{});
+    defer renderer.grove.deinit();
+    try view.adopt(&e, &renderer, area);
+    var looks = wardrobe.Looks{};
+    looks.generators.grass.seed_variation = 2;
+    view.recipes = looks.generators;
+    try view.live.put(gpa, 7, view.stamp);
+    const revision = area.version();
+    const b = try gpa.create(Bake);
+    b.* = .{ .map = .{}, .stamp = view.stamp, .ground_serial = e.ground_serial, .recipes = looks.generators, .cuts = .{}, .result = error.OutOfMemory };
+    b.done.store(true, .release);
+    view.bake = b;
+    for (0..3) |_| try view.frame(&e, &renderer, looks, bake_delay, area);
+    try std.testing.expectEqual(error.OutOfMemory, view.bake_failure.?);
+    try std.testing.expect(std.mem.indexOf(u8, e.message.constSlice(), "OutOfMemory") != null);
+    try std.testing.expect(view.bake == null and view.live.contains(7));
+    try std.testing.expectEqual(revision, area.version());
+
+    try view.flush(&e, &renderer, looks.generators, area);
+    try std.testing.expect(view.bake_failure == null and view.live.count() == 0);
+    try std.testing.expectEqual(@as(usize, 1), view.bakes);
+    try std.testing.expectEqual(looks.generators, renderer.grove.recipes);
+
+    const old = try gpa.create(Bake);
+    old.* = .{ .map = .{}, .stamp = view.stamp, .ground_serial = e.ground_serial, .recipes = looks.generators, .cuts = .{}, .result = error.OutOfMemory };
+    old.done.store(true, .release);
+    view.bake = old;
+    looks.generators.grass.seed_variation += 1;
+    try view.frame(&e, &renderer, looks, bake_delay, area);
+    try std.testing.expect(view.bake_failure == null and view.bake != null);
+    try view.flush(&e, &renderer, looks.generators, area);
+    try std.testing.expectEqual(@as(usize, 2), view.bakes);
+
+    const previous = area.version();
+    for (0..arena.max_gates + 1) |_| _ = try e.map.add(.{ .kind = .gate, .x = 0, .z = 0 });
+    view.markStale();
+    try std.testing.expectError(error.TooManyGates, view.flush(&e, &renderer, looks.generators, area));
+    try std.testing.expectEqual(previous, area.version());
+    try std.testing.expectEqual(@as(usize, 2), view.bakes);
 }

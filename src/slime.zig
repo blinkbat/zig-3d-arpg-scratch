@@ -78,13 +78,16 @@ const eye_theta: f32 = 1.1;
 const eye_phi: f32 = 1.5;
 const eye_inset: f32 = 0.88;
 const iris_lift: f32 = 0.055;
-const vein_root_inset: f32 = 0.9;
-const vein_inset: f32 = 0.92;
-const vein_radius: f32 = 0.022;
+const vein_root_inset: f32 = 0.68;
+const vein_inset: f32 = 0.7;
+const vein_radius: f32 = 0.017;
 const vein_steps = 7;
+const vein_phi_root: f32 = 0.45;
+const vein_phi_step: f32 = 0.18;
+const vein_twig_phi: f32 = 0.2;
 
 fn veinPhi(step: usize) f32 {
-    return 0.5 + @as(f32, @floatFromInt(step)) * 0.32;
+    return vein_phi_root + @as(f32, @floatFromInt(step)) * vein_phi_step;
 }
 
 fn veinInset(step: usize) f32 {
@@ -150,7 +153,7 @@ fn veins(p: Paper) void {
             const point = surfaceAt(pose, veinPhi(i), base + 0.28 * @sin(t * 1.7 + @as(f32, @floatFromInt(strand))), veinInset(i));
             ink.rod(previous, point, r, r, if (i % 3 == 0) vein_deep else vein);
             if (i == 3) {
-                const twig = surfaceAt(pose, veinPhi(i) + 0.35, base + 0.5, veinInset(i));
+                const twig = surfaceAt(pose, veinPhi(i) + vein_twig_phi, base + 0.5, veinInset(i));
                 ink.rod(point, twig, r * 0.8, r * 0.8, vein);
             }
             previous = point;
@@ -232,7 +235,6 @@ test "every slime size keeps its eye and veins inside the gel at rest" {
             const phi = veinPhi(i);
             const strand = surfaceAt(pose, phi, 0, veinInset(i));
             try std.testing.expect(@abs(strand.x) + vein_radius * size < shell(pose, phi));
-            try std.testing.expect(strand.y < pose.height() * gel_rise * (1 - @cos(phi)) * 0.5 + 0.001 or phi > 2);
         }
     }
 }

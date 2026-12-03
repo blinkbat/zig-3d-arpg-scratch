@@ -66,26 +66,28 @@ pub const Particle = struct {
     kind: Kind = .dust,
     bounced: bool = false,
 
-    pub fn visualLife(p: Particle) f32 {
+    pub fn visualLife(p: Particle, area: *arena.Arena) f32 {
         const remaining = p.life / p.max_life;
-        if (p.velocity.y >= 0 or (p.kind == .spark and !p.bounced) or arena.floorClearance(p.pos) <= 0) return remaining;
-        const above = p.pos.y - arena.floorAt(p.pos.x, p.pos.z);
+        if (p.velocity.y >= 0 or (p.kind == .spark and !p.bounced) or area.floorClearance(p.pos) <= 0) return remaining;
+        const above = p.pos.y - area.floorAt(p.pos.x, p.pos.z);
         if (above < 0) return remaining;
         return @min(remaining, above / (-p.velocity.y * 0.16));
     }
 };
 
 test "the floor catches particles above solid ground and lets off-edge sparks and blood fall" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = Effects{};
-    const sample = Particle{ .kind = .spark, .pos = v(arena.halfX() - 0.12, 0.014, 0), .velocity = v(0, -5, 0), .life = 1, .size = 0.08 };
+    const sample = Particle{ .kind = .spark, .pos = v(area.halfX() - 0.12, 0.014, 0), .velocity = v(0, -5, 0), .life = 1, .size = 0.08 };
     e.particles[0] = sample;
     e.particles[1] = sample;
-    e.particles[1].pos.x = arena.halfX() + 0.12;
+    e.particles[1].pos.x = area.halfX() + 0.12;
     e.particles[2] = sample;
     e.particles[2].kind = .blood;
     e.particles[3] = e.particles[2];
-    e.particles[3].pos.x = arena.halfX() + 0.12;
-    e.update(0.02);
+    e.particles[3].pos.x = area.halfX() + 0.12;
+    e.update(0.02, area);
     try std.testing.expect(e.particles[0].bounced and e.particles[0].velocity.y > 0);
     try std.testing.expect(!e.particles[1].bounced and e.particles[1].pos.y < arena.floor_y);
     try std.testing.expectEqual(@as(usize, 1), e.next_stain);
@@ -159,15 +161,15 @@ pub const Effects = struct {
         }
     }
 
-    pub fn stain(e: *Effects, pos: V, direction: V, size: f32, fluid: Stain.Fluid) void {
-        const clearance = arena.floorClearance(pos);
+    pub fn stain(e: *Effects, pos: V, direction: V, size: f32, fluid: Stain.Fluid, area: *arena.Arena) void {
+        const clearance = area.floorClearance(pos);
         if (clearance <= 0) return;
         const stretch = e.between(1.1, 2.0);
         const fitted = @min(size, clearance / stretch);
         // A splash across a step would hang in the air over its lower side.
-        const level = arena.rise(pos.x, pos.z);
+        const level = area.rise(pos.x, pos.z);
         for ([_][2]f32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } }) |d| {
-            if (@abs(arena.rise(pos.x + d[0] * fitted * stretch, pos.z + d[1] * fitted * stretch) - level) > 0.01) return;
+            if (@abs(area.rise(pos.x + d[0] * fitted * stretch, pos.z + d[1] * fitted * stretch) - level) > 0.01) return;
         }
         e.stains[e.next_stain] = .{
             .fluid = fluid,
@@ -181,7 +183,7 @@ pub const Effects = struct {
         e.next_stain = (e.next_stain + 1) % e.stains.len;
     }
 
-    pub fn update(e: *Effects, dt: f32) void {
+    pub fn update(e: *Effects, dt: f32, area: *arena.Arena) void {
         for (&e.stains) |*s| s.life = @max(0, s.life - dt);
         for (&e.particles) |*p| {
             if (p.life <= 0) continue;
@@ -198,13 +200,13 @@ pub const Effects = struct {
             p.pos.x += p.velocity.x * dt;
             p.pos.y += p.velocity.y * dt;
             p.pos.z += p.velocity.z * dt;
-            const floor = arena.floorAt(p.pos.x, p.pos.z);
+            const floor = area.floorAt(p.pos.x, p.pos.z);
             if (p.pos.y > floor) continue;
-            const start_floor = arena.floorAt(old.x, old.z);
+            const start_floor = area.floorAt(old.x, old.z);
             if (old.y < start_floor) continue;
-            const contact = floorContact(old, p.pos, start_floor, floor);
-            if (arena.floorClearance(contact) < 0) continue;
-            const surface = arena.floorAt(contact.x, contact.z);
+            const contact = floorContact(old, p.pos, start_floor, floor, area);
+            if (area.floorClearance(contact) < 0) continue;
+            const surface = area.floorAt(contact.x, contact.z);
             if (contact.y < surface - 0.002) {
                 p.life = 0;
                 continue;
@@ -212,12 +214,12 @@ pub const Effects = struct {
             p.pos = contact;
             p.pos.y = surface;
             if (style.fluid) |fluid| {
-                e.stain(p.pos, p.velocity, p.size, fluid);
+                e.stain(p.pos, p.velocity, p.size, fluid, area);
                 p.life = 0;
             } else if (style.bounce != null and !p.bounced) {
                 const b = style.bounce.?;
                 p.bounced = true;
-                const g = arena.groundMap();
+                const g = area.groundMap();
                 const slope_speed = if (g.surfaceCell(contact.x, contact.z)) |i|
                     g.cells[i].gx * p.velocity.x + g.cells[i].gz * p.velocity.z
                 else
@@ -230,7 +232,7 @@ pub const Effects = struct {
     }
 };
 
-fn floorContact(from: V, to: V, start_floor: f32, end_floor: f32) V {
+fn floorContact(from: V, to: V, start_floor: f32, end_floor: f32, area: *arena.Arena) V {
     const lerp = rl.math.vector3Lerp;
     if (start_floor == end_floor) {
         const fall = from.y - to.y;
@@ -241,63 +243,66 @@ fn floorContact(from: V, to: V, start_floor: f32, end_floor: f32) V {
     for (0..12) |_| {
         const mid = (lo + hi) * 0.5;
         const p = lerp(from, to, mid);
-        if (p.y > arena.floorAt(p.x, p.z)) lo = mid else hi = mid;
+        if (p.y > area.floorAt(p.x, p.z)) lo = mid else hi = mid;
     }
     return lerp(from, to, hi);
 }
 
 test "an uphill spark bounces where its flight meets the ramp" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const maps = @import("world.zig");
-    var fixture = try maps.loadBundled(maps.fixture_map);
-    defer fixture.deinit();
     var w = try maps.loadBundled(maps.terrain_fixture);
     defer w.deinit();
-    try arena.loadEditor(&w);
-    defer arena.load(&fixture) catch unreachable;
+    try area.loadEditor(&w);
     var e = Effects{};
-    const base = arena.floorAt(6, 2);
+    const base = area.floorAt(6, 2);
     const start = v(6, base + 0.01, 2);
     e.particles[0] = .{ .kind = .spark, .pos = start, .velocity = v(0, -0.5, 3), .life = 1 };
     e.particles[1] = .{ .kind = .spark, .pos = start, .velocity = v(0, 0.8, 3), .life = 1 };
-    e.update(0.02);
+    e.update(0.02, area);
     const spark = e.particles[0];
     try std.testing.expect(spark.bounced);
     try std.testing.expect(spark.pos.z > start.z and spark.pos.z < start.z + 0.06);
-    try std.testing.expectApproxEqAbs(arena.floorAt(spark.pos.x, spark.pos.z), spark.pos.y, 0.0001);
+    try std.testing.expectApproxEqAbs(area.floorAt(spark.pos.x, spark.pos.z), spark.pos.y, 0.0001);
     try std.testing.expectApproxEqAbs(start.y - (spark.pos.z - start.z) * 0.78 / 3, spark.pos.y, 0.0001);
     try std.testing.expect(e.particles[1].bounced);
-    e.update(0.02);
+    e.update(0.02, area);
     try std.testing.expect(e.particles[1].life > 0);
     const rising = e.particles[1].pos;
-    try std.testing.expect(rising.y > arena.floorAt(rising.x, rising.z));
+    try std.testing.expect(rising.y > area.floorAt(rising.x, rising.z));
 }
 
 test "floor stains fade gradually and reused slots start fresh" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = Effects{};
-    e.stain(zero, v(1, 0, 0), 0.06, .blood);
+    e.stain(zero, v(1, 0, 0), 0.06, .blood, area);
     const initial = e.stains[0].opacity();
     try std.testing.expect(initial > 0);
-    e.update(Stain.lifetime / 2);
+    e.update(Stain.lifetime / 2, area);
     try std.testing.expectApproxEqAbs(initial / 2, e.stains[0].opacity(), 0.0001);
-    e.update(Stain.lifetime);
+    e.update(Stain.lifetime, area);
     try std.testing.expectEqual(@as(f32, 0), e.stains[0].opacity());
-    for (0..e.stains.len) |_| e.stain(zero, v(1, 0, 0), 0.06, .blood);
+    for (0..e.stains.len) |_| e.stain(zero, v(1, 0, 0), 0.06, .blood, area);
     try std.testing.expectEqual(initial, e.stains[0].opacity());
 }
 
 test "particles sample the rim at the instant they cross the floor" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = Effects{};
     for ([_]f32{ 1, -1 }, 0..) |sign, i| {
         e.particles[i] = .{
             .kind = .blood,
-            .pos = v(arena.halfX() - sign * 0.015, arena.floor_y + 0.001, 0),
+            .pos = v(area.halfX() - sign * 0.015, arena.floor_y + 0.001, 0),
             .velocity = v(sign * 4, -1, 0),
             .life = 1,
             .size = 0.08,
         };
     }
-    e.update(@import("game.zig").tick);
+    e.update(@import("game.zig").tick, area);
     try std.testing.expectEqual(@as(usize, 1), e.next_stain);
     try std.testing.expectEqual(@as(f32, 0), e.particles[0].life);
-    try std.testing.expect(e.stains[0].pos.x < arena.halfX() and e.particles[1].pos.y < arena.floor_y);
+    try std.testing.expect(e.stains[0].pos.x < area.halfX() and e.particles[1].pos.y < arena.floor_y);
 }

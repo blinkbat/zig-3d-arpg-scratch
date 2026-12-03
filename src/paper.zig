@@ -10,6 +10,7 @@ pub fn uv(band: u8, point: V) rl.Vector2 {
 }
 
 pub const flash_color: u24 = 0xffc39e;
+pub const tell_glow: u24 = 0xffa153;
 
 pub fn along(from: V, dir: V, d: f32) V {
     return rl.math.vector3Add(from, rl.math.vector3Scale(dir, d));
@@ -53,6 +54,21 @@ pub fn basis(axis: V, ref: V, limit: ?f32) Basis {
 pub fn bendPoint(root: V, aim: V, span: f32, upper: f32, lower: f32, out: V) V {
     const projected = (span * span + upper * upper - lower * lower) / (2 * span);
     return along(along(root, aim, projected), out, @sqrt(@max(0, upper * upper - projected * projected)));
+}
+
+// The unit part of `ref` square to the unit `axis`.
+pub fn orthogonal(ref: V, axis: V) V {
+    return rl.math.vector3Normalize(along(ref, axis, -rl.math.vector3DotProduct(ref, axis)));
+}
+
+pub const TwoBone = struct { middle: V, end: V };
+
+// A two-bone limb from `root` reaching for `target`, bowed toward `pole`; out of reach it straightens toward it.
+pub fn twoBone(root: V, target: V, upper: f32, lower: f32, pole: V) TwoBone {
+    const line = rl.math.vector3Subtract(target, root);
+    const aim = rl.math.vector3Normalize(line);
+    const span = @min(rl.math.vector3Length(line), upper + lower);
+    return .{ .middle = bendPoint(root, aim, span, upper, lower, orthogonal(pole, aim)), .end = along(root, aim, span) };
 }
 
 pub const golden_angle: f32 = 2.39996;

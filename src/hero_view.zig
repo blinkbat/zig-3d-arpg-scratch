@@ -108,6 +108,14 @@ fn mannequin() sim.Game {
     return .{ .pos = preview_origin, .face = V(0, 0, 1) };
 }
 
+fn previewArena() *arena.Arena {
+    const Preview = struct {
+        var floor: arena.Arena = .{};
+    };
+    if (Preview.floor.version() == 0) Preview.floor.loadEditor(&.{}) catch unreachable;
+    return &Preview.floor;
+}
+
 pub const Viewer = struct {
     material: ?Material = null,
     plant: ?grove.Specimen = null,
@@ -129,10 +137,7 @@ pub const Viewer = struct {
     }
 
     pub fn advance(viewer: *Viewer, clip: Clip, dt: f32) void {
-        arena.withPreviewFloor(advanceOnFloor, .{ viewer, clip, dt });
-    }
-
-    fn advanceOnFloor(viewer: *Viewer, clip: Clip, dt: f32) void {
+        const area = previewArena();
         if (clip != viewer.clip) viewer.reset(clip);
         viewer.lag += dt;
         while (viewer.lag >= sim.tick) {
@@ -169,7 +174,7 @@ pub const Viewer = struct {
                 .fallen => g.state = .dead,
             }
             g.stamina = sim.max_stamina;
-            g.update(input);
+            g.update(input, area);
             if (clip == .block or clip == .parry) g.foes[0].hp = 0;
             g.pos = preview_origin;
             viewer.ticks += 1;
@@ -238,7 +243,7 @@ pub const Viewer = struct {
         switch (model) {
             .hero => {
                 viewer.static_foe = null;
-                const actors = art.Actors.init(&viewer.game);
+                const actors = art.Actors.init(&viewer.game, previewArena());
                 m.uniforms.put(m.cloth, .lanternPos, actors.lantern());
                 try hero.build(&actors.rig, false, &viewer.figure);
                 viewer.drawFigure(m, false);
@@ -392,23 +397,22 @@ test "camera remains upright and points at the hero at either orbital pole" {
 }
 
 test "shield studies receive the same hit as a held or timed gameplay guard" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const maps = @import("world.zig");
-    var fixture = try maps.loadBundled(maps.fixture_map);
-    defer fixture.deinit();
     var raised = maps.World{};
     defer raised.deinit();
     @memset(&raised.terrain.levels, 1);
     _ = try raised.add(.{ .kind = .pier, .x = 0, .z = 0.65, .shape = .{ .w = 0.5, .d = 0.4, .top = 2.0 } });
-    try arena.loadEditor(&raised);
-    defer arena.load(&fixture) catch unreachable;
-    const raised_ground = arena.groundMap();
+    try area.loadEditor(&raised);
+    const raised_ground = area.groundMap();
     for ([_]Clip{ .block, .parry }) |clip| {
         var viewer = Viewer{};
         for (0..54) |_| viewer.advance(clip, sim.tick);
         try std.testing.expectEqual(if (clip == .block) sim.Feedback.block else sim.Feedback.parry, viewer.game.feedback);
         try std.testing.expectEqual(clip == .block, viewer.game.guard);
-        try std.testing.expectEqual(raised_ground, arena.groundMap());
-        try std.testing.expect(arena.blocks().len > 0);
+        try std.testing.expectEqual(raised_ground, area.groundMap());
+        try std.testing.expect(area.blocks().len > 0);
     }
 }
 
@@ -416,7 +420,7 @@ test "running keeps the gaze within six degrees of horizontal" {
     var viewer = Viewer{};
     for (0..180) |_| {
         viewer.advance(.run, sim.tick);
-        const actors = art.Actors.init(&viewer.game);
+        const actors = art.Actors.init(&viewer.game, previewArena());
         const r = actors.rig;
         const pitch = actors.hero.body.tilt + std.math.atan2(r.bend.s, r.bend.c) + std.math.atan2(r.head.s, r.head.c);
         try std.testing.expect(@abs(pitch) < std.math.degreesToRadians(@as(f32, 6)));

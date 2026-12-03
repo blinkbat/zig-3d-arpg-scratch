@@ -2,6 +2,12 @@ const std = @import("std");
 const V = @import("raylib").Vector3;
 const v = V.init;
 
+const nav = @import("arena_navigation.zig");
+const Routes = nav.Routes;
+const clearWalkIn = nav.clearWalkIn;
+pub const visibility = @import("arena_sight.zig");
+pub const SightBlocks = visibility.SightBlocks;
+pub const Coverage = visibility.Coverage;
 pub const masonry = @import("masonry.zig");
 pub const terrain = @import("terrain.zig");
 const world = @import("world.zig");
@@ -30,7 +36,7 @@ pub fn brazierRadiusAt(y: f32) f32 {
     return brazier_base_radius + (y - floor_y) * brazier_taper;
 }
 pub const actor_radius: f32 = 0.36;
-const touch_eps: f32 = 0.00001;
+pub const touch_eps: f32 = 0.00001;
 
 pub const max_gates = 32;
 pub const max_braziers = 8;
@@ -133,7 +139,7 @@ pub const Brazier = struct {
 };
 pub const Ruin = struct { site: Site, fabric: masonry.Fabric };
 
-const Layout = struct {
+pub const Layout = struct {
     showers: bool = false,
     half_x: f32 = world.default_floor / 2,
     half_z: f32 = world.default_floor / 2,
@@ -153,140 +159,10 @@ const Layout = struct {
         return .{ .hx = c.half_x, .hz = c.half_z };
     }
 
-    fn walkable(c: *const Layout) world.Floor {
+    pub fn walkable(c: *const Layout) world.Floor {
         return c.floor().inset(actor_radius);
     }
 };
-
-var loaded_layout: Layout = .{};
-var layout: *const Layout = &loaded_layout;
-var staging: Layout = .{};
-var loaded = false;
-var generation: u64 = 0;
-// The loaded ground and the one the next load builds; a failed load keeps the current one.
-var grounds: [2]terrain.Ground = undefined;
-var current_ground: usize = 0;
-var active_ground: *const terrain.Ground = &grounds[0];
-var paths: [2]terrain.Paths = .{ .{}, .{} };
-var paths_goal: [2]?usize = .{ null, null };
-var regions: [2]terrain.Regions = .{ .{}, .{} };
-var regions_ready: [2]bool = .{ false, false };
-// The cells a failed route showed have no way to any goal in `region`.
-const Stranded = struct { region: u16 = terrain.Regions.none, cells: std.StaticBitSet(terrain.count) = .initEmpty() };
-var stranded: [2]Stranded = .{ .{}, .{} };
-
-fn ensure() void {
-    if (loaded) return;
-    var w = (if (@import("builtin").is_test) world.loadBundled(world.fixture_map) else world.startingMap()) catch world.World{};
-    defer w.deinit();
-    load(&w) catch unreachable;
-}
-
-pub fn version() u64 {
-    ensure();
-    return generation;
-}
-
-pub fn hasShowers() bool {
-    ensure();
-    return layout.showers;
-}
-
-pub fn halfX() f32 {
-    ensure();
-    return layout.half_x;
-}
-
-pub fn halfZ() f32 {
-    ensure();
-    return layout.half_z;
-}
-
-pub fn heroStart() V {
-    ensure();
-    return layout.start;
-}
-
-pub fn heroStartYaw() f32 {
-    ensure();
-    return layout.start_yaw;
-}
-
-pub fn groundMap() *const terrain.Ground {
-    ensure();
-    return active_ground;
-}
-
-pub fn withPreviewFloor(comptime run: anytype, args: anytype) void {
-    const Preview = struct {
-        var empty: Layout = undefined;
-        var ground: terrain.Ground = undefined;
-        var ready = false;
-    };
-    ensure();
-    if (!Preview.ready) {
-        Preview.empty = .{};
-        Preview.ground.build(&.{});
-        Preview.ready = true;
-    }
-    const previous_layout = layout;
-    const previous_ground = active_ground;
-    layout = &Preview.empty;
-    active_ground = &Preview.ground;
-    defer {
-        layout = previous_layout;
-        active_ground = previous_ground;
-    }
-    @call(.auto, run, args);
-}
-
-pub fn rise(x: f32, z: f32) f32 {
-    return groundMap().rise(x, z);
-}
-
-pub fn floorAt(x: f32, z: f32) f32 {
-    return floor_y + rise(x, z);
-}
-
-pub fn gates() []const Gate {
-    ensure();
-    return layout.gates.constSlice();
-}
-
-pub fn birds() []const world.Placement {
-    ensure();
-    return layout.birds.constSlice();
-}
-
-pub fn braziers() []const Brazier {
-    ensure();
-    return layout.braziers.constSlice();
-}
-
-pub fn ruins() []const Ruin {
-    ensure();
-    return layout.ruins.constSlice();
-}
-
-pub fn blocks() []const Block {
-    ensure();
-    return layout.blocks.constSlice();
-}
-
-pub fn trees() []const Tree {
-    ensure();
-    return layout.trees.constSlice();
-}
-
-pub fn spawns() []const Spawn {
-    ensure();
-    return layout.spawns.constSlice();
-}
-
-pub fn firstSpawn(kind: FoeKind) ?usize {
-    for (spawns(), 0..) |spawn, i| if (spawn.kind == kind) return i;
-    return null;
-}
 
 pub fn siteOf(p: world.Placement) Site {
     return .{
@@ -326,17 +202,6 @@ pub fn fitted(value: anytype, fitting: wardrobe.Fitting) @TypeOf(value) {
     var dressed = value;
     dressed.fitting = fitting;
     return dressed;
-}
-
-// One table for play and the editor: each load and each edit keeps every worn cut in its slot.
-pub fn cuts() *const wardrobe.Cuts {
-    ensure();
-    return &loaded_layout.cuts;
-}
-
-pub fn syncCuts(placements: []const world.Placement) !void {
-    ensure();
-    try loaded_layout.cuts.sync(placements);
 }
 
 pub fn gateOf(p: world.Placement) Gate {
@@ -417,138 +282,369 @@ pub fn addFabric(list: anytype, fabric: *const masonry.Fabric) !void {
     list.len = n;
 }
 
-pub fn load(w: *const world.World) !void {
-    try stage(w);
-    activate(try Routes.build(&staging));
+pub fn testArena() !*Arena {
+    var fixture = try world.loadBundled(world.fixture_map);
+    defer fixture.deinit();
+    const scene = try Arena.create();
+    errdefer scene.destroy();
+    try scene.load(&fixture);
+    return scene;
 }
 
-pub fn loadEditor(w: *const world.World) !void {
-    try stage(w);
-    activate(.{});
-}
+pub const Arena = struct {
+    loaded_layout: Layout = .{},
+    staging: Layout = .{},
+    generation: u64 = 0,
+    grounds: [2]terrain.Ground = undefined,
+    current_ground: usize = 0,
+    trunk_profiles: [max_trees]wood.Limb = undefined,
+    trunk_tops: [max_trees]f32 = undefined,
+    trunk_reach: [max_trees]f32 = undefined,
+    trunks_ready: bool = false,
+    // The recipes the trunk profiles follow; they outlive a load, which only invalidates the profiles.
+    trunk_recipes: Recipes = .{},
+    navigation: nav.Navigation = .{},
 
-pub fn loadPlaytest(w: *const world.World, target: V) !?V {
-    try stage(w);
-    const spot = startIn(&staging, &grounds[1 - current_ground], target) orelse return null;
-    activate(try Routes.build(&staging));
-    return spot;
-}
+    pub fn create() !*Arena {
+        const self = try gpa.create(Arena);
+        self.* = .{};
+        self.grounds[0].build(&.{});
+        return self;
+    }
 
-pub fn validateEditor(w: *const world.World) !void {
-    try stage(w);
-}
+    pub fn destroy(self: *Arena) void {
+        self.navigation.routes.deinit();
+        gpa.destroy(self);
+    }
 
-fn stage(w: *const world.World) !void {
-    if (w.count(.ladder) > PlacementCap.limit(.ladders)) return error.TooManyLadders;
-    if (w.count(.ramp) > PlacementCap.limit(.ramps)) return error.TooManyRamps;
-    const ground = &grounds[1 - current_ground];
-    ground.build(w);
-    staging = .{ .half_x = w.halfX(), .half_z = w.halfZ(), .start = v(w.start.x, ground.rise(w.start.x, w.start.z), w.start.z), .start_yaw = w.start.yaw, .cuts = loaded_layout.cuts };
-    const next = &staging;
-    next.showers = w.climate == .showers;
-    try next.cuts.sync(w.placements.items);
-    for (w.placements.items) |raw| {
-        const p = ground.seat(raw);
-        const fitting = next.cuts.fitting(p);
-        switch (PlacementCap.of(p.kind) orelse continue) {
-            .gates => next.gates.append(fitted(gateOf(p), fitting)) catch return error.TooManyGates,
-            .braziers => next.braziers.append(fitted(brazierOf(p), fitting)) catch return error.TooManyBraziers,
-            .ruins => {
-                const site = siteOf(p);
-                next.ruins.append(.{ .site = site, .fabric = masonry.Fabric.build(site) }) catch return error.TooManyRuins;
-            },
-            .trees => next.trees.append(treeOf(p)) catch return error.TooManyTrees,
-            .spawns => next.spawns.append(fitted(spawnOf(p), fitting)) catch return error.TooManySpawns,
-            .birds => next.birds.append(p) catch return error.TooManyBirds,
-            .ramps, .ladders => {},
+    pub fn version(self: *const Arena) u64 {
+        return self.generation;
+    }
+
+    pub fn hasShowers(self: *const Arena) bool {
+        return self.loaded_layout.showers;
+    }
+
+    pub fn halfX(self: *const Arena) f32 {
+        return self.loaded_layout.half_x;
+    }
+
+    pub fn halfZ(self: *const Arena) f32 {
+        return self.loaded_layout.half_z;
+    }
+
+    pub fn heroStart(self: *const Arena) V {
+        return self.loaded_layout.start;
+    }
+
+    pub fn heroStartYaw(self: *const Arena) f32 {
+        return self.loaded_layout.start_yaw;
+    }
+
+    pub fn groundMap(self: *const Arena) *const terrain.Ground {
+        return &self.grounds[self.current_ground];
+    }
+
+    pub fn rise(self: *const Arena, x: f32, z: f32) f32 {
+        return self.groundMap().rise(x, z);
+    }
+
+    pub fn floorAt(self: *const Arena, x: f32, z: f32) f32 {
+        return floor_y + self.rise(x, z);
+    }
+
+    pub fn gates(self: *const Arena) []const Gate {
+        return self.loaded_layout.gates.constSlice();
+    }
+
+    pub fn birds(self: *const Arena) []const world.Placement {
+        return self.loaded_layout.birds.constSlice();
+    }
+
+    pub fn braziers(self: *const Arena) []const Brazier {
+        return self.loaded_layout.braziers.constSlice();
+    }
+
+    pub fn ruins(self: *const Arena) []const Ruin {
+        return self.loaded_layout.ruins.constSlice();
+    }
+
+    pub fn blocks(self: *const Arena) []const Block {
+        return self.loaded_layout.blocks.constSlice();
+    }
+
+    pub fn trees(self: *const Arena) []const Tree {
+        return self.loaded_layout.trees.constSlice();
+    }
+
+    pub fn spawns(self: *const Arena) []const Spawn {
+        return self.loaded_layout.spawns.constSlice();
+    }
+
+    pub fn firstSpawn(self: *const Arena, kind: FoeKind) ?usize {
+        for (self.spawns(), 0..) |spawn, i| if (spawn.kind == kind) return i;
+        return null;
+    }
+
+    // One table for play and the editor: each load and each edit keeps every worn cut in its slot.
+    pub fn cuts(self: *const Arena) *const wardrobe.Cuts {
+        return &self.loaded_layout.cuts;
+    }
+
+    pub fn syncCuts(self: *Arena, placements: []const world.Placement) !void {
+        try self.loaded_layout.cuts.sync(placements);
+    }
+
+    pub fn load(self: *Arena, w: *const world.World) !void {
+        try self.stage(w);
+        self.activate(try Routes.build(&self.staging));
+    }
+
+    pub fn loadEditor(self: *Arena, w: *const world.World) !void {
+        try self.stage(w);
+        self.activate(.{});
+    }
+
+    pub fn loadPlaytest(self: *Arena, w: *const world.World, target: V) !?V {
+        try self.stage(w);
+        const spot = startIn(&self.staging, &self.grounds[1 - self.current_ground], target) orelse return null;
+        self.activate(try Routes.build(&self.staging));
+        return spot;
+    }
+
+    pub fn validateEditor(self: *Arena, w: *const world.World) !void {
+        try self.stage(w);
+    }
+
+    fn stage(self: *Arena, w: *const world.World) !void {
+        if (w.count(.ladder) > PlacementCap.limit(.ladders)) return error.TooManyLadders;
+        if (w.count(.ramp) > PlacementCap.limit(.ramps)) return error.TooManyRamps;
+        const ground = &self.grounds[1 - self.current_ground];
+        ground.build(w);
+        self.staging = .{ .half_x = w.halfX(), .half_z = w.halfZ(), .start = v(w.start.x, ground.rise(w.start.x, w.start.z), w.start.z), .start_yaw = w.start.yaw, .cuts = self.loaded_layout.cuts };
+        const next = &self.staging;
+        next.showers = w.climate == .showers;
+        try next.cuts.sync(w.placements.items);
+        for (w.placements.items) |raw| {
+            const p = ground.seat(raw);
+            const fitting = next.cuts.fitting(p);
+            switch (PlacementCap.of(p.kind) orelse continue) {
+                .gates => next.gates.append(fitted(gateOf(p), fitting)) catch return error.TooManyGates,
+                .braziers => next.braziers.append(fitted(brazierOf(p), fitting)) catch return error.TooManyBraziers,
+                .ruins => {
+                    const site = siteOf(p);
+                    next.ruins.append(.{ .site = site, .fabric = masonry.Fabric.build(site) }) catch return error.TooManyRuins;
+                },
+                .trees => next.trees.append(treeOf(p)) catch return error.TooManyTrees,
+                .spawns => next.spawns.append(fitted(spawnOf(p), fitting)) catch return error.TooManySpawns,
+                .birds => next.birds.append(p) catch return error.TooManyBirds,
+                .ramps, .ladders => {},
+            }
+        }
+        if (sim.slotsNeeded(next.spawns.constSlice()) > sim.foe_slots) return error.TooManySpawns;
+        for (next.gates.constSlice()) |gate| next.blocks.appendSlice(&gate.pillars()) catch return error.TooManyBlocks;
+        for (next.ruins.constSlice()) |*ruin| {
+            const first = next.blocks.len;
+            try addFabric(&next.blocks, &ruin.fabric);
+            for (next.blocks.slice()[first..]) |*box| {
+                box.top += ruin.site.lift;
+                box.bottom += ruin.site.lift;
+            }
+        }
+        for (next.braziers.constSlice()) |b| next.solids_front = @max(next.solids_front, b.contact.z + b.radius);
+        for (next.blocks.constSlice()) |box| next.solids_front = @max(next.solids_front, box.z + box.extentZ());
+    }
+
+    fn activate(self: *Arena, next_routes: Routes) void {
+        self.navigation.replaceRoutes(next_routes);
+        self.trunks_ready = false;
+        self.loaded_layout = self.staging;
+        self.current_ground = 1 - self.current_ground;
+        self.generation += 1;
+    }
+
+    pub fn applyTrunks(self: *Arena, recipes: Recipes) void {
+        if (self.trunks_ready and recipes.sameTrunks(self.trunk_recipes)) return;
+        const n = self.loaded_layout.trees.len;
+        for (self.loaded_layout.trees.constSlice(), self.trunk_profiles[0..n], self.trunk_tops[0..n], self.trunk_reach[0..n]) |t, *profile, *top, *reach| {
+            profile.* = wood.grow(t, recipes).trunk;
+            top.* = -std.math.inf(f32);
+            reach.* = 0;
+            for (profile.nodes[0..profile.len]) |*node| {
+                node.p.y += t.lift;
+                top.* = @max(top.*, node.p.y);
+                // The octagon's faces include both axes, so its half-width bounds it along x and z.
+                reach.* = @max(reach.*, @abs(node.p.x - t.x) + node.r, @abs(node.p.z - t.z) + node.r);
+            }
+            reach.* += touch_eps;
+        }
+        self.trunk_recipes = recipes;
+        self.trunks_ready = true;
+    }
+
+    fn ensureTrunks(self: *Arena) void {
+        if (self.loaded_layout.trees.len != 0 and !self.trunks_ready) self.applyTrunks(self.trunk_recipes);
+    }
+
+    pub fn floorClearance(self: *const Arena, p: V) f32 {
+        return self.loaded_layout.floor().clearance(p.x, p.z);
+    }
+
+    pub fn flightFloor(self: *Arena, p: V) f32 {
+        var height = self.groundMap().top(p.x, p.z);
+        for (self.loaded_layout.blocks.constSlice()) |box| {
+            if (box.within(p.x, p.z, actor_radius)) height = @max(height, box.top - floor_y);
+        }
+        self.ensureTrunks();
+        for (self.loaded_layout.trees.constSlice(), 0..) |tree, i| {
+            const r = tree.footRadius() + actor_radius;
+            if (distSquaredXZ(p, v(tree.x, 0, tree.z)) < r * r) height = @max(height, self.trunk_tops[i] - floor_y);
+        }
+        for (self.braziers()) |b| {
+            const r = b.radius + actor_radius;
+            if (distSquaredXZ(p, b.contact) < r * r) height = @max(height, b.pos.y - floor_y);
+        }
+        return height;
+    }
+
+    pub fn move(self: *const Arena, from: V, next: V) V {
+        const steps: usize = @max(1, @as(usize, @intFromFloat(@ceil(distXZ(from, next) / (actor_radius * 0.5)))));
+        if (steps == 1) return moveStep(&self.loaded_layout, self.groundMap(), from, next);
+        const scale = 1 / @as(f32, @floatFromInt(steps));
+        const delta = v((next.x - from.x) * scale, (next.y - from.y) * scale, (next.z - from.z) * scale);
+        var pos = from;
+        for (0..steps) |_| pos = moveStep(&self.loaded_layout, self.groundMap(), pos, v(pos.x + delta.x, pos.y + delta.y, pos.z + delta.z));
+        return pos;
+    }
+
+    pub fn playtestStart(self: *const Arena, target: V) ?V {
+        return startIn(&self.loaded_layout, self.groundMap(), target);
+    }
+
+    pub fn sight(self: *Arena) visibility.Geometry {
+        self.ensureTrunks();
+        return .{ .blocks = self.blocks(), .trees = self.trees(), .trunk_tops = self.trunk_tops[0..self.trees().len], .ground = self.groundMap() };
+    }
+
+    pub fn clearStrike(self: *Arena, a: V, b: V) bool {
+        self.ensureTrunks();
+        for (self.loaded_layout.trees.constSlice(), self.trunk_profiles[0..self.loaded_layout.trees.len], self.trunk_reach[0..self.loaded_layout.trees.len]) |tree, *limb, reach| {
+            if (!segmentNear(a, b, tree.x, tree.z, reach, reach)) continue;
+            for (limb.nodes[0 .. limb.len - 1], limb.nodes[1..limb.len]) |lo, hi| {
+                var t = Interval{};
+                if (!t.slab(a.y, b.y, lo.p.y, hi.p.y)) continue;
+                const fa = (a.y - lo.p.y) / (hi.p.y - lo.p.y);
+                const fb = (b.y - lo.p.y) / (hi.p.y - lo.p.y);
+                const ax = a.x - std.math.lerp(lo.p.x, hi.p.x, fa);
+                const az = a.z - std.math.lerp(lo.p.z, hi.p.z, fa);
+                const bx = b.x - std.math.lerp(lo.p.x, hi.p.x, fb);
+                const bz = b.z - std.math.lerp(lo.p.z, hi.p.z, fb);
+                if (t.octagon(ax, az, bx, bz, std.math.lerp(lo.r, hi.r, fa), std.math.lerp(lo.r, hi.r, fb))) return false;
+            }
+        }
+        for (self.loaded_layout.gates.constSlice()) |gate| {
+            for (gate.pillars() ++ [_]Block{gate.lintel()}) |box| {
+                var t = Interval{};
+                if (t.solid(a, b, box)) return false;
+            }
+        }
+        for (self.loaded_layout.ruins.constSlice()) |*ruin| {
+            var bounds = Interval{};
+            if (!bounds.footprint(a, b, ruin.site.bounds(), 0, 0)) continue;
+            const la = v(a.x, a.y - ruin.site.lift, a.z);
+            const lb = v(b.x, b.y - ruin.site.lift, b.z);
+            for (ruin.fabric.stones[0..ruin.fabric.count]) |stone| if (hitsStone(la, lb, stone)) return false;
+        }
+        for (self.loaded_layout.braziers.constSlice()) |brazier| {
+            const start = brazier.local(a);
+            const end = brazier.local(b);
+            var t = Interval{};
+            if (!t.slab(start.y, end.y, floor_y, brazier_lip_y)) continue;
+            const half_angle: f32 = @as(f32, std.math.pi) / brazier_sides;
+            const ra = brazierRadiusAt(start.y) * @cos(half_angle);
+            const rb = brazierRadiusAt(end.y) * @cos(half_angle);
+            for (0..brazier_sides) |i| {
+                const angle = half_angle * @as(f32, @floatFromInt(2 * i + 1));
+                const nx = @cos(angle);
+                const nz = @sin(angle);
+                const da = start.x * nx + start.z * nz - ra;
+                const db = end.x * nx + end.z * nz - rb;
+                if (!t.clip(da, db)) break;
+            } else return false;
+        }
+        return self.clearOfGround(a, b);
+    }
+
+    fn clearOfGround(self: *const Arena, a: V, b: V) bool {
+        const ground = self.groundMap();
+        if (ground.flat) return true;
+        if (a.y < floor_y + ground.rise(a.x, a.z) - 0.01) return false;
+        var line = terrain.March.init(.{ a.x, a.z }, .{ b.x, b.z });
+        line.n += 1; // Strike rays also sample the far end of a vertical segment.
+        while (line.nextFraction()) |t| {
+            if (std.math.lerp(a.y, b.y, t) < floor_y + ground.rise(std.math.lerp(a.x, b.x, t), std.math.lerp(a.z, b.z, t)) - 0.01) return false;
+        }
+        return true;
+    }
+
+    fn clearWalk(self: *const Arena, a: V, b: V) bool {
+        return clearWalkIn(&self.loaded_layout, a, b);
+    }
+
+    pub fn pursuitTarget(self: *Arena, from: V, to: V, ladders: bool) V {
+        return self.navigation.pursuitTarget(&self.loaded_layout, self.groundMap(), from, to, ladders);
+    }
+
+    pub fn settle(self: *const Arena, pos: *V, fall: *f32, dt: f32) void {
+        const floor = self.groundMap().rise(pos.x, pos.z);
+        if (fall.* == 0 and pos.y - floor <= terrain.stride_reach) {
+            pos.y = floor;
+            return;
+        }
+        fall.* += terrain.gravity * dt;
+        pos.y -= fall.* * dt;
+        if (pos.y <= floor) {
+            pos.y = floor;
+            fall.* = 0;
         }
     }
-    if (sim.slotsNeeded(next.spawns.constSlice()) > sim.foe_slots) return error.TooManySpawns;
-    for (next.gates.constSlice()) |gate| next.blocks.appendSlice(&gate.pillars()) catch return error.TooManyBlocks;
-    for (next.ruins.constSlice()) |*ruin| {
-        const first = next.blocks.len;
-        try addFabric(&next.blocks, &ruin.fabric);
-        for (next.blocks.slice()[first..]) |*box| {
-            box.top += ruin.site.lift;
-            box.bottom += ruin.site.lift;
-        }
-    }
-    for (next.braziers.constSlice()) |b| next.solids_front = @max(next.solids_front, b.contact.z + b.radius);
-    for (next.blocks.constSlice()) |box| next.solids_front = @max(next.solids_front, box.z + box.extentZ());
-}
 
-fn activate(next_routes: Routes) void {
-    routes.deinit();
-    routes = next_routes;
-    trunks_ready = false;
-    loaded_layout = staging;
-    current_ground = 1 - current_ground;
-    active_ground = &grounds[current_ground];
-    paths_goal = .{ null, null };
-    regions_ready = .{ false, false };
-    stranded = .{ .{}, .{} };
-    loaded = true;
-    generation += 1;
-}
+    pub fn ladderStart(self: *const Arena, pos: V, heading: V) ?Climb {
+        const ground = self.groundMap();
+        for (ground.ladders.constSlice(), 0..) |l, i| {
+            if (!l.usable()) continue;
+            const along = (pos.x - l.x) * l.dx + (pos.z - l.z) * l.dz;
+            const across = @abs((pos.x - l.x) * l.dz - (pos.z - l.z) * l.dx);
+            const into = heading.x * l.dx + heading.z * l.dz;
+            if (across > ladder_reach) continue;
+            if (@abs(pos.y - l.low) < terrain.climb and along > -(actor_radius + 0.2) and along <= 0 and into > 0.6) return .{ .ladder = @intCast(i), .t = 0, .up = true };
+            if (@abs(pos.y - l.high) < terrain.climb and along >= 0 and along < actor_radius + 0.3 and into < -0.6) return .{ .ladder = @intCast(i), .t = 1, .up = false };
+        }
+        return null;
+    }
+
+    // True once the body steps off at the far end.
+    pub fn climbStep(self: *const Arena, c: *Climb, pos: *V, face: *V, dt: f32) bool {
+        const ground = self.groundMap();
+        if (c.ladder >= ground.ladders.len) return true;
+        const l = ground.ladders.get(c.ladder);
+        const rate = terrain.climb_speed / (l.high - l.low) * dt;
+        c.t = std.math.clamp(if (c.up) c.t + rate else c.t - rate, 0, 1);
+        const foot = l.back(actor_radius + 0.02);
+        pos.* = v(foot[0], std.math.lerp(l.low, l.high, c.t), foot[1]);
+        face.* = v(l.dx, 0, l.dz);
+        if (c.up and c.t >= 1) {
+            const top = l.back(-(actor_radius + 0.05));
+            pos.* = v(top[0], l.high, top[1]);
+            return true;
+        }
+        return !c.up and c.t <= 0;
+    }
+};
 
 const gpa = std.heap.page_allocator;
 
 const Recipes = @import("generation.zig").Recipes;
-var trunk_profiles: [max_trees]wood.Limb = undefined;
-var trunk_tops: [max_trees]f32 = undefined;
-var trunk_reach: [max_trees]f32 = undefined;
-// The recipes the trunk profiles follow; they outlive a load, which only invalidates the profiles.
-var trunk_recipes: Recipes = .{};
-var trunks_ready = false;
-
-pub fn applyTrunks(recipes: Recipes) void {
-    ensure();
-    if (trunks_ready and recipes.sameTrunks(trunk_recipes)) return;
-    const n = layout.trees.len;
-    for (layout.trees.constSlice(), trunk_profiles[0..n], trunk_tops[0..n], trunk_reach[0..n]) |t, *profile, *top, *reach| {
-        profile.* = wood.grow(t, recipes).trunk;
-        top.* = -std.math.inf(f32);
-        reach.* = 0;
-        for (profile.nodes[0..profile.len]) |*node| {
-            node.p.y += t.lift;
-            top.* = @max(top.*, node.p.y);
-            // The octagon's faces include both axes, so its half-width bounds it along x and z.
-            reach.* = @max(reach.*, @abs(node.p.x - t.x) + node.r, @abs(node.p.z - t.z) + node.r);
-        }
-        reach.* += touch_eps;
-    }
-    trunk_recipes = recipes;
-    trunks_ready = true;
-}
-
-fn ensureTrunks() void {
-    if (layout.trees.len != 0 and !trunks_ready) applyTrunks(trunk_recipes);
-}
-
-pub fn floorClearance(p: V) f32 {
-    ensure();
-    return layout.floor().clearance(p.x, p.z);
-}
-
-pub fn flightFloor(p: V) f32 {
-    var height = groundMap().top(p.x, p.z);
-    for (layout.blocks.constSlice()) |box| {
-        if (@abs(p.x - box.x) > box.extentX() + actor_radius or @abs(p.z - box.z) > box.extentZ() + actor_radius) continue;
-        const local = box.local(p.x, p.z);
-        if (@abs(local.x) < box.w + actor_radius and @abs(local.y) < box.d + actor_radius)
-            height = @max(height, box.top - floor_y);
-    }
-    ensureTrunks();
-    for (layout.trees.constSlice(), 0..) |tree, i| {
-        const r = tree.footRadius() + actor_radius;
-        if (distSquaredXZ(p, v(tree.x, 0, tree.z)) < r * r) height = @max(height, trunk_tops[i] - floor_y);
-    }
-    for (braziers()) |b| {
-        const r = b.radius + actor_radius;
-        if (distSquaredXZ(p, b.contact) < r * r) height = @max(height, b.pos.y - floor_y);
-    }
-    return height;
-}
 
 fn avoidCircle(p: *V, cx: f32, cz: f32, radius: f32) void {
     const dx = p.x - cx;
@@ -583,7 +679,7 @@ fn avoidProps(c: *const Layout, point: V) V {
     for (c.braziers.constSlice()) |b| avoidCircle(&p, b.contact.x, b.contact.z, actor_radius + b.radius);
     for (c.trees.constSlice()) |t| p = treeContact(p, t);
     for (c.blocks.constSlice()) |box| {
-        if (@abs(p.x - box.x) >= box.extentX() + actor_radius or @abs(p.z - box.z) >= box.extentZ() + actor_radius) continue;
+        if (!box.near(p.x, p.z, actor_radius)) continue;
         const l = box.local(p.x, p.z);
         var q = v(l.x, p.y, l.y);
         const cx = std.math.clamp(q.x, -box.w, box.w);
@@ -601,22 +697,6 @@ fn avoidProps(c: *const Layout, point: V) V {
         p.z = back.y;
     }
     return p;
-}
-
-pub fn move(from: V, next: V) V {
-    ensure();
-    const steps: usize = @max(1, @as(usize, @intFromFloat(@ceil(distXZ(from, next) / (actor_radius * 0.5)))));
-    if (steps == 1) return moveStep(layout, active_ground, from, next);
-    const scale = 1 / @as(f32, @floatFromInt(steps));
-    const delta = v((next.x - from.x) * scale, (next.y - from.y) * scale, (next.z - from.z) * scale);
-    var pos = from;
-    for (0..steps) |_| pos = moveStep(layout, active_ground, pos, v(pos.x + delta.x, pos.y + delta.y, pos.z + delta.z));
-    return pos;
-}
-
-pub fn playtestStart(target: V) ?V {
-    ensure();
-    return startIn(layout, active_ground, target);
 }
 
 fn startIn(c: *const Layout, ground: *const terrain.Ground, target: V) ?V {
@@ -677,7 +757,7 @@ fn slide(c: *const Layout, ground: *const terrain.Ground, from: V, next: V) V {
 }
 
 // A negative signed distance lies inside a convex solid's face.
-const Interval = struct {
+pub const Interval = struct {
     low: f32 = 0,
     high: f32 = 1,
 
@@ -698,11 +778,11 @@ const Interval = struct {
         return t.clip(pa - ra, pb - rb) and t.clip(-pa - ra, -pb - rb);
     }
 
-    fn rectangle(t: *Interval, a: V, b: V, x: f32, z: f32, w: f32, d: f32) bool {
+    pub fn rectangle(t: *Interval, a: V, b: V, x: f32, z: f32, w: f32, d: f32) bool {
         return t.slab(a.x, b.x, x - w, x + w) and t.slab(a.z, b.z, z - d, z + d);
     }
 
-    fn footprint(t: *Interval, a: V, b: V, box: Block, pad_w: f32, pad_d: f32) bool {
+    pub fn footprint(t: *Interval, a: V, b: V, box: Block, pad_w: f32, pad_d: f32) bool {
         const la = box.local(a.x, a.z);
         const lb = box.local(b.x, b.z);
         return t.slab(la.x, lb.x, -box.w - pad_w, box.w + pad_w) and t.slab(la.y, lb.y, -box.d - pad_d, box.d + pad_d);
@@ -713,27 +793,22 @@ const Interval = struct {
     }
 
     // Offsets from a trunk's axis through its octagon of half-width ra at `a` and rb at `b`.
-    fn octagon(t: *Interval, ax: f32, az: f32, bx: f32, bz: f32, ra: f32, rb: f32) bool {
+    pub fn octagon(t: *Interval, ax: f32, az: f32, bx: f32, bz: f32, ra: f32, rb: f32) bool {
         for (wood.normals) |n| if (!t.band(ax * n.x + az * n.z, bx * n.x + bz * n.z, ra, rb)) return false;
         return true;
     }
 };
 
-fn rimEdge(i: usize, r: f32) [2]V {
+pub fn rimEdge(i: usize, r: f32) [2]V {
     const a = wood.rim[i];
     const b = wood.rim[(i + 1) % wood.rim.len];
     return .{ v(a.x * r, 0, a.z * r), v(b.x * r, 0, b.z * r) };
 }
 
-fn segmentNear(a: V, b: V, x: f32, z: f32, rx: f32, rz: f32) bool {
+pub fn segmentNear(a: V, b: V, x: f32, z: f32, rx: f32, rz: f32) bool {
     return @min(a.x, b.x) <= x + rx and @max(a.x, b.x) >= x - rx and
         @min(a.z, b.z) <= z + rz and @max(a.z, b.z) >= z - rz;
 }
-
-pub const ground_feather: f32 = 0.13;
-pub const sight_source_radius: f32 = 1.55;
-pub const feather_ratio: f32 = 0.65;
-pub const feather_cap: f32 = 0.32;
 
 pub fn ease(t: f32, lo: f32, hi: f32) f32 {
     const u = std.math.clamp((t - lo) / (hi - lo), 0, 1);
@@ -748,212 +823,8 @@ pub fn between(r: std.Random, lo: f32, hi: f32) f32 {
     return lo + r.float(f32) * (hi - lo);
 }
 
-fn transmission(occlusion: f32) f32 {
-    return ease(1 - occlusion, 0, 1);
-}
-
-const Bits = struct {
-    const word_bits = @bitSizeOf(u64);
-
-    fn wordsFor(n: usize) usize {
-        return (n + word_bits - 1) / word_bits;
-    }
-
-    fn set(masks: []u64, i: usize) void {
-        masks[i / word_bits] |= @as(u64, 1) << @intCast(i % word_bits);
-    }
-
-    const Iterator = struct {
-        masks: []const u64,
-        word: usize = 0,
-        bits: u64,
-
-        fn next(it: *Iterator) ?usize {
-            while (it.bits == 0) {
-                it.word += 1;
-                if (it.word >= it.masks.len) return null;
-                it.bits = it.masks[it.word];
-            }
-            const bit = @ctz(it.bits);
-            it.bits &= it.bits - 1;
-            return it.word * word_bits + bit;
-        }
-    };
-
-    fn iterate(masks: []const u64) Iterator {
-        return .{ .masks = masks, .bits = if (masks.len == 0) 0 else masks[0] };
-    }
-};
-
-// Candidate sight blockers: blocks first, then trees. Only the words covering the loaded layout are touched.
-pub const SightBlocks = struct {
-    const capacity = max_blocks + max_trees;
-    pub const max_words = Bits.wordsFor(capacity);
-    masks: [max_words]u64,
-
-    fn words() usize {
-        return Bits.wordsFor(layout.blocks.len + layout.trees.len);
-    }
-
-    pub fn initEmpty() SightBlocks {
-        var s: SightBlocks = undefined;
-        @memset(s.masks[0..words()], 0);
-        return s;
-    }
-
-    pub fn intersect(out: *SightBlocks, a: *const SightBlocks, b: *const SightBlocks) void {
-        for (out.masks[0..words()], a.masks[0..words()], b.masks[0..words()]) |*o, x, y| o.* = x & y;
-    }
-
-    pub fn intersectWith(a: SightBlocks, b: SightBlocks) SightBlocks {
-        var out: SightBlocks = undefined;
-        out.intersect(&a, &b);
-        return out;
-    }
-
-    fn iterator(s: *const SightBlocks) Bits.Iterator {
-        return Bits.iterate(s.masks[0..words()]);
-    }
-};
-
-fn overlapsAxis(midpoint: f32, half: f32, center: f32, extent: f32) bool {
-    return @abs(midpoint - center) < extent + @abs(half);
-}
-
-pub fn sightBlocks(comptime axis: enum { x, z }, from: f32, to: f32) SightBlocks {
-    const half = (to - from) * 0.5;
-    const midpoint = from + half;
-    const all = blocks();
-    var candidates = SightBlocks.initEmpty();
-    for (all, 0..) |box, i| {
-        const center = if (axis == .x) box.x else box.z;
-        const extent = if (axis == .x) box.extentX() else box.extentZ();
-        if (overlapsAxis(midpoint, half, center, extent + sight_source_radius)) Bits.set(&candidates.masks, i);
-    }
-    const first_tree = layout.blocks.len;
-    for (layout.trees.constSlice(), 0..) |tree, i| {
-        const center = if (axis == .x) tree.x else tree.z;
-        if (overlapsAxis(midpoint, half, center, tree.footRadius() + sight_source_radius)) Bits.set(&candidates.masks, first_tree + i);
-    }
-    return candidates;
-}
-
-const SightLine = struct {
-    end: V,
-    hx: f32,
-    hz: f32,
-    mid_x: f32,
-    mid_z: f32,
-    half_length: f32,
-    ground: f32 = 0,
-    object: f32 = 0,
-
-    fn init(a: V, b: V) SightLine {
-        const hx = (b.x - a.x) * 0.5;
-        const hz = (b.z - a.z) * 0.5;
-        return .{ .end = b, .hx = hx, .hz = hz, .mid_x = a.x + hx, .mid_z = a.z + hz, .half_length = @sqrt(hx * hx + hz * hz) };
-    }
-
-    // Separating axes for a sight segment and a rectangular post, in the post's own frame.
-    fn consider(line: *SightLine, box: Block) void {
-        const w = box.w;
-        const d = box.d;
-        const m = box.local(line.mid_x, line.mid_z);
-        const h = box.turn.undo(line.hx, line.hz);
-        const e = box.local(line.end.x, line.end.z);
-        const past_face = @max(@abs(e.x) - w, @abs(e.y) - d);
-        const gap_x = @abs(m.x) - @abs(h.x) - w;
-        const gap_z = @abs(m.y) - @abs(h.y) - d;
-        const gap_normal = (@abs(h.y * m.x - h.x * m.y) - w * @abs(h.y) - d * @abs(h.x)) / line.half_length;
-        const penetration = -@max(gap_x, gap_z, gap_normal);
-        const feather = @min(feather_cap, @min(w, d) * feather_ratio);
-        const extent = w * @abs(h.x) + d * @abs(h.y);
-        line.record(penetration, feather, past_face, line.mid_x - box.x, line.mid_z - box.z, extent);
-    }
-
-    fn considerTree(line: *SightLine, t: Tree) void {
-        const mx = line.mid_x - t.x;
-        const mz = line.mid_z - t.z;
-        const r = t.footRadius();
-        var gap: f32 = -std.math.inf(f32);
-        const past_face = wood.gauge(line.end.x - t.x, line.end.z - t.z) - r;
-        for (wood.normals) |n| {
-            gap = @max(gap, @abs(mx * n.x + mz * n.z) - @abs(line.hx * n.x + line.hz * n.z) - r);
-        }
-        const hx = @abs(line.hx);
-        const hz = @abs(line.hz);
-        const support = r * (@max(hx, hz) + wood.corner * @min(hx, hz));
-        gap = @max(gap, (@abs(line.hz * mx - line.hx * mz) - support) / line.half_length);
-        const feather = @min(feather_cap, r * feather_ratio);
-        line.record(-gap, feather, past_face, mx, mz, support);
-    }
-
-    fn record(line: *SightLine, penetration: f32, feather: f32, past_face: f32, mx: f32, mz: f32, axial_support: f32) void {
-        // The penumbra starts at the back face and widens with the receiver's distance behind it.
-        const extent = axial_support / line.half_length;
-        const mid_offset = (mx * line.hx + mz * line.hz) / line.half_length;
-        const behind = @max(0, line.half_length + mid_offset - extent);
-        const in_front = @max(0, line.half_length - mid_offset - extent);
-        const spread = @min(sight_source_radius, in_front) * @min(1, behind / (2 * line.half_length));
-        const occlusion = (penetration + spread) / (@min(ground_feather, feather) + 2 * spread);
-        line.ground = @max(line.ground, occlusion);
-        if (past_face > 0) line.object = @max(line.object, penetration / feather);
-    }
-
-    fn coverage(line: SightLine) Coverage {
-        return .{ .ground = transmission(line.ground), .object = transmission(line.object) };
-    }
-};
-
-pub const Coverage = struct { ground: f32 = 1, object: f32 = 1 };
 const clear_sight: f32 = 1;
 const blocked_sight: f32 = 0;
-
-// As with high ground, a blocker hides what lies past it only where it rises above the eye of the one looking.
-fn sightEye(a: V) f32 {
-    return floor_y + groundMap().eye(a.x, a.z);
-}
-
-pub fn gridSightCoverage(a: V, b: V, candidates: *const SightBlocks) Coverage {
-    var it = candidates.iterator();
-    var i = it.next() orelse return .{};
-    var line = SightLine.init(a, b);
-    if (line.half_length < 0.001) return .{};
-    ensureTrunks();
-    const eye = sightEye(a);
-    const first_tree = layout.blocks.len;
-    while (true) {
-        if (i < first_tree) {
-            const box = layout.blocks.buffer[i];
-            if (box.top > eye) line.consider(box);
-        } else if (trunk_tops[i - first_tree] > eye) line.considerTree(layout.trees.buffer[i - first_tree]);
-        if (line.object >= 1 and line.ground >= 1) return .{ .ground = 0, .object = 0 };
-        i = it.next() orelse break;
-    }
-    return line.coverage();
-}
-
-pub fn sightTransmission(a: V, b: V) Coverage {
-    const candidates = sightBlocks(.x, a.x, b.x).intersectWith(sightBlocks(.z, a.z, b.z));
-    return gridSightCoverage(a, b, &candidates);
-}
-
-pub fn sightCoverage(a: V, b: V) f32 {
-    if (!groundMap().overlooks(.{ a.x, a.z }, .{ b.x, b.z })) return 0;
-    return sightTransmission(a, b).object;
-}
-
-test "a post casts a dense contact shadow and a wider penumbra behind it" {
-    const source = v(0, 0, 0);
-    const post = Block{ .x = 0, .z = 2, .w = 0.30, .d = 0.30, .top = 2 };
-    var near = SightLine.init(source, v(0, 0, 2.5));
-    var far = SightLine.init(source, v(0, 0, 6));
-    near.consider(post);
-    far.consider(post);
-    try std.testing.expectEqual(@as(f32, 0), near.coverage().ground);
-    try std.testing.expect(far.coverage().ground > 0.05 and far.coverage().ground < 0.5);
-    try std.testing.expectEqual(@as(f32, 0), far.coverage().object);
-}
 
 fn hitsStone(a: V, b: V, s: masonry.Stone) bool {
     var t = Interval{};
@@ -965,67 +836,6 @@ fn hitsStone(a: V, b: V, s: masonry.Stone) bool {
         const dx = w.x - u.x;
         const dy = w.y - u.y;
         if (!t.clip(dy * (la.along - u.x) - dx * (a.y - u.y), dy * (lb.along - u.x) - dx * (b.y - u.y))) return false;
-    }
-    return true;
-}
-
-pub fn clearStrike(a: V, b: V) bool {
-    ensureTrunks();
-    for (layout.trees.constSlice(), trunk_profiles[0..layout.trees.len], trunk_reach[0..layout.trees.len]) |tree, *limb, reach| {
-        if (!segmentNear(a, b, tree.x, tree.z, reach, reach)) continue;
-        for (limb.nodes[0 .. limb.len - 1], limb.nodes[1..limb.len]) |lo, hi| {
-            var t = Interval{};
-            if (!t.slab(a.y, b.y, lo.p.y, hi.p.y)) continue;
-            const fa = (a.y - lo.p.y) / (hi.p.y - lo.p.y);
-            const fb = (b.y - lo.p.y) / (hi.p.y - lo.p.y);
-            const ax = a.x - std.math.lerp(lo.p.x, hi.p.x, fa);
-            const az = a.z - std.math.lerp(lo.p.z, hi.p.z, fa);
-            const bx = b.x - std.math.lerp(lo.p.x, hi.p.x, fb);
-            const bz = b.z - std.math.lerp(lo.p.z, hi.p.z, fb);
-            if (t.octagon(ax, az, bx, bz, std.math.lerp(lo.r, hi.r, fa), std.math.lerp(lo.r, hi.r, fb))) return false;
-        }
-    }
-    for (layout.gates.constSlice()) |gate| {
-        for (gate.pillars() ++ [_]Block{gate.lintel()}) |box| {
-            var t = Interval{};
-            if (t.solid(a, b, box)) return false;
-        }
-    }
-    for (layout.ruins.constSlice()) |*ruin| {
-        var bounds = Interval{};
-        if (!bounds.footprint(a, b, ruin.site.bounds(), 0, 0)) continue;
-        const la = v(a.x, a.y - ruin.site.lift, a.z);
-        const lb = v(b.x, b.y - ruin.site.lift, b.z);
-        for (ruin.fabric.stones[0..ruin.fabric.count]) |stone| if (hitsStone(la, lb, stone)) return false;
-    }
-    for (layout.braziers.constSlice()) |brazier| {
-        const start = brazier.local(a);
-        const end = brazier.local(b);
-        var t = Interval{};
-        if (!t.slab(start.y, end.y, floor_y, brazier_lip_y)) continue;
-        const half_angle: f32 = @as(f32, std.math.pi) / brazier_sides;
-        const ra = brazierRadiusAt(start.y) * @cos(half_angle);
-        const rb = brazierRadiusAt(end.y) * @cos(half_angle);
-        for (0..brazier_sides) |i| {
-            const angle = half_angle * @as(f32, @floatFromInt(2 * i + 1));
-            const nx = @cos(angle);
-            const nz = @sin(angle);
-            const da = start.x * nx + start.z * nz - ra;
-            const db = end.x * nx + end.z * nz - rb;
-            if (!t.clip(da, db)) break;
-        } else return false;
-    }
-    return clearOfGround(a, b);
-}
-
-fn clearOfGround(a: V, b: V) bool {
-    const ground = active_ground;
-    if (ground.flat) return true;
-    if (a.y < floor_y + ground.rise(a.x, a.z) - 0.01) return false;
-    var line = terrain.March.init(.{ a.x, a.z }, .{ b.x, b.z });
-    line.n += 1; // Strike rays also sample the far end of a vertical segment.
-    while (line.nextFraction()) |t| {
-        if (std.math.lerp(a.y, b.y, t) < floor_y + ground.rise(std.math.lerp(a.x, b.x, t), std.math.lerp(a.z, b.z, t)) - 0.01) return false;
     }
     return true;
 }
@@ -1056,261 +866,6 @@ pub fn closestPointXZ(a: V, b: V, point: V, lo: f32, hi: f32) V {
     return v(a.x + t * dx, a.y + t * (b.y - a.y), a.z + t * dz);
 }
 
-fn crossesCircle(a: V, b: V, x: f32, z: f32, radius: f32) bool {
-    const center = v(x, 0, z);
-    return distSquaredXZ(closestPointXZ(a, b, center, 0, 1), center) < radius * radius;
-}
-
-fn clearWalk(a: V, b: V) bool {
-    return clearWalkIn(layout, a, b);
-}
-
-fn clearWalkIn(c: *const Layout, a: V, b: V) bool {
-    if (@min(a.z, b.z) > c.solids_front + actor_radius) return true;
-    // Allow an actor touching a prop to walk away along its tangent.
-    const r = actor_radius - touch_eps;
-    for (c.braziers.constSlice()) |bowl| if (crossesCircle(a, b, bowl.contact.x, bowl.contact.z, bowl.radius + r)) return false;
-    for (c.blocks.constSlice()) |box| {
-        if (!segmentNear(a, b, box.x, box.z, box.extentX() + r, box.extentZ() + r)) continue;
-        var wide = Interval{};
-        var deep = Interval{};
-        if (wide.footprint(a, b, box, r, 0) or deep.footprint(a, b, box, 0, r)) return false;
-        for ([_]f32{ -box.w, box.w }) |lx| {
-            for ([_]f32{ -box.d, box.d }) |lz| {
-                const corner = box.world(lx, lz);
-                if (crossesCircle(a, b, corner.x, corner.y, r)) return false;
-            }
-        }
-    }
-    return true;
-}
-
-fn buildWaypoints(c: *const Layout) ![]V {
-    const ring_count = 8;
-    const margin = 0.04;
-    const limits = c.walkable().inset(touch_eps);
-    var points = std.ArrayList(V).init(gpa);
-    errdefer points.deinit();
-    for (c.blocks.constSlice()) |box| {
-        for ([_]f32{ -1, 1 }) |sx| {
-            for ([_]f32{ -1, 1 }) |sz| {
-                const corner = box.world(sx * (box.w + actor_radius + margin), sz * (box.d + actor_radius + margin));
-                if (!limits.contains(corner.x, corner.y)) continue;
-                try points.append(v(corner.x, 0, corner.y));
-            }
-        }
-    }
-    for (c.braziers.constSlice()) |brazier| {
-        const bowl = brazier.contact;
-        const radius = (brazier.radius + actor_radius + margin) / @cos(@as(f32, std.math.pi) / ring_count);
-        var ring: [ring_count]V = undefined;
-        for (&ring, 0..) |*p, i| {
-            const theta = @as(f32, @floatFromInt(i)) * (@as(f32, std.math.tau) / ring_count);
-            p.* = v(bowl.x + radius * @cos(theta), 0, bowl.z + radius * @sin(theta));
-        }
-        // Keep clipped chord ends so an actor touching bowl and rim can follow the rim out to the edge.
-        for (ring, 0..) |a, i| {
-            const b = ring[(i + 1) % ring.len];
-            var edge = Interval{};
-            if (edge.rectangle(a, b, 0, 0, limits.hx, limits.hz)) {
-                try points.append(v(a.x + (b.x - a.x) * edge.low, 0, a.z + (b.z - a.z) * edge.low));
-                if (edge.high < 1) try points.append(v(a.x + (b.x - a.x) * edge.high, 0, a.z + (b.z - a.z) * edge.high));
-            }
-        }
-    }
-    var reachable: usize = 0;
-    for (points.items) |p| if (clearWalkIn(c, p, p)) {
-        points.items[reachable] = p;
-        reachable += 1;
-    };
-    points.shrinkRetainingCapacity(reachable);
-    return points.toOwnedSlice();
-}
-
-var routes = Routes{};
-
-const Routes = struct {
-    points: []V = &.{},
-    edges: []u64 = &.{},
-    distances: []f32 = &.{},
-    settled: []bool = &.{},
-    goals: [sim.foe_slots]?Goal = @splat(null),
-    queries: u64 = 0,
-
-    const Goal = struct { x: f32, z: f32, used: u64 };
-
-    fn build(c: *const Layout) !Routes {
-        var graph = Routes{};
-        errdefer graph.deinit();
-        graph.points = try buildWaypoints(c);
-        const n = graph.points.len;
-        const words = Bits.wordsFor(n);
-        graph.edges = try gpa.alloc(u64, n * words);
-        @memset(graph.edges, 0);
-        graph.distances = try gpa.alloc(f32, n * graph.goals.len);
-        graph.settled = try gpa.alloc(bool, n);
-        for (graph.points, 0..) |a, i| {
-            for (graph.points[i + 1 ..], i + 1..) |b, j| {
-                if (!clearWalkIn(c, a, b)) continue;
-                Bits.set(graph.edges[i * words ..][0..words], j);
-                Bits.set(graph.edges[j * words ..][0..words], i);
-            }
-        }
-        return graph;
-    }
-
-    fn deinit(graph: *Routes) void {
-        gpa.free(graph.points);
-        gpa.free(graph.edges);
-        gpa.free(graph.distances);
-        gpa.free(graph.settled);
-    }
-
-    // Terrain detours reuse cell centres. Keep the exact endpoint for the hero and ladder approaches.
-    fn toGoal(graph: *Routes, c: *const Layout, to: V) []const f32 {
-        const n = graph.points.len;
-        var slot: usize = 0;
-        graph.queries += 1;
-        for (&graph.goals, 0..) |*entry, i| {
-            if (entry.*) |*goal| {
-                if (goal.x == to.x and goal.z == to.z) {
-                    goal.used = graph.queries;
-                    return graph.distances[i * n ..][0..n];
-                }
-                if (goal.used < graph.goals[slot].?.used) slot = i;
-            } else {
-                slot = i;
-                break;
-            }
-        }
-        graph.goals[slot] = .{ .x = to.x, .z = to.z, .used = graph.queries };
-        const dist = graph.distances[slot * n ..][0..n];
-        for (graph.points, dist) |p, *d| d.* = if (clearWalkIn(c, p, to)) distXZ(p, to) else std.math.inf(f32);
-        @memset(graph.settled, false);
-        const words = Bits.wordsFor(n);
-        while (true) {
-            var nearest = std.math.inf(f32);
-            var next: usize = undefined;
-            for (dist, graph.settled, 0..) |d, done, i| {
-                if (!done and d < nearest) {
-                    nearest = d;
-                    next = i;
-                }
-            }
-            if (std.math.isInf(nearest)) break;
-            graph.settled[next] = true;
-            var neighbors = Bits.iterate(graph.edges[next * words ..][0..words]);
-            while (neighbors.next()) |j| {
-                if (!graph.settled[j]) dist[j] = @min(dist[j], nearest + distXZ(graph.points[next], graph.points[j]));
-            }
-        }
-        return dist;
-    }
-};
-
-fn crossesTrunk(a: V, b: V, t: Tree) bool {
-    const r = t.footRadius();
-    const reach = r + actor_radius;
-    if (!segmentNear(a, b, t.x, t.z, reach, reach)) return false;
-    const pad = actor_radius - touch_eps;
-    var interior = Interval{};
-    if (interior.octagon(a.x - t.x, a.z - t.z, b.x - t.x, b.z - t.z, r, r)) return true;
-    for (0..wood.rim.len) |i| {
-        const u, const w = rimEdge(i, r);
-        const p = v(t.x + u.x, 0, t.z + u.z);
-        const q = v(t.x + w.x, 0, t.z + w.z);
-        if (crossesCircle(a, b, p.x, p.z, pad) or crossesCircle(p, q, a.x, a.z, pad) or crossesCircle(p, q, b.x, b.z, pad)) return true;
-    }
-    return false;
-}
-
-fn skirtTrunks(from: V, target: V) V {
-    var nearest: ?Tree = null;
-    var best = std.math.inf(f32);
-    for (layout.trees.constSlice()) |t| {
-        if (!crossesTrunk(from, target, t)) continue;
-        const d = distSquaredXZ(from, v(t.x, 0, t.z));
-        if (d < best) {
-            best = d;
-            nearest = t;
-        }
-    }
-    const t = nearest orelse return target;
-    const cx = t.x - from.x;
-    const cz = t.z - from.z;
-    const d = distXZ(from, v(t.x, 0, t.z));
-    const r = t.footRadius() / wood.apothem_ratio + actor_radius + 0.05;
-    if (d < 1e-6) return v(from.x + r, 0, from.z);
-    const side: f32 = if (cx * (target.z - from.z) - cz * (target.x - from.x) >= 0) 1 else -1;
-    if (d <= r + 0.001) return v(from.x - side * cz / d * 0.5, 0, from.z + side * cx / d * 0.5);
-    const angle = side * std.math.asin(r / d);
-    const reach = @sqrt(d * d - r * r) + 0.1;
-    const ux = (cx * @cos(angle) - cz * @sin(angle)) / d;
-    const uz = (cx * @sin(angle) + cz * @cos(angle)) / d;
-    return v(from.x + ux * reach, 0, from.z + uz * reach);
-}
-
-pub fn pursuitTarget(from: V, to: V, ladders: bool) V {
-    ensure();
-    return skirtTrunks(from, routeAroundBlocks(from, terrainWaypoint(from, to, ladders) orelse return from));
-}
-
-// Where to head on the way to `to` when the ground between rules out a straight walk: the farthest cell of
-// the shortest climbable route still in a straight walk, or the ladder that route takes. Null when no route exists.
-fn terrainWaypoint(from: V, to: V, ladders: bool) ?V {
-    const ground = active_ground;
-    if (ground.direct(.{ from.x, from.y, from.z }, .{ to.x, to.z })) return to;
-    const goal = terrain.cellAt(to.x, to.z) orelse return to;
-    const start = terrain.cellAt(from.x, from.z) orelse return to;
-    const slot = @intFromBool(ladders);
-    if (!regions_ready[slot]) {
-        regions[slot].build(ground, ladders);
-        regions_ready[slot] = true;
-    }
-    const region = regions[slot].of[goal];
-    if (region != terrain.Regions.none and stranded[slot].region == region and stranded[slot].cells.isSet(start)) return null;
-    const route = &paths[slot];
-    if (paths_goal[slot] == null or paths_goal[slot].? != goal) {
-        route.start(ground, goal, ladders);
-        paths_goal[slot] = goal;
-    }
-    route.reach(start);
-    if (std.math.isInf(route.dist[start])) {
-        if (region != terrain.Regions.none) stranded[slot] = .{ .region = region, .cells = route.stranded() };
-        return null;
-    }
-    var target: ?V = null;
-    var c = start;
-    for (0..32) |_| {
-        if (c == goal) return if (target == null or ground.direct(.{ from.x, from.y, from.z }, .{ to.x, to.z })) to else target;
-        if (route.via[c] >= 0) {
-            const l = ground.ladders.get(@intCast(route.via[c]));
-            const at = if (c == l.foot) l.back(-0.6) else l.back(0.6);
-            return target orelse v(at[0], from.y, at[1]);
-        }
-        const next = route.next[c];
-        const m = terrain.center(next);
-        if (target != null and !ground.direct(.{ from.x, from.y, from.z }, m)) break;
-        target = v(m[0], from.y, m[1]);
-        c = next;
-    }
-    return target;
-}
-
-pub fn settle(pos: *V, fall: *f32, dt: f32) void {
-    const floor = groundMap().rise(pos.x, pos.z);
-    if (fall.* == 0 and pos.y - floor <= terrain.stride_reach) {
-        pos.y = floor;
-        return;
-    }
-    fall.* += terrain.gravity * dt;
-    pos.y -= fall.* * dt;
-    if (pos.y <= floor) {
-        pos.y = floor;
-        fall.* = 0;
-    }
-}
-
 pub const Climb = struct {
     ladder: u8,
     // 0 at the foot, 1 at the top.
@@ -1322,9 +877,9 @@ pub const Climb = struct {
         beat: f32 = 0,
     };
 
-    pub fn pose(climb: ?Climb) Pose {
+    pub fn pose(climb: ?Climb, scene: *Arena) Pose {
         const c = climb orelse return .{};
-        const ladders = &groundMap().ladders;
+        const ladders = &scene.groundMap().ladders;
         if (c.ladder >= ladders.len) return .{};
         const ladder = ladders.get(c.ladder);
         const travel = c.t * (ladder.high - ladder.low);
@@ -1338,71 +893,24 @@ pub const Climb = struct {
 
 const ladder_reach: f32 = 0.45;
 
-pub fn ladderStart(pos: V, heading: V) ?Climb {
-    const ground = groundMap();
-    for (ground.ladders.constSlice(), 0..) |l, i| {
-        if (!l.usable()) continue;
-        const along = (pos.x - l.x) * l.dx + (pos.z - l.z) * l.dz;
-        const across = @abs((pos.x - l.x) * l.dz - (pos.z - l.z) * l.dx);
-        const into = heading.x * l.dx + heading.z * l.dz;
-        if (across > ladder_reach) continue;
-        if (@abs(pos.y - l.low) < terrain.climb and along > -(actor_radius + 0.2) and along <= 0 and into > 0.6) return .{ .ladder = @intCast(i), .t = 0, .up = true };
-        if (@abs(pos.y - l.high) < terrain.climb and along >= 0 and along < actor_radius + 0.3 and into < -0.6) return .{ .ladder = @intCast(i), .t = 1, .up = false };
-    }
-    return null;
-}
-
-// True once the body steps off at the far end.
-pub fn climbStep(c: *Climb, pos: *V, face: *V, dt: f32) bool {
-    const ground = groundMap();
-    if (c.ladder >= ground.ladders.len) return true;
-    const l = ground.ladders.get(c.ladder);
-    const rate = terrain.climb_speed / (l.high - l.low) * dt;
-    c.t = std.math.clamp(if (c.up) c.t + rate else c.t - rate, 0, 1);
-    const foot = l.back(actor_radius + 0.02);
-    pos.* = v(foot[0], std.math.lerp(l.low, l.high, c.t), foot[1]);
-    face.* = v(l.dx, 0, l.dz);
-    if (c.up and c.t >= 1) {
-        const top = l.back(-(actor_radius + 0.05));
-        pos.* = v(top[0], l.high, top[1]);
-        return true;
-    }
-    return !c.up and c.t <= 0;
-}
-
-fn routeAroundBlocks(from: V, to: V) V {
-    if (clearWalk(from, to)) return to;
-    const to_goal = routes.toGoal(layout, to);
-    var best = std.math.inf(f32);
-    var target = to;
-    for (routes.points, to_goal) |p, rest| {
-        const approach = distXZ(from, p);
-        const length = approach + rest;
-        if (approach < touch_eps or length >= best or !clearWalk(from, p)) continue;
-        best = length;
-        target = p;
-    }
-    return target;
-}
-
 test "the floor edge cannot squeeze a moving body into a cliff" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = world.World{ .floor_w = 8, .floor_d = 8 };
     defer w.deinit();
     w.terrain.levels[terrain.cellAt(3.25, 0.25).?] = 1;
     _ = try w.add(.{ .kind = .ladder, .x = 3.25, .z = -0.25 });
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
+    try scene.load(&w);
     const from = v(w.halfX() - actor_radius, 0, -0.34);
-    const ground = groundMap();
+    const ground = scene.groundMap();
     try std.testing.expect(ground.clear(from.x, from.z, actor_radius, terrain.climb));
-    const to = move(from, v(from.x + 0.11, 0, from.z + 0.11));
+    const to = scene.move(from, v(from.x + 0.11, 0, from.z + 0.11));
     try std.testing.expect(ground.clear(to.x, to.z, actor_radius - touch_eps, terrain.climb));
 }
 
 test "a body walks off a ledge into a pit it fits but never wedges into a narrower slot" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = world.World{ .floor_w = 8, .floor_d = 8 };
     defer w.deinit();
     for (0..terrain.side) |j| for (0..terrain.side) |i| {
@@ -1413,19 +921,15 @@ test "a body walks off a ledge into a pit it fits but never wedges into a narrow
         w.terrain.levels[terrain.index(i, j)] = if (slot or pit) 0 else 1;
     };
     try std.testing.expect(terrain.cell < 2 * actor_radius);
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
-    const ground = groundMap();
+    try scene.load(&w);
+    const ground = scene.groundMap();
     const dt: f32 = 1.0 / 60.0;
     for ([_]V{ v(1.2, terrain.step, 0), v(-0.8, terrain.step, 3) }, [_]f32{ terrain.step, 0 }) |start, rest| {
         var pos = start;
         var fall: f32 = 0;
         for (0..240) |_| {
-            pos = move(pos, v(pos.x - 0.04, pos.y, pos.z));
-            settle(&pos, &fall, dt);
+            pos = scene.move(pos, v(pos.x - 0.04, pos.y, pos.z));
+            scene.settle(&pos, &fall, dt);
         }
         try std.testing.expectEqual(rest, pos.y);
         try std.testing.expect(ground.clear(pos.x, pos.z, actor_radius - touch_eps, pos.y + terrain.climb));
@@ -1433,13 +937,11 @@ test "a body walks off a ledge into a pit it fits but never wedges into a narrow
 }
 
 test "on rough ground a walking body always ends its step standing where it fits" {
+    const scene = try testArena();
+    defer scene.destroy();
     var prng = std.Random.DefaultPrng.init(7);
     const rand = prng.random();
     const dt: f32 = 1.0 / 60.0;
-    defer {
-        loaded = false;
-        ensure();
-    }
     const levels = [_]i8{ -1, 0, 0, 0, 1, 1 };
     for (0..48) |case| {
         var w = world.World{ .floor_w = 8, .floor_d = 8 };
@@ -1453,8 +955,8 @@ test "on rough ground a walking body always ends its step standing where it fits
             const yaw: f32 = @floatFromInt(90 * rand.uintLessThan(u32, 4));
             _ = try w.add(.{ .kind = .ramp, .x = rand.float(f32) * 5 - 2.5, .z = rand.float(f32) * 5 - 2.5, .yaw = yaw, .shape = .{ .w = 1.5, .d = 1 } });
         }
-        try load(&w);
-        const ground = groundMap();
+        try scene.load(&w);
+        const ground = scene.groundMap();
         for (0..6) |_| {
             var pos = v(rand.float(f32) * 7 - 3.5, 0, rand.float(f32) * 7 - 3.5);
             pos.y = ground.rise(pos.x, pos.z);
@@ -1462,8 +964,8 @@ test "on rough ground a walking body always ends its step standing where it fits
             var fall: f32 = 0;
             for (0..120) |frame| {
                 const angle = rand.float(f32) * std.math.tau;
-                pos = move(pos, v(pos.x + 0.07 * @cos(angle), pos.y, pos.z + 0.07 * @sin(angle)));
-                settle(&pos, &fall, dt);
+                pos = scene.move(pos, v(pos.x + 0.07 * @cos(angle), pos.y, pos.z + 0.07 * @sin(angle)));
+                scene.settle(&pos, &fall, dt);
                 if (fall != 0) continue;
                 if (!ground.clear(pos.x, pos.z, actor_radius - touch_eps, pos.y + terrain.climb)) {
                     std.debug.print("wedged: case {d} frame {d} at {d:.3} {d:.3} {d:.3}\n", .{ case, frame, pos.x, pos.y, pos.z });
@@ -1475,112 +977,64 @@ test "on rough ground a walking body always ends its step standing where it fits
 }
 
 test "a playtest can start on a raised step but cannot start in the pond" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = try world.loadBundled(world.terrain_fixture);
     defer w.deinit();
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
-    try std.testing.expect(groundMap().wet(0, -7));
-    try std.testing.expect(playtestStart(v(0, 0, -7)) == null);
-    try std.testing.expectEqual(v(3, terrain.step, 4), playtestStart(v(3, 0, 4)).?);
-}
-
-test "waypoint routes preserve all-pairs costs and reuse alternating exact goals" {
-    var w = try world.loadBundled(world.fixture_map);
-    defer w.deinit();
-    try loadEditor(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
-    try std.testing.expectEqual(@as(usize, 0), routes.points.len);
-    try load(&w);
-    const n = routes.points.len;
-    try std.testing.expect(n > 1);
-    const pairs = try std.testing.allocator.alloc(f32, n * n);
-    defer std.testing.allocator.free(pairs);
-    for (routes.points, 0..) |a, i| {
-        for (routes.points, pairs[i * n ..][0..n]) |b, *d| {
-            d.* = if (clearWalk(a, b)) distXZ(a, b) else std.math.inf(f32);
-        }
-    }
-    for (0..n) |k| {
-        const through = pairs[k * n ..][0..n];
-        for (0..n) |i| {
-            const row = pairs[i * n ..][0..n];
-            const to_k = row[k];
-            for (row, through) |*d, from_k| d.* = @min(d.*, to_k + from_k);
-        }
-    }
-    const pillar = gates()[0].pillars()[0];
-    const face = pillar.z + pillar.d + actor_radius - touch_eps;
-    const inside = v(pillar.x, 0, face - 0.001);
-    const outside = v(pillar.x, 0, face + 0.001);
-    try std.testing.expectEqual(terrain.cellAt(inside.x, inside.z), terrain.cellAt(outside.x, outside.z));
-    const inner = routes.toGoal(layout, inside);
-    for (inner) |d| try std.testing.expect(std.math.isInf(d));
-    const outer = routes.toGoal(layout, outside);
-    try std.testing.expect(std.mem.min(f32, outer) < std.math.inf(f32));
-    for (outer, 0..) |actual, i| {
-        var expected = std.math.inf(f32);
-        for (routes.points, pairs[i * n ..][0..n]) |p, cost| {
-            if (clearWalk(p, outside)) expected = @min(expected, cost + distXZ(p, outside));
-        }
-        if (std.math.isInf(expected)) try std.testing.expect(std.math.isInf(actual)) else
-            try std.testing.expectApproxEqAbs(expected, actual, 0.0001);
-    }
-    try std.testing.expect(inner.ptr != outer.ptr);
-    try std.testing.expect(inner.ptr == routes.toGoal(layout, inside).ptr);
-    try std.testing.expect(outer.ptr == routes.toGoal(layout, outside).ptr);
-    try std.testing.expect(routes.goals[2] == null);
+    try scene.load(&w);
+    try std.testing.expect(scene.groundMap().wet(0, -7));
+    try std.testing.expect(scene.playtestStart(v(0, 0, -7)) == null);
+    try std.testing.expectEqual(v(3, terrain.step, 4), scene.playtestStart(v(3, 0, 4)).?);
 }
 
 test "arches admit a standing body, sight and blade through the doorway and block each at the jamb" {
-    const arch = ruins()[0].site;
+    const scene = try testArena();
+    defer scene.destroy();
+    const arch = scene.ruins()[0].site;
     const jamb = arch.x - arch.w * 0.775;
     const near = v(arch.x, 0, arch.z - 1.5);
     const far = v(arch.x, 0, arch.z + 1.5);
-    try std.testing.expect(clearWalk(near, far));
-    try std.testing.expectApproxEqAbs(far.z, move(near, far).z, 0.0001);
-    try std.testing.expectEqual(far, pursuitTarget(near, far, false));
-    try std.testing.expectEqual(clear_sight, sightCoverage(near, far));
-    try std.testing.expect(clearStrike(v(near.x, 1.2, near.z), v(far.x, 1.2, far.z)));
+    try std.testing.expect(scene.clearWalk(near, far));
+    try std.testing.expectApproxEqAbs(far.z, scene.move(near, far).z, 0.0001);
+    try std.testing.expectEqual(far, scene.pursuitTarget(near, far, false));
+    try std.testing.expectEqual(clear_sight, scene.sight().sightCoverage(near, far));
+    try std.testing.expect(scene.clearStrike(v(near.x, 1.2, near.z), v(far.x, 1.2, far.z)));
     const crown_y = arch.top - 0.1;
-    try std.testing.expect(!clearStrike(v(near.x, crown_y, near.z), v(far.x, crown_y, far.z)));
+    try std.testing.expect(!scene.clearStrike(v(near.x, crown_y, near.z), v(far.x, crown_y, far.z)));
     const a = v(jamb, 0, near.z);
     const b = v(jamb, 0, far.z);
-    try std.testing.expect(!clearWalk(a, b));
-    try std.testing.expectApproxEqAbs(arch.z - arch.d - actor_radius, move(a, b).z, 0.0001);
-    try std.testing.expectEqual(blocked_sight, sightCoverage(a, b));
-    try std.testing.expect(!clearStrike(v(jamb, 0.8, a.z), v(jamb, 0.8, b.z)));
-    try std.testing.expect(clearWalk(a, pursuitTarget(a, b, false)));
-    const broken = ruins()[3].site;
+    try std.testing.expect(!scene.clearWalk(a, b));
+    try std.testing.expectApproxEqAbs(arch.z - arch.d - actor_radius, scene.move(a, b).z, 0.0001);
+    try std.testing.expectEqual(blocked_sight, scene.sight().sightCoverage(a, b));
+    try std.testing.expect(!scene.clearStrike(v(jamb, 0.8, a.z), v(jamb, 0.8, b.z)));
+    try std.testing.expect(scene.clearWalk(a, scene.pursuitTarget(a, b, false)));
+    const broken = scene.ruins()[3].site;
     const stump = broken.x + broken.w * 0.775;
-    try std.testing.expect(!clearStrike(v(stump, 0.3, broken.z - 1), v(stump, 0.3, broken.z + 1)));
-    try std.testing.expect(clearStrike(v(stump, 1.3, broken.z - 1), v(stump, 1.3, broken.z + 1)));
+    try std.testing.expect(!scene.clearStrike(v(stump, 0.3, broken.z - 1), v(stump, 0.3, broken.z + 1)));
+    try std.testing.expect(scene.clearStrike(v(stump, 1.3, broken.z - 1), v(stump, 1.3, broken.z + 1)));
 }
 
 test "trees block strikes below the crown, block sight and divert pursuit" {
-    applyTrunks(.{});
-    try std.testing.expect(trees().len >= 20);
-    for (trees(), 0..) |t, i| {
+    const scene = try testArena();
+    defer scene.destroy();
+    scene.applyTrunks(.{});
+    try std.testing.expect(scene.trees().len >= 20);
+    for (scene.trees(), 0..) |t, i| {
         const side = v(t.x - t.radius() - actor_radius - 0.3, 0, t.z);
         const far = v(t.x + t.radius() + actor_radius + 0.3, 0, t.z);
-        const trunk = &trunk_profiles[i];
+        const trunk = &scene.trunk_profiles[i];
         const chest = trunk.nodes[2].p;
-        try std.testing.expect(!clearStrike(v(side.x, chest.y, chest.z), v(far.x, chest.y, chest.z)));
-        try std.testing.expect(clearStrike(v(side.x, trunk_profiles[i].tip().y + 0.1, side.z), v(far.x, trunk_profiles[i].tip().y + 0.1, far.z)));
-        try std.testing.expectEqual(blocked_sight, sightCoverage(side, far));
-        try std.testing.expectEqual(clear_sight, sightCoverage(side, v(t.x, 0, t.z)));
+        try std.testing.expect(!scene.clearStrike(v(side.x, chest.y, chest.z), v(far.x, chest.y, chest.z)));
+        try std.testing.expect(scene.clearStrike(v(side.x, scene.trunk_profiles[i].tip().y + 0.1, side.z), v(far.x, scene.trunk_profiles[i].tip().y + 0.1, far.z)));
+        try std.testing.expectEqual(blocked_sight, scene.sight().sightCoverage(side, far));
+        try std.testing.expectEqual(clear_sight, scene.sight().sightCoverage(side, v(t.x, 0, t.z)));
         const r = t.footRadius();
         const grazing = v(t.x + r * 0.84, 0, t.z + r * 0.84);
-        try std.testing.expectEqual(clear_sight, sightCoverage(grazing, v(grazing.x + 0.05, 0, grazing.z - 0.05)));
-        const stopped = move(side, v(t.x, 0, t.z + 0.001));
+        try std.testing.expectEqual(clear_sight, scene.sight().sightCoverage(grazing, v(grazing.x + 0.05, 0, grazing.z - 0.05)));
+        const stopped = scene.move(side, v(t.x, 0, t.z + 0.001));
         try std.testing.expect(distXZ(stopped, v(t.x, 0, t.z)) >= t.radius() + actor_radius - 0.0001);
-        const detour = pursuitTarget(side, far, false);
-        try std.testing.expect(!crossesCircle(side, detour, t.x, t.z, t.radius() + actor_radius) and distXZ(detour, far) > 0.1);
+        const detour = scene.pursuitTarget(side, far, false);
+        try std.testing.expect(!nav.crossesCircle(side, detour, t.x, t.z, t.radius() + actor_radius) and distXZ(detour, far) > 0.1);
     }
 }
 
@@ -1606,93 +1060,93 @@ test "a body pushed off a trunk clears its octagonal foot by its radius and a cl
 }
 
 test "edited tree recipes move the blade contact with the visible octagonal rings" {
-    applyTrunks(.{ .tree = .{ .trunk = .windswept, .seed_variation = 471 }, .snag = .{ .trunk = .leaning, .seed_variation = 53 } });
-    defer applyTrunks(.{});
-    for (trunk_profiles[0..trees().len]) |*trunk| {
+    const scene = try testArena();
+    defer scene.destroy();
+    scene.applyTrunks(.{ .tree = .{ .trunk = .windswept, .seed_variation = 471 }, .snag = .{ .trunk = .leaning, .seed_variation = 53 } });
+    defer scene.applyTrunks(.{});
+    for (scene.trunk_profiles[0..scene.trees().len]) |*trunk| {
         for (trunk.nodes[0 .. trunk.len - 1], trunk.nodes[1..trunk.len]) |low, high| {
             const center = v((low.p.x + high.p.x) / 2, (low.p.y + high.p.y) / 2, (low.p.z + high.p.z) / 2);
             const radius = (low.r + high.r) / 2;
             const face = center.x + radius;
-            try std.testing.expect(clearStrike(v(face + 0.003, center.y, center.z - 0.01), v(face + 0.003, center.y, center.z + 0.01)));
-            try std.testing.expect(!clearStrike(v(face - 0.003, center.y, center.z - 0.01), v(face - 0.003, center.y, center.z + 0.01)));
+            try std.testing.expect(scene.clearStrike(v(face + 0.003, center.y, center.z - 0.01), v(face + 0.003, center.y, center.z + 0.01)));
+            try std.testing.expect(!scene.clearStrike(v(face - 0.003, center.y, center.z - 0.01), v(face - 0.003, center.y, center.z + 0.01)));
         }
     }
 }
 
 test "trunk profiles keep the applied recipes across a reload" {
+    const scene = try testArena();
+    defer scene.destroy();
     const edited = Recipes{ .tree = .{ .trunk = .windswept, .seed_variation = 471 } };
-    applyTrunks(edited);
-    defer applyTrunks(.{});
-    const before = trunk_profiles[0];
+    scene.applyTrunks(edited);
+    defer scene.applyTrunks(.{});
+    const before = scene.trunk_profiles[0];
     var w = try world.loadBundled(world.fixture_map);
     defer w.deinit();
-    try load(&w);
-    try std.testing.expect(clearStrike(v(-100, 1, -100), v(-99, 1, -100)));
-    try std.testing.expectEqual(before.len, trunk_profiles[0].len);
-    for (before.nodes[0..before.len], trunk_profiles[0].nodes[0..before.len]) |a, b| try std.testing.expectEqual(a.p, b.p);
+    try scene.load(&w);
+    try std.testing.expect(scene.clearStrike(v(-100, 1, -100), v(-99, 1, -100)));
+    try std.testing.expectEqual(before.len, scene.trunk_profiles[0].len);
+    for (before.nodes[0..before.len], scene.trunk_profiles[0].nodes[0..before.len]) |a, b| try std.testing.expectEqual(a.p, b.p);
 }
 
 test "a blocker below the eye hides nothing past it, while one rising above the eye still does" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = try world.loadBundled(world.cliffs_fixture);
     defer w.deinit();
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
-    applyTrunks(.{});
+    try scene.load(&w);
+    scene.applyTrunks(.{});
     var wall_top = -std.math.inf(f32);
-    for (blocks()) |box| wall_top = @max(wall_top, box.top);
+    for (scene.blocks()) |box| wall_top = @max(wall_top, box.top);
     const above = v(2.5, terrain.step, -1);
-    try std.testing.expect(wall_top < sightEye(above));
-    try std.testing.expectEqual(clear_sight, sightCoverage(above, v(-4, 0, -1)));
-    try std.testing.expectEqual(blocked_sight, sightCoverage(v(-0.5, 0, -1), v(-4, 0, -1)));
-    const trunk = trees()[1];
-    try std.testing.expect(trunk_tops[1] > sightEye(above));
-    try std.testing.expectEqual(blocked_sight, sightCoverage(v(2.5, terrain.step, trunk.z), v(-3.5, 0, trunk.z)));
+    try std.testing.expect(wall_top < scene.sight().sightEye(above));
+    try std.testing.expectEqual(clear_sight, scene.sight().sightCoverage(above, v(-4, 0, -1)));
+    try std.testing.expectEqual(blocked_sight, scene.sight().sightCoverage(v(-0.5, 0, -1), v(-4, 0, -1)));
+    const trunk = scene.trees()[1];
+    try std.testing.expect(scene.trunk_tops[1] > scene.sight().sightEye(above));
+    try std.testing.expectEqual(blocked_sight, scene.sight().sightCoverage(v(2.5, terrain.step, trunk.z), v(-3.5, 0, trunk.z)));
 }
 
 test "a merged ruin box stands as tall as the tallest stone it covers below body height" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = world.World{};
     defer w.deinit();
     _ = try w.add(.{ .kind = .wall, .x = 0, .z = 0, .shape = .{ .w = 1.6, .d = 0.45, .top = 2.2 } });
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
+    try scene.load(&w);
     const fabric = masonry.Fabric.build(siteOf(w.placements.items[0]));
     var tallest: f32 = masonry.floor_y;
     for (fabric.stones[0..fabric.count]) |stone| if (stone.localFootprint(masonry.body_height)) |foot| {
         tallest = @max(tallest, foot.top);
     };
     var top: f32 = masonry.floor_y;
-    for (blocks()) |box| top = @max(top, box.top);
+    for (scene.blocks()) |box| top = @max(top, box.top);
     try std.testing.expectEqual(tallest, top);
 }
 
 test "strikes can skim the gatepost face and cross over brazier rims" {
-    const gate = gates()[0];
+    const scene = try testArena();
+    defer scene.destroy();
+    const gate = scene.gates()[0];
     const front = gate.z + pillar_depth / 2;
-    try std.testing.expect(!clearStrike(v(0, lintel_y, gate.z - 1), v(0, lintel_y, gate.z + 1)));
-    try std.testing.expect(!clearStrike(v(0.7, 1, front - 0.002), v(2.1, 1, front - 0.002)));
-    try std.testing.expect(clearStrike(v(0.7, 1, front + 0.002), v(2.1, 1, front + 0.002)));
-    const b = braziers()[0].pos;
-    try std.testing.expect(!clearStrike(v(b.x - 1, 0.3, b.z), v(b.x + 1, 0.3, b.z)));
-    try std.testing.expect(clearStrike(v(b.x - 1, b.y, b.z), v(b.x + 1, b.y, b.z)));
-    try std.testing.expect(clearStrike(v(b.x - 1, 0.05, b.z + 0.36), v(b.x + 1, 0.05, b.z + 0.36)));
+    try std.testing.expect(!scene.clearStrike(v(0, lintel_y, gate.z - 1), v(0, lintel_y, gate.z + 1)));
+    try std.testing.expect(!scene.clearStrike(v(0.7, 1, front - 0.002), v(2.1, 1, front - 0.002)));
+    try std.testing.expect(scene.clearStrike(v(0.7, 1, front + 0.002), v(2.1, 1, front + 0.002)));
+    const b = scene.braziers()[0].pos;
+    try std.testing.expect(!scene.clearStrike(v(b.x - 1, 0.3, b.z), v(b.x + 1, 0.3, b.z)));
+    try std.testing.expect(scene.clearStrike(v(b.x - 1, b.y, b.z), v(b.x + 1, b.y, b.z)));
+    try std.testing.expect(scene.clearStrike(v(b.x - 1, 0.05, b.z + 0.36), v(b.x + 1, 0.05, b.z + 0.36)));
 }
 
 test "a seated brazier carries its light, strikes and walking footprint through its pose" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = world.World{};
     defer w.deinit();
     _ = try w.add(.{ .kind = .brazier, .x = 3, .z = 2, .yaw = 45, .lean = 30, .lean_dir = 90, .scale = 2, .lift = 1 });
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
-    const bowl = braziers()[0];
+    try scene.load(&w);
+    const bowl = scene.braziers()[0];
     try std.testing.expectApproxEqAbs(@as(f32, 3 + (brazier_y - floor_y)), bowl.pos.x, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 2), bowl.pos.z, 0.0001);
     const p = v(0.12, 0.35, -0.21);
@@ -1700,21 +1154,19 @@ test "a seated brazier carries its light, strikes and walking footprint through 
     try std.testing.expectApproxEqAbs(p.x, back.x, 0.0001);
     try std.testing.expectApproxEqAbs(p.y, back.y, 0.0001);
     try std.testing.expectApproxEqAbs(p.z, back.z, 0.0001);
-    try std.testing.expect(!clearStrike(bowl.world(v(-1, 0.3, 0)), bowl.world(v(1, 0.3, 0))));
-    try std.testing.expect(clearStrike(bowl.world(v(-1, brazier_y, 0)), bowl.world(v(1, brazier_y, 0))));
-    const contact = move(v(bowl.contact.x, 0, 5), bowl.contact);
+    try std.testing.expect(!scene.clearStrike(bowl.world(v(-1, 0.3, 0)), bowl.world(v(1, 0.3, 0))));
+    try std.testing.expect(scene.clearStrike(bowl.world(v(-1, brazier_y, 0)), bowl.world(v(1, brazier_y, 0))));
+    const contact = scene.move(v(bowl.contact.x, 0, 5), bowl.contact);
     try std.testing.expectApproxEqAbs(actor_radius + bowl.radius, distXZ(contact, bowl.contact), 0.0001);
 }
 
 test "a wall at yaw 30 blocks a segment through its centre and admits one just past its rotated end" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = world.World{};
     defer w.deinit();
     _ = try w.add(.{ .kind = .wall, .x = 2, .z = -1, .yaw = 30, .shape = .{ .w = 1.6, .d = 0.45, .top = 2.2 } });
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
+    try scene.load(&w);
     const turn = masonry.Turn.of(30);
     const run = turn.apply(1, 0);
     const through = turn.apply(0, 1);
@@ -1726,32 +1178,63 @@ test "a wall at yaw 30 blocks a segment through its centre and admits one just p
     }.at;
     const a = offsetAlong(center, run, through, 0, -2);
     const b = offsetAlong(center, run, through, 0, 2);
-    try std.testing.expect(!clearWalk(a, b));
-    try std.testing.expectEqual(blocked_sight, sightCoverage(a, b));
-    try std.testing.expect(!clearStrike(v(a.x, 0.8, a.z), v(b.x, 0.8, b.z)));
-    const stopped = move(a, b);
+    try std.testing.expect(!scene.clearWalk(a, b));
+    try std.testing.expectEqual(blocked_sight, scene.sight().sightCoverage(a, b));
+    try std.testing.expect(!scene.clearStrike(v(a.x, 0.8, a.z), v(b.x, 0.8, b.z)));
+    const stopped = scene.move(a, b);
     try std.testing.expectApproxEqAbs(@as(f32, 0.45 + actor_radius), -(through.x * (stopped.x - center.x) + through.y * (stopped.z - center.z)), 0.001);
     const past = 1.6 + actor_radius + 0.05;
     const c = offsetAlong(center, run, through, past, -2);
     const d = offsetAlong(center, run, through, past, 2);
-    try std.testing.expect(clearWalk(c, d));
-    try std.testing.expectEqual(clear_sight, sightCoverage(c, d));
-    try std.testing.expect(clearStrike(v(c.x, 0.8, c.z), v(d.x, 0.8, d.z)));
-    try std.testing.expectApproxEqAbs(d.x, move(c, d).x, 0.0001);
-    const detour = pursuitTarget(a, b, false);
-    try std.testing.expect(clearWalk(a, detour) and distXZ(detour, b) > 0.1);
+    try std.testing.expect(scene.clearWalk(c, d));
+    try std.testing.expectEqual(clear_sight, scene.sight().sightCoverage(c, d));
+    try std.testing.expect(scene.clearStrike(v(c.x, 0.8, c.z), v(d.x, 0.8, d.z)));
+    try std.testing.expectApproxEqAbs(d.x, scene.move(c, d).x, 0.0001);
+    const detour = scene.pursuitTarget(a, b, false);
+    try std.testing.expect(scene.clearWalk(a, detour) and distXZ(detour, b) > 0.1);
 }
 
 test "a loaded map's floor rectangle clamps movement at its own edge" {
+    const scene = try testArena();
+    defer scene.destroy();
     var w = world.World{ .floor_w = 20, .floor_d = 12 };
     defer w.deinit();
-    try load(&w);
-    defer {
-        loaded = false;
-        ensure();
-    }
-    const stopped = move(v(0, 0, 0), v(30, 0, 30));
+    try scene.load(&w);
+    const stopped = scene.move(v(0, 0, 0), v(30, 0, 30));
     try std.testing.expectApproxEqAbs(@as(f32, 10 - actor_radius), stopped.x, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 6 - actor_radius), stopped.z, 0.0001);
-    try std.testing.expectEqual(@as(usize, 0), blocks().len);
+    try std.testing.expectEqual(@as(usize, 0), scene.blocks().len);
+}
+
+test "independent arenas publish only successful loads" {
+    const play = try testArena();
+    defer play.destroy();
+    const editor = try Arena.create();
+    defer editor.destroy();
+    var wet = try world.loadBundled(world.terrain_fixture);
+    defer wet.deinit();
+    try editor.loadEditor(&wet);
+    try std.testing.expectEqual(play.version(), editor.version());
+    try std.testing.expect(play.groundMap().serial != editor.groundMap().serial);
+    const ground = play.groundMap();
+    const graph = play.navigation.routes.points.ptr;
+    const gate = play.gates()[0];
+    const from = v(gate.x + pillar_x, 0, gate.z - 2);
+    const target = v(from.x, 0, gate.z + 2);
+    const detour = play.pursuitTarget(from, target, false);
+    const revision = play.groundMap().serial;
+    const start = play.heroStart();
+    try std.testing.expect(editor.groundMap().wet(0, -7));
+    try std.testing.expect((try play.loadPlaytest(&wet, v(0, 0, -7))) == null);
+    var invalid = world.World{};
+    defer invalid.deinit();
+    for (0..max_gates + 1) |_| _ = try invalid.add(.{ .kind = .gate, .x = 0, .z = 0 });
+    try std.testing.expectError(error.TooManyGates, play.load(&invalid));
+    try std.testing.expect(play.groundMap() == ground and play.navigation.routes.points.ptr == graph);
+    try std.testing.expectEqual(start, play.heroStart());
+    try std.testing.expectEqual(detour, play.pursuitTarget(from, target, false));
+    try std.testing.expectEqual(revision, play.groundMap().serial);
+    try std.testing.expectEqual(editor.version(), play.version());
+    try play.loadEditor(&wet);
+    try std.testing.expectEqual(editor.version() + 1, play.version());
 }

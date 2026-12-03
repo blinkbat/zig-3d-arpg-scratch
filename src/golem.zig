@@ -1,3 +1,4 @@
+const arena = @import("arena.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const paper = @import("paper.zig");
@@ -41,7 +42,7 @@ const drip = Part.drips.pigment();
 const sclera = 0xf1ebdd;
 const pupil = 0x1b1512;
 const ink = 0x2a201a;
-const tell_glow = 0xffa153;
+const tell_glow = paper.tell_glow;
 
 // A foot bears weight while its thigh sweeps back.
 fn planted(phase: f32) bool {
@@ -249,7 +250,7 @@ fn cocked(base: Pose, blow: Blow) Pose {
 
 // Where the slam's fist comes down: its lane's far end, short of an opponent standing at the reach.
 pub fn slamLanding() V {
-    return v(0, knuckle, (game.tuning(.golem).blows[@intFromEnum(Blow.slam)].reach - fist_radius - @import("arena.zig").actor_radius) / scale);
+    return v(0, knuckle, (game.tuning(.golem).blows[@intFromEnum(Blow.slam)].reach - fist_radius - arena.actor_radius) / scale);
 }
 
 fn struck(base: Pose, blow: Blow) Pose {
@@ -355,11 +356,19 @@ fn lump(d: V, seed: f32) f32 {
     return 1 + 0.075 * @sin(5.1 * d.x + seed) * @cos(4.3 * d.y - 1.7 * seed) + 0.055 * @sin(6.7 * d.z + 2.3 * seed);
 }
 
-const Frame = struct { x: V, y: V, z: V };
+const Frame = struct {
+    x: V,
+    y: V,
+    z: V,
+
+    fn point(f: Frame, center: V, d: V) V {
+        return along(along(along(center, f.x, d.x), f.y, d.y), f.z, d.z);
+    }
+};
 
 fn frameAlong(axis: V) Frame {
     const z = vm.vector3Normalize(axis);
-    const x = vm.vector3Normalize(along(v(1, 0, 0), z, -z.x));
+    const x = paper.orthogonal(v(1, 0, 0), z);
     return .{ .x = x, .y = vm.vector3CrossProduct(z, x), .z = z };
 }
 
@@ -377,7 +386,7 @@ fn blob(p: Paper, center: V, f: Frame, radii: V, seed: f32, color: u24, shade: u
             const a = (@as(f32, @floatFromInt(i)) + 0.5 * @as(f32, @floatFromInt(row % 2))) * tau / sides;
             const d = v(@sin(phi) * @cos(a), -@cos(phi), @sin(phi) * @sin(a));
             const k = lump(d, seed);
-            point.* = along(along(along(center, f.x, radii.x * d.x * k), f.y, radii.y * d.y * k), f.z, radii.z * d.z * k);
+            point.* = f.point(center, vm.vector3Scale(vm.vector3Multiply(radii, d), k));
         }
         if (row == 1) p.fan(bottom, &ring, shade) else p.join(&previous, &ring, if (row == 2) shade else color);
         previous = ring;
@@ -389,7 +398,7 @@ fn blob(p: Paper, center: V, f: Frame, radii: V, seed: f32, color: u24, shade: u
 fn onBlob(center: V, f: Frame, radii: V, seed: f32, d: V) V {
     const n = vm.vector3Normalize(d);
     const k = 1.07 * lump(n, seed);
-    return along(along(along(center, f.x, radii.x * n.x * k), f.y, radii.y * n.y * k), f.z, radii.z * n.z * k);
+    return f.point(center, vm.vector3Scale(vm.vector3Multiply(radii, n), k));
 }
 
 fn limb(p: Paper, points: []const V, radii: []const f32, seed: f32, color: u24) void {
@@ -467,11 +476,8 @@ fn leg(p: Pose, side: f32) Leg {
         ankle.y = ankle_y;
         ankle.z += p.pace * (plantedAhead(phase) - reachAhead(phase));
     } else ankle.y = std.math.lerp(ankle_y, @max(ankle_y + swingLift(phase), ankle.y), p.pace);
-    const line = vm.vector3Subtract(ankle, hip);
-    const aim = vm.vector3Normalize(line);
-    const span = @min(vm.vector3Length(line), leg_length - 0.0001);
-    const pole = vm.vector3Normalize(along(v(0, 0, 1), aim, -aim.z));
-    return .{ .hip = hip, .knee = paper.bendPoint(hip, aim, span, thigh, shin, pole), .ankle = along(hip, aim, span), .pitch = p.pace * (a.foot + 0.18 * bend) };
+    const solved = paper.twoBone(hip, ankle, thigh, shin, v(0, 0, 1));
+    return .{ .hip = hip, .knee = solved.middle, .ankle = solved.end, .pitch = p.pace * (a.foot + 0.18 * bend) };
 }
 
 const Build = struct { radii: [5]f32, foot: V };
@@ -490,7 +496,6 @@ fn legs(p: Paper) void {
         blob(skin, along(along(l.ankle, foot.y, -0.033), foot.z, 0.08), foot, frame.foot, 5 + side, mud, mud_dark);
         const out = v(side, 0, 0);
         dribble(body, along(along(vm.vector3Lerp(l.knee, l.ankle, 0.15), out, frame.radii[3] - 0.01), v(0, 0, 1), 0.04), 0.12, 0.035);
-        if (side < 0) dribble(body, along(vm.vector3Lerp(l.hip, l.knee, 0.35), v(-0.6, 0, 0.8), 0.18), 0.1, 0.03);
         if (side > 0) dribble(body, along(vm.vector3Lerp(l.knee, l.ankle, 0.55), v(0.3, 0, 0.95), 0.16), 0.09, 0.028);
     }
 }
@@ -534,9 +539,10 @@ fn trunk(p: Paper) void {
     skin.fan(mound_center, &under, mud_dark);
     blob(skin, v(0.58, 1.56, 0.03), level_frame, v(0.22, 0.2, 0.22), 4.1, mud, mud_dark);
     omega(p, v(-0.65, 1.96, 0.31), v(1, 0, 0), v(0, 1, 0), 0.07);
-    for ([_][3]f32{ .{ 0.56, 1.62, 0.17 }, .{ 0.46, 1.36, 0.3 }, .{ 0.05, 1.02, 0.33 }, .{ -0.3, 1.6, 0.36 }, .{ -0.42, 1.98, 0.3 } }, 0..) |at, i| {
-        dribble(p, v(at[0], at[1], at[2]), 0.09 + 0.02 * @as(f32, @floatFromInt(i % 3)), 0.032);
-    }
+    dribble(p, v(0.56, 1.62, 0.17), 0.09, 0.032);
+    dribble(p, v(0.46, 1.36, 0.3), 0.11, 0.032);
+    dribble(p, v(-0.3, 1.6, 0.36), 0.09, 0.032);
+    dribble(p, v(-0.42, 1.98, 0.3), 0.11, 0.032);
 }
 
 fn face(p: Paper, glare: bool) void {
@@ -584,14 +590,9 @@ fn shortArm(p: Paper) void {
     const body = in(p, .body);
     const skin = body.painted(.mud);
     const shoulder = pose.torso(arm_socket);
-    var hand = pose.torso(pose.hand);
-    const line = vm.vector3Subtract(hand, shoulder);
-    const aim = vm.vector3Normalize(line);
-    const span = @min(vm.vector3Length(line), upper_arm + forearm - 0.0001);
-    hand = along(shoulder, aim, span);
-    const pole = v(0.6, -0.3, -0.75);
-    const out = vm.vector3Normalize(along(pole, aim, -vm.vector3DotProduct(pole, aim)));
-    const elbow = paper.bendPoint(shoulder, aim, span, upper_arm, forearm, out);
+    const solved = paper.twoBone(shoulder, pose.torso(pose.hand), upper_arm, forearm, v(0.6, -0.3, -0.75));
+    const hand = solved.end;
+    const elbow = solved.middle;
     const wrist = along(elbow, vm.vector3Normalize(vm.vector3Subtract(hand, elbow)), forearm - 0.08);
     limb(skin, &.{ shoulder, elbow, wrist }, &.{ 0.15, 0.13, 0.11 }, 6.2, mud);
     const grip = frameAlong(vm.vector3Subtract(hand, elbow));
@@ -629,8 +630,7 @@ fn pillarShape(pose: Pose) Pillar {
 
 const slam_margin: f32 = 0.12;
 
-pub fn slamImpact(foe: game.Foe, time: f32, target: V, effects: *@import("fx.zig").Effects) bool {
-    const arena = @import("arena.zig");
+pub fn slamImpact(foe: game.Foe, time: f32, target: V, effects: *@import("fx.zig").Effects, area: *arena.Arena) bool {
     const pose = of(foe, time);
     const arm = pillarShape(pose);
     var hit = false;
@@ -642,14 +642,14 @@ pub fn slamImpact(foe: game.Foe, time: f32, target: V, effects: *@import("fx.zig
         hit = hit or arena.distSquaredXZ(nearest, target) <= radius * radius;
         const side: f32 = if (i % 2 == 0) 1 else -1;
         const outward = v(foe.face.z * side, 0, -foe.face.x * side);
-        effects.burstScaled(.dust, v(at.x, arena.rise(at.x, at.z), at.z), outward, 11, 1.2, 2.4);
+        effects.burstScaled(.dust, v(at.x, area.rise(at.x, at.z), at.z), outward, 11, 1.2, 2.4);
         previous = at;
     }
     const fist = pose.world(pose.fist());
-    const ground = v(fist.x, arena.rise(fist.x, fist.z), fist.z);
+    const ground = v(fist.x, area.rise(fist.x, fist.z), fist.z);
     effects.burstScaled(.dust, ground, v(0, 0, 0), 48, 1.8, 3.2);
     effects.burst(.mud, ground, foe.face, 18, 1.25);
-    effects.stain(ground, foe.face, fist_radius * 1.6, .mud);
+    effects.stain(ground, foe.face, fist_radius * 1.6, .mud, area);
     return hit or arena.distXZ(fist, target) <= fist_radius + arena.actor_radius + slam_margin;
 }
 
@@ -791,7 +791,7 @@ test "the slam's fist comes down on the ground at the far end of its lane" {
     try std.testing.expect(airborne.hop * scale > 0.23 and pose.hop < 0.001);
     try std.testing.expectApproxEqAbs(fist_radius, fist.y, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0), fist.x, 0.001);
-    try std.testing.expectApproxEqAbs(slam.reach - fist_radius - @import("arena.zig").actor_radius, fist.z, 0.001);
+    try std.testing.expectApproxEqAbs(slam.reach - fist_radius - arena.actor_radius, fist.z, 0.001);
     const raised = of(golemAt(.windup, .slam, 0.8), 0);
     try std.testing.expect(raised.world(raised.fist()).y > 4);
     const dragged = of(golemAt(.recover, .slam, 0.3), 0);
@@ -799,6 +799,8 @@ test "the slam's fist comes down on the ground at the far end of its lane" {
 }
 
 test "the slam hits along the posed arm and kicks up dust even on a miss" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var foe = golemAt(.recover, .slam, 0);
     foe.pos = v(2, 0, -1);
     for ([_]V{ v(0, 0, 1), v(1, 0, 0) }) |facing| {
@@ -806,10 +808,10 @@ test "the slam hits along the posed arm and kicks up dust even on a miss" {
         const pose = of(foe, 1.2);
         const arm = pillarShape(pose);
         var fx = @import("fx.zig").Effects{};
-        for (arm.points) |point| try std.testing.expect(slamImpact(foe, 1.2, pose.world(point), &fx));
-        try std.testing.expect(slamImpact(foe, 1.2, pose.world(pose.fist()), &fx));
+        for (arm.points) |point| try std.testing.expect(slamImpact(foe, 1.2, pose.world(point), &fx, area));
+        try std.testing.expect(slamImpact(foe, 1.2, pose.world(pose.fist()), &fx, area));
         fx = .{};
-        try std.testing.expect(!slamImpact(foe, 1.2, along(foe.pos, facing, -2), &fx));
+        try std.testing.expect(!slamImpact(foe, 1.2, along(foe.pos, facing, -2), &fx, area));
         var dust: usize = 0;
         var splash: usize = 0;
         for (fx.particles[0..fx.next_particle]) |piece| {

@@ -77,6 +77,16 @@ pub const Block = struct {
         return @abs(l.x) <= b.w and @abs(l.y) <= b.d;
     }
 
+    pub fn near(b: Block, x: f32, z: f32, pad: f32) bool {
+        return @abs(x - b.x) < b.extentX() + pad and @abs(z - b.z) < b.extentZ() + pad;
+    }
+
+    pub fn within(b: Block, x: f32, z: f32, pad: f32) bool {
+        if (!b.near(x, z, pad)) return false;
+        const l = b.local(x, z);
+        return @abs(l.x) < b.w + pad and @abs(l.y) < b.d + pad;
+    }
+
     pub fn extentX(b: Block) f32 {
         return @abs(b.turn.c) * b.w + @abs(b.turn.s) * b.d;
     }

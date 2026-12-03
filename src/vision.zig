@@ -78,8 +78,6 @@ pub const TerrainFade = struct {
 };
 
 // Games and capture fixtures can be copied, reset, and rendered out of order.
-var next_version = std.atomic.Value(u64).init(1);
-
 pub fn changedRows(uploaded: *const RowVersions, current: *const RowVersions) ?struct { first: usize, end: usize } {
     const first = std.mem.indexOfDiff(u64, uploaded, current) orelse return null;
     var end: usize = side;
@@ -191,31 +189,31 @@ const FireLines = struct {
     end_column: [arena.max_braziers]usize = @splat(0),
     row: [arena.max_braziers]?arena.SightBlocks = @splat(null),
 
-    fn prepareColumns(lines: *FireLines, columns: CellRange) void {
-        for (arena.braziers(), 0..) |brazier, i| {
+    fn prepareColumns(lines: *FireLines, columns: CellRange, area: *arena.Arena) void {
+        for (area.braziers(), 0..) |brazier, i| {
             const fire = brazier.pos;
             const near = CellRange.cover(fire.x - fire_reach, fire.x + fire_reach);
             lines.first_column[i] = @max(near.start, columns.start);
             lines.end_column[i] = @min(near.end, columns.end, lines.first_column[i] + fire_columns);
             for (lines.first_column[i]..@max(lines.first_column[i], lines.end_column[i])) |x| {
-                scratch_fire_columns[i][x - lines.first_column[i]] = arena.sightBlocks(.x, fire.x, cellCenter(x));
+                scratch_fire_columns[i][x - lines.first_column[i]] = area.sight().sightBlocks(.x, fire.x, cellCenter(x));
             }
         }
     }
 
-    fn prepareRow(lines: *FireLines, world_z: f32) void {
-        for (arena.braziers(), 0..) |brazier, i| {
+    fn prepareRow(lines: *FireLines, world_z: f32, area: *arena.Arena) void {
+        for (area.braziers(), 0..) |brazier, i| {
             const fire = brazier.pos;
-            lines.row[i] = if (@abs(world_z - fire.z) < fire_reach) arena.sightBlocks(.z, fire.z, world_z) else null;
+            lines.row[i] = if (@abs(world_z - fire.z) < fire_reach) area.sight().sightBlocks(.z, fire.z, world_z) else null;
         }
     }
 
-    fn coverage(lines: *const FireLines, i: usize, fire: V, at: V, x: usize) arena.Coverage {
-        const row = &(lines.row[i] orelse return arena.sightTransmission(fire, at));
-        if (x < lines.first_column[i] or x >= lines.end_column[i]) return arena.sightTransmission(fire, at);
+    fn coverage(lines: *const FireLines, i: usize, fire: V, at: V, x: usize, area: *arena.Arena) arena.Coverage {
+        const row = if (lines.row[i]) |*r| r else return area.sight().sightTransmission(fire, at);
+        if (x < lines.first_column[i] or x >= lines.end_column[i]) return area.sight().sightTransmission(fire, at);
         var mask: arena.SightBlocks = undefined;
         mask.intersect(&scratch_fire_columns[i][x - lines.first_column[i]], row);
-        return arena.gridSightCoverage(fire, at, &mask);
+        return area.sight().gridSightCoverage(fire, at, &mask);
     }
 };
 
@@ -225,14 +223,14 @@ var cliff_ranges: [ray_count]f32 = undefined;
 var overlooked_from: [2]f32 = .{ std.math.nan(f32), 0 };
 var overlooked_map: u64 = 0;
 
-fn sampleCliffRange(origin: [2]f32, height: f32, index: i32, distance: f32) f32 {
+fn sampleCliffRange(origin: [2]f32, height: f32, index: i32, distance: f32, area: *arena.Arena) f32 {
     const slot: usize = @intCast(@mod(index, ray_count));
     const range = &cliff_ranges[slot];
     if (range.* < 0) {
         const angle = @as(f32, @floatFromInt(slot)) / angular_scale;
         const dx = @cos(angle);
         const dz = @sin(angle);
-        const ground = arena.groundMap();
+        const ground = area.groundMap();
         var near: f32 = 0;
         range.* = day_radius + terrain.cell;
         while (near < day_radius) : (near += cell_size) {
@@ -249,12 +247,12 @@ fn sampleCliffRange(origin: [2]f32, height: f32, index: i32, distance: f32) f32 
     return 1 - arena.ease(distance - range.*, 0, terrain.cell);
 }
 
-fn terrainCoverage(origin: V, at: V, height: f32) f32 {
+fn terrainCoverage(origin: V, at: V, height: f32, area: *arena.Arena) f32 {
     const from = [2]f32{ origin.x, origin.z };
-    if (!std.meta.eql(overlooked_from, from) or overlooked_map != arena.version()) {
+    if (!std.meta.eql(overlooked_from, from) or overlooked_map != area.groundMap().serial) {
         @memset(&cliff_ranges, -1);
         overlooked_from = from;
-        overlooked_map = arena.version();
+        overlooked_map = area.groundMap().serial;
     }
     const distance = arena.distXZ(at, origin);
     const ray = std.math.atan2(at.z - origin.z, at.x - origin.x) * angular_scale;
@@ -264,19 +262,19 @@ fn terrainCoverage(origin: V, at: V, height: f32) f32 {
     for (0..8) |i| {
         const offset = @as(i32, @intCast(i)) - 3;
         const weight = @max(0, 4 - @abs(@as(f32, @floatFromInt(offset)) - fraction));
-        coverage += weight * sampleCliffRange(from, height, base + offset, distance);
+        coverage += weight * sampleCliffRange(from, height, base + offset, distance, area);
     }
     return coverage / 16;
 }
 
-fn sight(origin: V, at: V, reach: f32, grid: ?Grid) Sight {
+fn sight(origin: V, at: V, reach: f32, grid: ?Grid, area: *arena.Arena) Sight {
     const d2 = arena.distSquaredXZ(origin, at);
     if (d2 >= day_radius * day_radius) return .{};
-    const eye = if (grid) |g| g.terrain_eye else arena.groundMap().occludableEye(origin.x, origin.z);
+    const eye = if (grid) |g| g.terrain_eye else area.groundMap().occludableEye(origin.x, origin.z);
     const exposure: f32 = if (eye) |height| exposure: {
-        const coverage = terrainCoverage(origin, at, height);
+        const coverage = terrainCoverage(origin, at, height, area);
         if (grid != null) break :exposure coverage;
-        break :exposure @floatFromInt(@intFromBool(coverage >= 0.5 and arena.groundMap().rise(at.x, at.z) <= height));
+        break :exposure @floatFromInt(@intFromBool(coverage >= 0.5 and area.groundMap().rise(at.x, at.z) <= height));
     } else 1;
     if (exposure <= 0) return .{};
     const inner = reach * (1 - falloff_fraction);
@@ -285,18 +283,18 @@ fn sight(origin: V, at: V, reach: f32, grid: ?Grid) Sight {
     var object_light = local;
     if (local < 1 and reach < day_radius) {
         const limit = falloff(@sqrt(d2), day_radius);
-        for (arena.braziers(), 0..) |brazier, i| {
+        for (area.braziers(), 0..) |brazier, i| {
             const fire = brazier.pos;
             const fire_d2 = arena.distSquaredXZ(fire, at);
             if (fire_d2 >= fire_reach * fire_reach) continue;
             const power = limit * falloff(@sqrt(fire_d2), fire_reach);
-            const lamp = if (grid) |g| g.fires.coverage(i, fire, at, g.column) else arena.sightTransmission(fire, at);
+            const lamp = if (grid) |g| g.fires.coverage(i, fire, at, g.column, area) else area.sight().sightTransmission(fire, at);
             ground_light = @max(ground_light, power * lamp.ground);
             object_light = @max(object_light, power * lamp.object);
         }
     }
     if (object_light <= 0 and ground_light <= 0) return .{};
-    const cover = if (grid) |g| arena.gridSightCoverage(origin, at, g.hero) else arena.sightTransmission(origin, at);
+    const cover = if (grid) |g| area.sight().gridSightCoverage(origin, at, g.hero) else area.sight().sightTransmission(origin, at);
     return .{
         .ground = arena.toByte(ground_light * cover.ground * exposure),
         .object = arena.toByte(object_light * cover.object * exposure),
@@ -304,6 +302,8 @@ fn sight(origin: V, at: V, reach: f32, grid: ?Grid) Sight {
 }
 
 // Sight is revealed from the main thread only.
+var next_version = std.atomic.Value(u64).init(1);
+
 var scratch_columns: [side]arena.SightBlocks = undefined;
 
 pub const Vision = struct {
@@ -330,14 +330,14 @@ pub const Vision = struct {
     const reach_tolerance: f32 = 0.01;
 
     // Record intermediate positions when several simulation ticks precede one draw.
-    pub fn track(self: *Vision, pos: V) void {
+    pub fn track(self: *Vision, pos: V, area: *arena.Arena) void {
         if (self.observer) |last| {
             if (arena.distSquaredXZ(last, pos) < cell_size * cell_size and @abs(self.revealed_reach - self.reach) < reach_tolerance) return;
         }
-        self.reveal(pos);
+        self.reveal(pos, area);
     }
 
-    pub fn reveal(self: *Vision, pos: V) void {
+    pub fn reveal(self: *Vision, pos: V, area: *arena.Arena) void {
         const last = self.observer orelse pos;
         if (self.observer != null and last.x == pos.x and last.z == pos.z and @abs(self.revealed_reach - self.reach) < reach_tolerance) return;
         self.observer = pos;
@@ -345,7 +345,7 @@ pub const Vision = struct {
         var radius = self.reach;
         if (radius < day_radius) {
             const limit = day_radius + fire_reach;
-            for (arena.braziers()) |b| {
+            for (area.braziers()) |b| {
                 if (arena.distSquaredXZ(b.pos, pos) <= limit * limit) {
                     radius = day_radius;
                     break;
@@ -360,32 +360,32 @@ pub const Vision = struct {
         const version = next_version.fetchAdd(1, .monotonic);
         // Rays to a column share the same X bounds, and rays to a row share the same Z bounds.
         const column_blocks = &scratch_columns;
-        for (columns.start..columns.end) |x| column_blocks[x] = arena.sightBlocks(.x, pos.x, cellCenter(x));
+        for (columns.start..columns.end) |x| column_blocks[x] = area.sight().sightBlocks(.x, pos.x, cellCenter(x));
         const night = self.reach < day_radius and radius == day_radius;
-        const terrain_eye = arena.groundMap().occludableEye(pos.x, pos.z);
+        const terrain_eye = area.groundMap().occludableEye(pos.x, pos.z);
         var fires = FireLines{};
-        if (night) fires.prepareColumns(columns);
+        if (night) fires.prepareColumns(columns, area);
         var mask: arena.SightBlocks = undefined;
         for (rows.start..rows.end) |z| {
             const world_z = cellCenter(z);
             const span_x = circleSpan(last, pos, world_z, swept_radius) orelse continue;
-            const row_blocks = arena.sightBlocks(.z, pos.z, world_z);
-            if (night) fires.prepareRow(world_z);
+            const row_blocks = area.sight().sightBlocks(.z, pos.z, world_z);
+            if (night) fires.prepareRow(world_z, area);
             var changed = false;
             for (@max(columns.start, span_x.start)..@min(columns.end, span_x.end)) |x| {
                 const pixel = &self.pixels[z * side + x];
                 const previous: u32 = @bitCast(pixel.*);
                 const point = V.init(cellCenter(x), 0, world_z);
                 mask.intersect(&column_blocks[x], &row_blocks);
-                sight(pos, point, self.reach, .{ .hero = &mask, .terrain_eye = terrain_eye, .column = x, .fires = &fires }).record(pixel);
+                sight(pos, point, self.reach, .{ .hero = &mask, .terrain_eye = terrain_eye, .column = x, .fires = &fires }, area).record(pixel);
                 changed = (@as(u32, @bitCast(pixel.*)) != previous) or changed;
             }
             if (changed) self.row_versions[z] = version;
         }
     }
 
-    pub fn canSee(self: *const Vision, pos: V, target: V) bool {
-        return self.visibility(pos, target) > 0;
+    pub fn canSee(self: *const Vision, pos: V, target: V, area: *arena.Arena) bool {
+        return self.visibility(pos, target, area) > 0;
     }
 
     // The editor sees the whole floor: every cell known and lit, every foe shown.
@@ -394,10 +394,10 @@ pub const Vision = struct {
         self.fillRows(0, side, .white);
     }
 
-    pub fn visibility(self: *const Vision, pos: V, target: V) f32 {
+    pub fn visibility(self: *const Vision, pos: V, target: V, area: *arena.Arena) f32 {
         if (self.everything) return 1;
         if (pixelIndex(target) == null) return 0;
-        return @as(f32, @floatFromInt(sight(pos, target, self.reach, null).object)) / 255;
+        return @as(f32, @floatFromInt(sight(pos, target, self.reach, null, area).object)) / 255;
     }
 
     pub fn groundVisibility(self: *const Vision, target: V) f32 {
@@ -408,14 +408,16 @@ pub const Vision = struct {
 };
 
 test "changed fog rows follow copied games, resets and alternating captures" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var fog = Vision{};
     var uploaded = fog.row_versions;
     try std.testing.expect(changedRows(&uploaded, &fog.row_versions) == null);
-    fog.reveal(V.init(0, 0, 0));
+    fog.reveal(V.init(0, 0, 0), area);
     const initial = changedRows(&uploaded, &fog.row_versions).?;
     try std.testing.expect(initial.first > 0 and initial.end < side);
     uploaded = fog.row_versions;
-    fog.reveal(V.init(0, 0, 0));
+    fog.reveal(V.init(0, 0, 0), area);
     try std.testing.expect(changedRows(&uploaded, &fog.row_versions) == null);
     var copy = fog;
     copy.fillRows(2, 4, .white);
@@ -452,67 +454,67 @@ test "a cliff shadow fades in and out and finishes while the observer stands sti
 }
 
 test "sight reveals the first pillar, hides ground behind it, and remembers exploration until reset" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var fog = Vision{};
-    const gate = arena.gates()[0];
+    const gate = area.gates()[0];
     const near = V.init(gate.x + arena.pillar_x, 0, gate.z + 1.5);
     const behind = V.init(gate.x + arena.pillar_x, 0, gate.z - 0.65);
     const post = V.init(gate.x + arena.pillar_x, 0, gate.z);
-    fog.reveal(near);
-    try std.testing.expect(fog.canSee(near, post) and !fog.canSee(near, behind));
+    fog.reveal(near, area);
+    try std.testing.expect(fog.canSee(near, post, area) and !fog.canSee(near, behind, area));
     const i = pixelIndex(behind).?;
     try std.testing.expectEqual(@as(u8, 0), fog.pixels[i].r);
     const around = V.init(gate.x, 0, gate.z - 0.55);
-    fog.reveal(around);
-    try std.testing.expect(fog.canSee(around, behind));
+    fog.reveal(around, area);
+    try std.testing.expect(fog.canSee(around, behind, area));
     const remembered = fog.pixels[i].r;
     try std.testing.expect(remembered > 0);
-    fog.reveal(near);
+    fog.reveal(near, area);
     try std.testing.expectEqual(remembered, fog.pixels[i].r);
-    try std.testing.expect(!fog.canSee(near, behind));
+    try std.testing.expect(!fog.canSee(near, behind, area));
     fog = .{};
-    fog.reveal(near);
+    fog.reveal(near, area);
     try std.testing.expectEqual(@as(u8, 0), fog.pixels[i].r);
 }
 
 test "cliff visibility tapers across the lip while elevated targets stay hidden" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const maps = @import("world.zig");
-    var fixture = try maps.loadBundled(maps.fixture_map);
-    defer fixture.deinit();
     var w = maps.World{};
     for (0..terrain.side) |j| @memset(terrain.row(&w.terrain.levels, j)[terrain.side / 2 ..], 1);
-    try arena.loadEditor(&w);
-    defer arena.load(&fixture) catch unreachable;
+    try area.loadEditor(&w);
     const origin = V.init(-1, 0, 0.25);
     var fog = Vision{};
-    fog.reveal(origin);
+    fog.reveal(origin, area);
     var previous: u8 = 255;
     for (0..4) |i| {
         const p = V.init((@as(f32, @floatFromInt(i)) + 0.5) * cell_size, terrain.step, 0.25);
         const light = fog.pixels[pixelIndex(p).?].g;
         try std.testing.expect(light > 0 and light < previous);
-        try std.testing.expect(!fog.canSee(origin, p));
+        try std.testing.expect(!fog.canSee(origin, p, area));
         previous = light;
     }
 }
 
 test "an angled cliff shadow keeps its coverage along the ray beyond the bank" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const maps = @import("world.zig");
-    var fixture = try maps.loadBundled(maps.fixture_map);
-    defer fixture.deinit();
     var w = maps.World{};
     for (0..3) |j| for (0..3) |i| {
         w.terrain.levels[terrain.index(terrain.side / 2 + i, terrain.side / 2 + j)] = 1;
     };
-    try arena.loadEditor(&w);
-    defer arena.load(&fixture) catch unreachable;
+    try area.loadEditor(&w);
     const origin = V.init(-2, 0, -1);
-    const height = arena.groundMap().eye(origin.x, origin.z);
+    const height = area.groundMap().eye(origin.x, origin.z);
     var partial: usize = 0;
     for (0..300) |i| {
         const angle = 0.4 + @as(f32, @floatFromInt(i)) * 0.002;
         const direction = V.init(@cos(angle), 0, @sin(angle));
-        const near = terrainCoverage(origin, origin.add(direction.scale(5)), height);
-        const far = terrainCoverage(origin, origin.add(direction.scale(8)), height);
+        const near = terrainCoverage(origin, origin.add(direction.scale(5)), height, area);
+        const far = terrainCoverage(origin, origin.add(direction.scale(8)), height, area);
         try std.testing.expectApproxEqAbs(near, far, 0.001);
         if (near > 0.05 and near < 0.95) partial += 1;
     }
@@ -520,19 +522,18 @@ test "an angled cliff shadow keeps its coverage along the ray beyond the bank" {
 }
 
 test "terrain screens targets on the inclusive maximum floor edge" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const maps = @import("world.zig");
-    var fixture = try maps.loadBundled(maps.fixture_map);
-    defer fixture.deinit();
     var w = maps.World{ .floor_w = maps.max_floor, .floor_d = maps.max_floor };
     defer w.deinit();
     const h = w.halfX();
     w.terrain.levels[terrain.cellAt(h - terrain.cell / 2, 0.25).?] = 1;
-    try arena.loadEditor(&w);
-    defer arena.load(&fixture) catch unreachable;
+    try area.loadEditor(&w);
     const fog = Vision{};
     const origin = V.init(h - 2, 0, 0.25);
-    try std.testing.expect(!fog.canSee(origin, V.init(h, terrain.step, 0.25)));
-    try std.testing.expect(fog.canSee(V.init(h - 2, 0, 2), V.init(h, 0, 2)));
+    try std.testing.expect(!fog.canSee(origin, V.init(h, terrain.step, 0.25), area));
+    try std.testing.expect(fog.canSee(V.init(h - 2, 0, 2), V.init(h, 0, 2), area));
 }
 
 test "the sight pool widens from the lantern at dusk to its peak at noon" {
@@ -547,47 +548,53 @@ test "the sight pool widens from the lantern at dusk to its peak at noon" {
 }
 
 test "night lantern and brazier pools reveal a smaller area while daylight exploration persists" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var fog = Vision{};
     const origin = V.init(0, 0, -0.8);
     const far = V.init(0, 0, 6);
     fog.setPhase(noon, null);
-    fog.reveal(origin);
-    try std.testing.expect(fog.canSee(origin, far));
+    fog.reveal(origin, area);
+    try std.testing.expect(fog.canSee(origin, far, area));
     const i = pixelIndex(far).?;
     const explored = fog.pixels[i].r;
     fog.setPhase(midnight, 1.0 / 60.0);
     try std.testing.expect(fog.reach < day_radius and fog.reach > lantern_radius);
     fog.setPhase(midnight, null);
-    fog.reveal(origin);
-    try std.testing.expect(fog.canSee(origin, V.init(5.2, 0, -0.8)) and !fog.canSee(origin, far));
-    try std.testing.expect(fog.canSee(origin, arena.braziers()[0].pos));
+    fog.reveal(origin, area);
+    try std.testing.expect(fog.canSee(origin, V.init(5.2, 0, -0.8), area) and !fog.canSee(origin, far, area));
+    try std.testing.expect(fog.canSee(origin, area.braziers()[0].pos, area));
     try std.testing.expectEqual(explored, fog.pixels[i].r);
     try std.testing.expectEqual(@as(u8, 0), fog.pixels[i].g);
 }
 
 test "slow movement changes visibility within a single map cell" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var fog = Vision{};
     const target = V.init(8.4, 0, 0);
     const i = pixelIndex(target).?;
-    fog.reveal(V.init(0.01, 0, 0));
+    fog.reveal(V.init(0.01, 0, 0), area);
     const first = fog.pixels[i].g;
-    fog.reveal(V.init(0.09, 0, 0));
+    fog.reveal(V.init(0.09, 0, 0), area);
     try std.testing.expect(first > 0 and fog.pixels[i].g > first and fog.pixels[i].g < 255);
 }
 
 test "night brazier pools revealed with per-column masks match the unmasked sight lines" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var fog = Vision{};
     fog.setPhase(midnight, null);
     var reference: Pixels = @splat(.blank);
     var lit: usize = 0;
-    for (arena.braziers()) |brazier| {
+    for (area.braziers()) |brazier| {
         const fire = brazier.pos;
         const pos = V.init(fire.x + 4.5, 0, fire.z + 1);
-        fog.reveal(pos);
+        fog.reveal(pos, area);
         for (&reference, 0..) |*pixel, i| {
             const at = V.init(cellCenter(i % side), 0, cellCenter(i / side));
-            if (arena.distSquaredXZ(fire, at) < fire_reach * fire_reach and arena.distSquaredXZ(pos, at) > fog.reach * fog.reach) lit += @intFromBool(sight(pos, at, fog.reach, null).ground > 0);
-            sight(pos, at, fog.reach, null).record(pixel);
+            if (arena.distSquaredXZ(fire, at) < fire_reach * fire_reach and arena.distSquaredXZ(pos, at) > fog.reach * fog.reach) lit += @intFromBool(sight(pos, at, fog.reach, null, area).ground > 0);
+            sight(pos, at, fog.reach, null, area).record(pixel);
         }
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&fog.pixels));
     }
@@ -595,13 +602,15 @@ test "night brazier pools revealed with per-column masks match the unmasked sigh
 }
 
 test "bounded fog updates match the whole grid across teleports, map edges and light changes" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var fog = Vision{};
     var reference: Pixels = @splat(.blank);
     const steps = [_]struct { pos: V, phase: f32 }{
         .{ .pos = V.init(-26.5, 0, 0), .phase = noon },
         .{ .pos = V.init(-26.475, 0, 0.25), .phase = noon },
         .{ .pos = V.init(26.5, 0, 0), .phase = midnight },
-        .{ .pos = arena.braziers()[0].pos, .phase = midnight },
+        .{ .pos = area.braziers()[0].pos, .phase = midnight },
         .{ .pos = V.init(26.5, 0, 0), .phase = midnight },
         .{ .pos = V.init(26.5, 0, 0), .phase = noon },
         .{ .pos = V.init(0, 0, 26.5), .phase = noon },
@@ -609,10 +618,34 @@ test "bounded fog updates match the whole grid across teleports, map edges and l
     };
     for (steps) |step| {
         fog.setPhase(step.phase, null);
-        fog.reveal(step.pos);
+        fog.reveal(step.pos, area);
         for (&reference, 0..) |*pixel, i| {
-            sight(step.pos, V.init(cellCenter(i % side), 0, cellCenter(i / side)), fog.reach, null).record(pixel);
+            sight(step.pos, V.init(cellCenter(i % side), 0, cellCenter(i / side)), fog.reach, null, area).record(pixel);
         }
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&fog.pixels));
+    }
+}
+
+test "alternating arenas at one generation invalidate cliff rays and terrain fades" {
+    const flat = try arena.Arena.create();
+    defer flat.destroy();
+    const raised = try arena.Arena.create();
+    defer raised.destroy();
+    var w = @import("world.zig").World{};
+    try flat.loadEditor(&w);
+    for (0..terrain.side) |j| @memset(terrain.row(&w.terrain.levels, j)[terrain.side / 2 ..], 1);
+    try raised.loadEditor(&w);
+    try std.testing.expectEqual(flat.version(), raised.version());
+    const origin = V.init(-1, 0, 0.25);
+    const target = V.init(4, 0, 0.25);
+    var fog = Vision{};
+    var fade = TerrainFade{};
+    for ([_]*arena.Arena{ flat, raised, flat }) |active| {
+        const eye = active.groundMap().eye(origin.x, origin.z);
+        try std.testing.expectEqual(@as(f32, if (active == flat) 1 else 0), terrainCoverage(origin, target, eye, active));
+        const rows = fade.update(&fog, 0, active.groundMap().serial).?;
+        try std.testing.expectEqual(@as(usize, 0), rows.first);
+        try std.testing.expectEqual(side, rows.end);
+        try std.testing.expect(fade.update(&fog, 0, active.groundMap().serial) == null);
     }
 }

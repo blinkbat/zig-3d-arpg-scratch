@@ -4,6 +4,7 @@ const std = @import("std");
 pub const dir_name = "worlds";
 pub const extension = ".world";
 pub const fixture_prefix = "test_";
+pub const max_name = 64;
 pub const file_format = "{s}" ++ extension;
 pub const path_format = dir_name ++ "/" ++ file_format;
 

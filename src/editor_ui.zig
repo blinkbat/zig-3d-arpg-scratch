@@ -134,6 +134,13 @@ pub fn rowColors(active: bool) RowColors {
     return if (active) .{ .fill = moss_ink, .ink = pale } else .{ .fill = row_fill, .ink = pen };
 }
 
+pub fn choiceRect(v: hud.View, top: f32, i: usize) rl.Rectangle {
+    return rl.Rectangle.init(inspectorX(v), top + choice_pitch * @as(f32, @floatFromInt(i)), inspector_w, choice_height);
+}
+
+const choice_pitch = 55;
+const choice_height = 50;
+
 // A row whose option steps back from a click on its left half and forward from its right half.
 pub fn choiceRow(font: rl.Font, box: rl.Rectangle, label: [:0]const u8, option: [:0]const u8, colors: RowColors) void {
     rl.drawRectangleRec(box, colors.fill);

@@ -158,10 +158,11 @@ pub fn draw(font: rl.Font, g: *const sim.Game, pad: bool, camera: rl.Camera3D, s
 }
 
 const panel_inset: f32 = 26;
-const controls_size = v2(478, 472);
-const panel_right = controls_size.x - panel_inset;
 const rule_gap: f32 = 11;
 const row_step: f32 = 30;
+const listed = [_]@import("controls.zig").Binding{ bindings.attack, bindings.heavy, bindings.guard, bindings.parry, bindings.roll, bindings.heal, bindings.advance };
+const controls_size = v2(478, 262 + listed.len * row_step);
+const panel_right = controls_size.x - panel_inset;
 
 pub fn backButton(w: f32, h: f32) rl.Rectangle {
     const size = v2(170, 34);
@@ -180,7 +181,7 @@ pub fn controlsPanel(font: rl.Font, w: f32, h: f32, pad: bool, phase: f32) void 
     row += row_step;
     bindingRow(font, x, y + row, "Aim", if (pad) "Right stick" else "Point during mouse actions");
     row += row_step;
-    for ([_]@import("controls.zig").Binding{ bindings.attack, bindings.heavy, bindings.guard, bindings.parry, bindings.roll, bindings.heal, bindings.advance }) |b| {
+    for (listed) |b| {
         bindingRow(font, x, y + row, b.name, b.hint(pad));
         row += row_step;
     }

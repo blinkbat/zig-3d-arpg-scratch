@@ -188,10 +188,6 @@ pub const Part = enum {
         return hexColor(p.pigment(), 255);
     }
 
-    pub fn sampledUV(p: Part, sample: [2]u8) rl.Vector2 {
-        return .init(p.texCoord() + unit(sample[0]), unit(sample[1]));
-    }
-
     // Cells per paper unit on the hero, and per meter (doubled for the size slider's midpoint) elsewhere.
     fn density(p: Part) f32 {
         if (p.onHero()) return 23;

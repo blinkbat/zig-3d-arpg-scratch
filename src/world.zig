@@ -329,7 +329,7 @@ pub const Floor = struct {
 // Older maps can have placements outside their own floor after a resize.
 pub const largest_floor = Floor.of(max_floor, max_floor);
 
-pub const name_capacity = 64;
+pub const name_capacity = map_files.max_name;
 pub const Name = std.BoundedArray(u8, name_capacity);
 
 pub fn boundedName(name: []const u8) Name {
@@ -416,9 +416,11 @@ pub const World = struct {
         try out.print("floor: {d} {d}\n", .{ w.floor_w, w.floor_d });
         if (w.climate != .clear) try out.print("climate: {s}\n", .{@tagName(w.climate)});
         try out.print("start: {d} {d} {d}\n", .{ w.start.x, w.start.z, w.start.yaw });
-        for (0..terrain.side) |j| try writeRow(out, "ground", terrain.row(&w.terrain.levels, j), j, 0);
-        for (0..terrain.side) |j| try writeRow(out, "water", terrain.row(&w.terrain.water, j), j, terrain.dry);
-        for (0..terrain.side) |j| try writeRow(out, "cover", terrain.row(&w.terrain.cover, j), j, .base);
+        inline for (comptime std.enums.values(terrain.Grid.Layer)) |layer| {
+            const name = @tagName(layer);
+            const blank = comptime @field(terrain.Grid{}, name)[0];
+            for (0..terrain.side) |j| try writeRow(out, rowKey(layer), terrain.row(&@field(w.terrain, name), j), j, blank);
+        }
         for (w.placements.items) |p| {
             try out.print("at: {s} {d} {d} {d}", .{ @tagName(p.kind), p.x, p.z, p.yaw });
             if (p.kind.scaled()) try out.print(" {d}", .{p.scale});
@@ -494,12 +496,8 @@ pub fn parse(source: []const u8) ParseError!World {
             if (!std.math.isFinite(w.start.yaw) or !largest_floor.contains(w.start.x, w.start.z)) return error.ValueOutOfRange;
         } else if (std.mem.eql(u8, key, "at")) {
             _ = try w.add(try parsePlacement(&tokens));
-        } else if (std.mem.eql(u8, key, "ground")) {
-            try parseRow(&w.terrain.levels, &tokens, parseLevel);
-        } else if (std.mem.eql(u8, key, "water")) {
-            try parseRow(&w.terrain.water, &tokens, parseWater);
-        } else if (std.mem.eql(u8, key, "cover")) {
-            try parseRow(&w.terrain.cover, &tokens, parseCover);
+        } else if (layerOf(key)) |layer| switch (layer) {
+            inline else => |l| try parseRow(&@field(w.terrain, @tagName(l)), &tokens, cellParser(l)),
         } else return error.UnknownKey;
     }
     if (!seen_version) return error.MissingVersion;
@@ -522,6 +520,23 @@ fn writeRow(out: anytype, key: []const u8, row: anytype, j: usize, blank: std.me
         i += n;
     }
     try out.writeByte('\n');
+}
+
+fn rowKey(comptime layer: terrain.Grid.Layer) []const u8 {
+    return if (layer == .levels) "ground" else @tagName(layer);
+}
+
+fn layerOf(key: []const u8) ?terrain.Grid.Layer {
+    inline for (comptime std.enums.values(terrain.Grid.Layer)) |layer| if (std.mem.eql(u8, key, rowKey(layer))) return layer;
+    return null;
+}
+
+fn cellParser(comptime layer: terrain.Grid.Layer) fn ([]const u8) ParseError!std.meta.Elem(@FieldType(terrain.Grid, @tagName(layer))) {
+    return switch (layer) {
+        .levels => parseLevel,
+        .water => parseWater,
+        .cover => parseCover,
+    };
 }
 
 fn parseLevel(text: []const u8) ParseError!i8 {

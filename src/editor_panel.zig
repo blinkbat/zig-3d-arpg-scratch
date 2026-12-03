@@ -1,3 +1,4 @@
+const arena = @import("arena.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const hud = @import("hud.zig");
@@ -13,9 +14,6 @@ const Field = editor.Field;
 const jitter = @import("jitter.zig");
 const gen = @import("generation.zig");
 
-fn selectedKind(e: *const editor.Editor) ?Kind {
-    return (e.firstPlacement() orelse return null).kind;
-}
 const v2 = rl.Vector2.init;
 const gpa = std.heap.page_allocator;
 
@@ -197,13 +195,12 @@ fn extraButton(view: hud.View, i: usize, count: usize) rl.Rectangle {
 }
 
 fn styleModel(e: *const editor.Editor) ?gen.Style.Model {
-    return (e.firstPlacement() orelse return null).kind.styled();
+    return (e.leadKind() orelse return null).styled();
 }
 
 // The generator rows sit under the gauges and extra buttons.
 fn styleRow(view: hud.View, i: usize, fields: usize, extras: usize) rl.Rectangle {
-    const top = extraButton(view, extras, fields).y + 30;
-    return rl.Rectangle.init(inspectorX(view), top + 55 * @as(f32, @floatFromInt(i)), inspector_w, 50);
+    return ui.choiceRect(view, extraButton(view, extras, fields).y + 30, i);
 }
 
 pub const Prompt = union(enum) {
@@ -265,11 +262,11 @@ pub const Panel = struct {
         };
     }
 
-    pub fn update(p: *Panel, e: *editor.Editor, look: *editor_look.Look, draft: *wardrobe.Looks, menu: controls.MenuInput, size: rl.Vector2, pointer: rl.Vector2, dt: f32) !Request {
+    pub fn update(p: *Panel, e: *editor.Editor, look: *editor_look.Look, draft: *wardrobe.Looks, menu: controls.MenuInput, size: rl.Vector2, pointer: rl.Vector2, dt: f32, area: *arena.Arena) !Request {
         const view = ui.view(size);
         const mouse = view.toView(pointer);
         const click = menu.mouse_pressed;
-        if (p.prompt != null) return p.updatePrompt(e, view, editor.Input.sample(e.orbit.camera(), true, false, dt));
+        if (p.prompt != null) return p.updatePrompt(e, view, editor.Input.sample(e.orbit.camera(), true, false, dt), area);
         if (p.gauge) |*g| {
             if (menu.mouse_down) {
                 const fields = fieldsFor(e);
@@ -280,14 +277,14 @@ pub const Panel = struct {
                 };
                 const track = gaugeTrack(view, i);
                 if (!g.started and editor.dragged(mouse.x - g.press_x, 0)) g.started = true;
-                if (g.started) setField(e, g.field, ui.valueAt(g.field.range(selectedKind(e)), track, mouse.x));
+                if (g.started) setField(e, g.field, ui.valueAt(g.field.range(e.leadKind()), track, mouse.x));
             } else {
                 p.gauge = null;
                 try e.endGesture();
             }
             return .none;
         }
-        if (p.tab == .look and (!click or look.dragging())) return updateLook(e, look, draft, menu, mouse, view, dt);
+        if (p.tab == .look and (!click or look.dragging())) return updateLook(e, look, draft, menu, mouse, view, dt, area);
         if (!click) return .none;
         if (rl.checkCollisionPointRec(mouse, game_view_button)) {
             look.isolated = false;
@@ -320,12 +317,12 @@ pub const Panel = struct {
             p.tab = t;
             return .none;
         };
-        if (p.tab == .look) return updateLook(e, look, draft, menu, mouse, view, dt);
+        if (p.tab == .look) return updateLook(e, look, draft, menu, mouse, view, dt, area);
         const fields = fieldsFor(e);
         for (fields, 0..) |field, i| {
             for ([_]bool{ false, true }) |plus| if (rl.checkCollisionPointRec(mouse, gaugeStep(view, i, plus))) {
                 try e.beginGesture();
-                const r = field.range(selectedKind(e));
+                const r = field.range(e.leadKind());
                 setField(e, field, fieldValue(e, field) + (if (plus) r[2] else -r[2]));
                 try e.endGesture();
                 return .none;
@@ -352,17 +349,17 @@ pub const Panel = struct {
     }
 
     // On the map the Look tab edits the selection's own look; isolated, it edits the model's defaults.
-    fn updateLook(e: *editor.Editor, look: *editor_look.Look, draft: *wardrobe.Looks, menu: controls.MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32) !Request {
+    fn updateLook(e: *editor.Editor, look: *editor_look.Look, draft: *wardrobe.Looks, menu: controls.MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32, area: *arena.Arena) !Request {
         if (menu.mouse_pressed and !look.dragging() and rl.checkCollisionPointRec(mouse, editor_look.defaultsButton(view))) {
             if (!look.isolated) return .isolate;
             look.isolated = false;
             return .none;
         }
-        if (look.isolated) look.update(draft, menu, mouse, view, dt) else try look.updateObject(e, draft.*, menu, mouse, view, dt);
+        if (look.isolated) look.update(draft, menu, mouse, view, dt) else try look.updateObject(e, draft.*, menu, mouse, view, dt, area);
         return .none;
     }
 
-    fn updatePrompt(p: *Panel, e: *editor.Editor, view: hud.View, in: editor.Input) !Request {
+    fn updatePrompt(p: *Panel, e: *editor.Editor, view: hud.View, in: editor.Input, area: *arena.Arena) !Request {
         if (in.escape or (p.prompt.? == .menu and in.look_pressed)) {
             p.closePrompt();
             return .none;
@@ -415,7 +412,7 @@ pub const Panel = struct {
                 if (!click) return .none;
                 for (o.names[o.scroll..@min(o.names.len, o.scroll + open_rows)], 0..) |name, i| {
                     if (!rl.checkCollisionPointRec(mouse, listRow(box, i))) continue;
-                    e.open(name) catch |err| {
+                    e.open(name, area) catch |err| {
                         e.say("Could not open {s}: {s}", .{ name, @errorName(err) });
                         p.closePrompt();
                         return .none;
@@ -501,8 +498,8 @@ pub const Panel = struct {
         for (fields, 0..) |field, i| {
             const row = gaugeRow(view, i);
             const value = fieldValue(e, field);
-            const r = field.range(selectedKind(e));
-            ui.rowText(font, row, field.label(selectedKind(e)), ui.valueText(&buf, r[2], value), gauge_text);
+            const r = field.range(e.leadKind());
+            ui.rowText(font, row, field.label(e.leadKind()), ui.valueText(&buf, r[2], value), gauge_text);
             for ([_]bool{ false, true }) |plus| button(font, gaugeStep(view, i, plus), if (plus) "+" else "-", row_fill, pen, Size.button);
             ui.gauge(gaugeTrack(view, i), ui.toFraction(r[0], r[1], value), moss_ink);
         }
@@ -558,6 +555,8 @@ fn clickAt(view: hud.View, box: rl.Rectangle) editor.Input {
 }
 
 test "cancel and a failed replacement leave the current map intact" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.makePath("worlds");
@@ -571,7 +570,7 @@ test "cancel and a failed replacement leave the current map intact" {
     const box = promptBox(view);
     p.prompt = .{ .unsaved = .open };
     const cancel = promptButton(box, @intFromEnum(LeaveChoice.cancel), leave_choices);
-    try std.testing.expect((try p.updatePrompt(&e, view, clickAt(view, cancel))) == .none);
+    try std.testing.expect((try p.updatePrompt(&e, view, clickAt(view, cancel), area)) == .none);
     try std.testing.expect(p.prompt == null and e.dirty);
 
     p.chooseMap(&e, .open);
@@ -580,14 +579,14 @@ test "cancel and a failed replacement leave the current map intact" {
         if (std.mem.eql(u8, name, "test_bad_open")) break i;
     } else return error.MissingTestMap;
     open.scroll = index;
-    try std.testing.expect((try p.updatePrompt(&e, view, clickAt(view, listRow(box, 0)))) == .none);
+    try std.testing.expect((try p.updatePrompt(&e, view, clickAt(view, listRow(box, 0)), area)) == .none);
     try std.testing.expect(e.dirty and e.map.floor_w == 42);
     try std.testing.expectEqualStrings("test_keep_me", e.name.constSlice());
     var over_cap = world.World{};
     defer over_cap.deinit();
-    for (0..@import("arena.zig").max_braziers + 1) |_| _ = try over_cap.add(.{ .kind = .brazier, .x = 0, .z = 0 });
+    for (0..arena.max_braziers + 1) |_| _ = try over_cap.add(.{ .kind = .brazier, .x = 0, .z = 0 });
     try e.store.save(&over_cap, "test_over_cap");
-    try std.testing.expectError(error.TooManyBraziers, e.open("test_over_cap"));
+    try std.testing.expectError(error.TooManyBraziers, e.open("test_over_cap", area));
     try std.testing.expect(e.dirty and e.map.floor_w == 42);
     try std.testing.expectEqualStrings("test_keep_me", e.name.constSlice());
 }
@@ -614,6 +613,8 @@ pub fn drawLook(look: *const editor_look.Look, draft: wardrobe.Looks, font: rl.F
 }
 
 test "Reset to Game View restores gameplay framing at the edited spot from either tab" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = editor.Editor{};
     defer e.deinit();
     e.paint(3, 4, false);
@@ -626,7 +627,7 @@ test "Reset to Game View restores gameplay framing at the edited spot from eithe
         const scale = ui.view(size).scale;
         const at = v2((game_view_button.x + 10) * scale, (game_view_button.y + 10) * scale);
         try std.testing.expect(panel.overUi(ui.view(size), at));
-        _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, at, 0);
+        _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, at, 0, area);
         const sim = @import("game.zig");
         try std.testing.expect(!look.isolated);
         try std.testing.expectEqual((editor.Orbit{}).yaw, e.orbit.yaw);
@@ -637,6 +638,8 @@ test "Reset to Game View restores gameplay framing at the edited spot from eithe
 }
 
 test "New seed on a tree-led selection leaves a ramp in it unseeded" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = editor.Editor{};
     defer e.deinit();
     const tree = try e.place(.{ .kind = .tree, .x = 0, .z = 0, .seed = 1 });
@@ -649,12 +652,14 @@ test "New seed on a tree-led selection leaves a ramp in it unseeded" {
     const size = v2(hud.View.reference_w, hud.View.reference_h);
     const view = ui.view(size);
     const b = extraButton(view, std.mem.indexOfScalar(editor.Action, extrasFor(&e), .new_seed).?, fieldsFor(&e).len);
-    _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, v2((b.x + 2) * view.scale, (b.y + 2) * view.scale), 0);
+    _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, v2((b.x + 2) * view.scale, (b.y + 2) * view.scale), 0, area);
     try std.testing.expect(e.map.at(tree).?.seed != 1);
     try std.testing.expectEqual(@as(u64, 0), e.map.at(ramp).?.seed);
 }
 
 test "clicking a tree's generator row steps it forward from the right half and back from the left" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = editor.Editor{};
     defer e.deinit();
     const tree = try e.place(.{ .kind = .tree, .x = 0, .z = 0, .seed = 1 });
@@ -670,13 +675,13 @@ test "clicking a tree's generator row steps it forward from the right half and b
     const crown = std.meta.fieldIndex(gen.Override(gen.Tree), "crown").?;
     const box = styleRow(view, crown, fieldsFor(&e).len, extrasFor(&e).len);
     for ([_]f32{ box.x + box.width - 4, box.x + 4, box.x + 4 }, [_]?gen.Style{ .{ .tree = .{ .crown = .natural } }, null, .{ .tree = .{ .crown = .weeping } } }) |x, want| {
-        _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, v2(x * view.scale, (box.y + 10) * view.scale), 0);
+        _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, v2(x * view.scale, (box.y + 10) * view.scale), 0, area);
         try std.testing.expectEqual(want, e.map.at(tree).?.style);
     }
 }
 
 fn extrasFor(e: *const editor.Editor) []const editor.Action {
-    return editor.extras((e.firstPlacement() orelse return &.{}).kind);
+    return editor.extras(e.leadKind() orelse return &.{});
 }
 
 fn fieldValue(e: *const editor.Editor, field: Field) f32 {
@@ -823,6 +828,8 @@ fn openCancel(box: rl.Rectangle) rl.Rectangle {
 }
 
 test "the map's Look tab edits the selection's own look, and its defaults button opens and leaves the viewer" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = editor.Editor{};
     defer e.deinit();
     const tree = try e.place(.{ .kind = .tree, .x = 0, .z = 0 });
@@ -841,19 +848,19 @@ test "the map's Look tab edits the selection's own look, and its defaults button
     }.point;
     const release = controls.MenuInput{ .mouse_pressed = true, .mouse_released = true };
     const red = editor_look.sliderTrack(view, .red);
-    _ = try panel.update(&e, &look, &draft, release, size, at(view, red.x + red.width, red.y), 0);
+    _ = try panel.update(&e, &look, &draft, release, size, at(view, red.x + red.width, red.y), 0, area);
     try std.testing.expectEqual(wardrobe.Looks{}, draft);
     const own = e.map.at(tree).?.tailoring.of(.leaves);
     try std.testing.expect(own.set.count() == 1 and own.set.contains(.red) and own.values.red == 255);
     try std.testing.expect(e.gesture == null);
 
     const b = editor_look.defaultsButton(view);
-    try std.testing.expectEqual(Request.isolate, try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, at(view, b.x + 4, b.y + 4), 0));
+    try std.testing.expectEqual(Request.isolate, try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, at(view, b.x + 4, b.y + 4), 0, area));
     look.isolated = true;
     const green = editor_look.sliderTrack(view, .green);
-    _ = try panel.update(&e, &look, &draft, release, size, at(view, green.x + green.width, green.y), 0);
+    _ = try panel.update(&e, &look, &draft, release, size, at(view, green.x + green.width, green.y), 0, area);
     try std.testing.expectEqual(@as(u8, 255), draft.leaves.green);
     try std.testing.expectEqual(own, e.map.at(tree).?.tailoring.of(.leaves));
-    _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, at(view, b.x + 4, b.y + 4), 0);
+    _ = try panel.update(&e, &look, &draft, .{ .mouse_pressed = true }, size, at(view, b.x + 4, b.y + 4), 0, area);
     try std.testing.expect(!look.isolated);
 }

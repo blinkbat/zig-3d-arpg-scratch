@@ -1,8 +1,8 @@
+const arena = @import("arena.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const V = rl.Vector3;
 const v = V.init;
-const gl = rl.gl;
 
 const wardrobe = @import("wardrobe.zig");
 const paper = @import("paper.zig");
@@ -32,6 +32,10 @@ const toe_length: f32 = 0.27;
 const heel_length: f32 = 0.144;
 const sole_drop: f32 = 0.135;
 const hip_y: f32 = 0.84;
+const hip_x: f32 = 0.14;
+const knee_out = motion.knee_out;
+const ankle_out = motion.ankle_out;
+const ankle_fore: f32 = 0.033;
 const head_pivot_y: f32 = 1.25;
 const blade_half_width: f32 = 0.09;
 const blade_back: f32 = -0.087;
@@ -83,14 +87,14 @@ pub const Rig = struct {
     look: Rotation,
     breath: f32,
 
-    pub fn init(g: *const sim.Game, tilt: f32, bob: f32, stroke: melee.Stroke) Rig {
+    pub fn init(g: *const sim.Game, tilt: f32, bob: f32, stroke: melee.Stroke, area: *arena.Arena) Rig {
         const t = g.actionProgress();
         const tuck = if (g.action == .roll) melee.window(t, 0, 0.19, 0.43, 0.86) else 0;
         const c = @cos(tilt);
         const s = @sin(tilt);
         const f = g.face;
         const m = &g.motion;
-        const climb = @import("arena.zig").Climb.pose(g.climb);
+        const climb = arena.Climb.pose(g.climb, area);
         const swing = m.armSwing();
         const run = m.run();
         const striking = g.action.strike() != null;
@@ -184,17 +188,17 @@ pub const Rig = struct {
             const knee_angle = angles.knee;
             const foot_angle = angles.foot;
             const sagittal = m.moving * @abs(m.forward);
-            const side_wave = @sin(phase * std.math.tau);
-            const side_swing = @max(0, @cos(phase * std.math.tau));
-            const cross = 0.095 * side_wave * m.lateral * m.moving;
-            const side_lift = 0.021 * side_swing * side_swing * @abs(m.lateral) * m.moving;
-            const flex = sagittal * hip_angle + tuck * (1.15 - side * 0.49) + brace * (0.18 - side * 0.20) + (1.134 - side * 0.087) * fall;
+            const strafe = motion.strafeFoot(phase);
+            const lateral = @abs(m.lateral) * m.moving;
+            const cross = strafe.offset * m.lateral * m.moving;
+            const side_lift = motion.strafe_clear * strafe.arc * lateral;
+            const flex = sagittal * hip_angle + motion.strafeFlex(strafe, side * m.lateral < 0) * lateral + tuck * (1.15 - side * 0.49) + brace * (0.18 - side * 0.20) + (1.134 - side * 0.087) * fall;
             const shin = flex - (sagittal * knee_angle + (1.57 + side * 0.15) * tuck + brace * 0.24 + (1.833 - side * 0.087) * fall);
-            const hip = v(side * 0.14, hip_y, 0);
+            const hip = v(side * hip_x, hip_y, 0);
             const thigh = motion.Motion.thigh_length;
             const shin_length = motion.Motion.shin_length;
-            const knee = add(hip, v(side * 0.015 + 0.5 * cross, -thigh * @cos(flex), thigh * @sin(flex)));
-            const ankle = add(knee, v(side * 0.023 + 0.5 * cross, -shin_length * @cos(shin), shin_length * @sin(shin) + side * 0.033));
+            const knee = add(hip, v(side * knee_out + 0.5 * cross, -thigh * @cos(flex), thigh * @sin(flex)));
+            const ankle = add(knee, v(side * ankle_out + 0.5 * cross, -shin_length * @cos(shin), shin_length * @sin(shin) + side * ankle_fore));
             const ankle_pitch = foot_angle + std.math.lerp(shin, 0.18 * shin + upright_tilt, gait_blend);
             leg.* = .{ .hip = hip, .knee = knee, .ankle = ankle, .pitch = sagittal * ankle_pitch + 0.65 * tuck };
             if (g.action != .roll or landing_roll) {
@@ -207,12 +211,9 @@ pub const Rig = struct {
                 leg.ankle.y += dy * c;
                 leg.ankle.z -= dy * s;
                 leg.ankle = rl.math.vector3Lerp(leg.ankle, v(side * 0.15, sole_drop + 0.12 + side * 0.085 * climb.beat, 0.12), climb.weight);
-                const line = difference(leg.ankle, hip);
-                const aim = rl.math.vector3Normalize(line);
-                const span = @min(rl.math.vector3Length(line), motion.Motion.leg_length);
-                const pole = rl.math.vector3Normalize(along(v(0, 0, 1), aim, -aim.z));
-                leg.knee = bendPoint(hip, aim, span, thigh, shin_length, pole);
-                leg.ankle = along(hip, aim, span);
+                const solved = paper.twoBone(hip, leg.ankle, thigh, shin_length, v(0, 0, 1));
+                leg.knee = solved.middle;
+                leg.ankle = solved.end;
             }
         }
         return r;
@@ -226,9 +227,9 @@ pub const Rig = struct {
     fn resting(r: Rig) Rig {
         var rest = r;
         for (&rest.legs, [_]f32{ -1, 1 }) |*leg, side| {
-            const hip = v(side * 0.14, hip_y, 0);
-            const knee = add(hip, v(side * 0.015, -motion.Motion.thigh_length, 0));
-            leg.* = .{ .hip = hip, .knee = knee, .ankle = add(knee, v(side * 0.023, -motion.Motion.shin_length, side * 0.033)), .pitch = 0 };
+            const hip = v(side * hip_x, hip_y, 0);
+            const knee = add(hip, v(side * knee_out, -motion.Motion.thigh_length, 0));
+            leg.* = .{ .hip = hip, .knee = knee, .ankle = add(knee, v(side * ankle_out, -motion.Motion.shin_length, side * ankle_fore)), .pitch = 0 };
         }
         rest.folds = @splat(@splat(v(0, 0, 0)));
         rest.grip = melee.carry.grip();
@@ -408,7 +409,7 @@ fn clothes(body: Paper) void {
     p.join(&skirt, &upper, plum);
     p.join(&upper, &neck, plum);
     p = body.painted(.cape);
-    const seam = [_]V{ v(-0.315, 1.13, -0.104), v(-0.147, 1.245, -0.189), v(0.06, 1.255, -0.19), v(0.302, 1.15, -0.105) };
+    const seam = [motion.fold_columns]V{ v(-0.315, 1.13, -0.104), v(-0.147, 1.245, -0.189), v(0.06, 1.255, -0.19), v(0.302, 1.15, -0.105) };
     var fold = [motion.fold_columns]V{ v(-0.346, 0.83, -0.216), v(-0.134, 0.85, -0.281), v(0.073, 0.87, -0.295), v(0.322, 0.78, -0.239) };
     var hem = [motion.fold_columns]V{ v(-0.358, 0.53, -0.262), v(-0.153, 0.631, -0.323), v(0.101, 0.408, -0.348), v(0.394, 0.245, -0.34) };
     for (&fold, &hem, p.map.rig.folds[0], p.map.rig.folds[hem_row]) |*a, *b, top, bottom| {
@@ -423,7 +424,8 @@ fn clothes(body: Paper) void {
         } else p.quad(fold[i], fold[i + 1], hem[i + 1], hem[i], col);
     }
     p.tri(seam[0], fold[0], v(-0.19, 1.23, 0.135), moss);
-    p.tri(seam[3], v(0.19, 1.23, 0.135), fold[3], moss);
+    const last = motion.fold_columns - 1;
+    p.tri(seam[last], v(0.19, 1.23, 0.135), fold[last], moss);
     const collar = ring(10, v(0, 1.277, 0.015), 0.204, 0.188);
     var cowl = ring(10, v(0, 1.176, 0.015), 0.358, 0.257);
     for (&cowl) |*a| a.y -= 0.42 * @max(a.z, 0);
@@ -473,7 +475,7 @@ const Arm = struct {
         const distance = rl.math.vector3Length(line);
         const aim = rl.math.vector3Scale(line, 1 / distance);
         const pole = v(0.58 * side, -0.80, -0.68);
-        const out = rl.math.vector3Normalize(along(pole, aim, -rl.math.vector3DotProduct(pole, aim)));
+        const out = paper.orthogonal(pole, aim);
         const elbow = bendPoint(shoulder, aim, distance, melee.upper_arm_length, melee.forearm_length, out);
         return .{ .shoulder = shoulder, .elbow = elbow, .wrist = wrist, .hinge = rl.math.vector3Normalize(rl.math.vector3CrossProduct(aim, out)) };
     }
@@ -671,25 +673,29 @@ fn emit(p: Paper) void {
 }
 
 test "texture rides with the hero's legs, arms, cape and sword instead of sliding over them" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const art = @import("art.zig");
-    var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
+    var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) }, area);
     g.clearFoes();
     var still = paper.Mesh{};
     defer still.deinit();
     var moving = paper.Mesh{};
     defer moving.deinit();
-    dress(&art.Actors.init(&g).rig, false, &still);
-    for (0..40) |_| g.update(.{ .move = v(1, 0, 0.4), .aim = v(0, 0, 1) });
-    g.update(.{ .attack = true, .aim = v(0, 0, 1) });
-    for (0..12) |_| g.update(.{ .move = v(1, 0, 0.4) });
-    dress(&art.Actors.init(&g).rig, false, &moving);
+    dress(&art.Actors.init(&g, area).rig, false, &still);
+    for (0..40) |_| g.update(.{ .move = v(1, 0, 0.4), .aim = v(0, 0, 1) }, area);
+    g.update(.{ .attack = true, .aim = v(0, 0, 1) }, area);
+    for (0..12) |_| g.update(.{ .move = v(1, 0, 0.4) }, area);
+    dress(&art.Actors.init(&g, area).rig, false, &moving);
     try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
 }
 
 test "hip lantern stays suspended at fixed length as the hero moves and guards" {
-    var g = sim.Game.fresh();
-    for (0..36) |_| g.update(.{ .guard = true, .move = v(1, 0, 0) });
-    const r = Rig.init(&g, 0.19, 0.03, .{ .yaw = 0.4, .pitch = 0.6, .reach = 1 });
+    const area = try arena.testArena();
+    defer area.destroy();
+    var g = sim.Game.fresh(area);
+    for (0..36) |_| g.update(.{ .guard = true, .move = v(1, 0, 0) }, area);
+    const r = Rig.init(&g, 0.19, 0.03, .{ .yaw = 0.4, .pitch = 0.6, .reach = 1 }, area);
     const pin = r.point(r.torso(Rig.hook));
     try std.testing.expectApproxEqAbs(Rig.lamp_drop, rl.math.vector3Distance(pin, r.lampCenter()), 0.00001);
     var same = r;
@@ -697,38 +703,71 @@ test "hip lantern stays suspended at fixed length as the hero moves and guards" 
     try std.testing.expectEqual(r.lampCenter(), same.lampCenter());
 }
 
-test "sidesteps stay low and uncrossed at a measured cadence in either direction" {
+test "a sidestep grapevines: planted feet hold, the crossing leg passes in front and its partner behind" {
+    const area = try arena.testArena();
+    defer area.destroy();
     for ([_]f32{ -1, 1 }) |dir| for ([_]bool{ false, true }) |guard| {
-        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
+        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) }, area);
         const speed = if (guard) motion.guard_speed else motion.walk_speed;
         const delta = v(dir * speed * sim.tick, 0, 0);
+        const ticks = 120;
         var cycles: f32 = 0;
-        for (0..240) |i| {
+        var last_plant: [2]?V = .{ null, null };
+        var planted_ticks: usize = 0;
+        var crossed = false;
+        var opened = false;
+        var lift: f32 = 0;
+        var front: f32 = -1;
+        var back: f32 = 1;
+        for (0..ticks * 2) |i| {
             const before = g.motion.gait;
+            g.pos = add(g.pos, delta);
             g.motion.step(delta, g.face, g.face, true, guard, 0, @as(f32, @floatFromInt(i)) * sim.tick, sim.tick);
-            if (i < 120) continue;
+            if (i < ticks) continue;
             cycles += @mod(g.motion.gait - before, 1);
-            const r = @import("art.zig").Actors.init(&g).rig;
-            try std.testing.expect(r.legs[1].ankle.x - r.legs[0].ankle.x > 0.14);
-            for (r.legs) |leg| {
-                try std.testing.expect(@abs(leg.ankle.z) < 0.10);
+            const r = @import("art.zig").Actors.init(&g, area).rig;
+            const gap = r.legs[1].ankle.x - r.legs[0].ankle.x;
+            if (gap > 2 * hip_x) opened = true;
+            if (gap < -0.05) crossed = true;
+            for (r.legs, [_]f32{ -1, 1 }, 0..) |leg, side, k| {
+                if (motion.strafeFoot(g.motion.gait + @as(f32, @floatFromInt(k)) * 0.5).arc < 0.97) continue;
+                const fore = leg.ankle.z - side * ankle_fore;
+                if (side * g.motion.lateral < 0) front = @max(front, fore) else back = @min(back, fore);
+            }
+            for (r.legs, &last_plant) |leg, *previous| {
                 var clearance = std.math.inf(f32);
                 for (bootRim(leg, -sole_drop)) |p| clearance = @min(clearance, r.point(p).y - g.pos.y);
-                try std.testing.expect(clearance >= -0.003 and clearance <= 0.024);
+                try std.testing.expect(clearance >= -0.003);
+                lift = @max(lift, clearance);
+                const foot = r.point(leg.ankle);
+                if (@abs(clearance) < 0.0001) {
+                    if (previous.*) |before_foot| {
+                        try std.testing.expectApproxEqAbs(before_foot.x, foot.x, 0.002);
+                        planted_ticks += 1;
+                    }
+                    previous.* = foot;
+                } else previous.* = null;
             }
         }
-        try std.testing.expectApproxEqAbs(if (guard) @as(f32, 0.93) else 1.2, cycles, 0.015);
+        try std.testing.expectApproxEqAbs(speed * ticks * sim.tick / motion.strafe_cycle, cycles, 0.015);
+        try std.testing.expect(crossed and opened);
+        const scale = motion.Motion.leg_length / 0.884;
+        try std.testing.expect(front > 0.05 * scale and back < -0.05 * scale and front - back > 0.25 * scale);
+        try std.testing.expect(lift > 0.8 * motion.strafe_clear);
+        try std.testing.expect(@as(f32, @floatFromInt(planted_ticks)) > 0.8 * 2 * ticks * motion.strafe_stance);
     };
 }
 
 test "directional gait keeps both leg segments rigid and the carried sword above ground" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const art = @import("art.zig");
     for ([_]V{ v(0, 0, 0.46), v(0, 0, 1), v(0, 0, -1), v(1, 0, 0), v(-0.7, 0, 0.7) }) |move| {
-        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
+        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) }, area);
         g.clearFoes();
         for (0..120) |_| {
-            g.update(.{ .move = move, .aim = v(0, 0, 1) });
-            const r = art.Actors.init(&g).rig;
+            g.update(.{ .move = move, .aim = v(0, 0, 1) }, area);
+            const r = art.Actors.init(&g, area).rig;
             for (r.legs) |leg| {
                 try std.testing.expectApproxEqAbs(motion.Motion.thigh_length, rl.math.vector3Distance(leg.hip, leg.knee), 0.0001);
                 try std.testing.expectApproxEqAbs(motion.Motion.shin_length, rl.math.vector3Distance(leg.knee, leg.ankle), 0.0001);
@@ -739,14 +778,16 @@ test "directional gait keeps both leg segments rigid and the carried sword above
 }
 
 test "arms keep their bone lengths and the blade clears the floor and buckler during combat" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const art = @import("art.zig");
     for ([_]sim.Action{ .idle, .swing, .heavy, .roll }) |action| {
-        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1), .action = action, .duration = 1 });
+        var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1), .action = action, .duration = 1 }, area);
         for (0..101) |i| {
             const t = @as(f32, @floatFromInt(i)) / 100;
             g.timer = 1 - t;
             g.motion.guard = if (action == .idle) t else 0;
-            const actors = art.Actors.init(&g);
+            const actors = art.Actors.init(&g, area);
             const rig = &actors.rig;
             const shield = Shield.init(rig);
             for ([_]f32{ 1, -1 }, [_]V{ rig.grip, rig.hand }, [_]V{ rig.axis, shield.handle }) |side, hand, axis| {
@@ -779,12 +820,14 @@ test "arms keep their bone lengths and the blade clears the floor and buckler du
 }
 
 test "both toes point forward through walk and run" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const art = @import("art.zig");
     for ([_]bool{ false, true }) |running| {
-        var g = sim.Game.with(.{ .face = v(1, 0, 0) });
+        var g = sim.Game.with(.{ .face = v(1, 0, 0) }, area);
         for (0..180) |_| {
-            g.update(.{ .move = v(1, 0, 0), .run = running });
-            const r = art.Actors.init(&g).rig;
+            g.update(.{ .move = v(1, 0, 0), .run = running }, area);
+            const r = art.Actors.init(&g, area).rig;
             for (r.legs) |leg| {
                 const sole = bootRim(leg, -sole_drop);
                 const heel = r.point(rl.math.vector3Lerp(sole[3], sole[4], 0.5));
@@ -796,6 +839,8 @@ test "both toes point forward through walk and run" {
 }
 
 test "the heavy swing clears the hat through the lift and follow-through" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const Probe = struct {
         rig: *const Rig,
         hit: bool = false,
@@ -830,10 +875,10 @@ test "the heavy swing clears the hat through the lift and follow-through" {
         const fan = paper.fan;
         const join = paper.join;
     };
-    var g = sim.Game.with(.{ .action = .heavy, .duration = 1 });
+    var g = sim.Game.with(.{ .action = .heavy, .duration = 1 }, area);
     for (0..201) |i| {
         g.timer = 1 - @as(f32, @floatFromInt(i)) / 200;
-        const r = @import("art.zig").Actors.init(&g).rig;
+        const r = @import("art.zig").Actors.init(&g, area).rig;
         var probe = Probe{ .rig = &r };
         hat(&probe, plum);
         if (probe.hit) {
@@ -844,6 +889,8 @@ test "the heavy swing clears the hat through the lift and follow-through" {
 }
 
 test "the hat clears the ground during a roll out of a guarded strafe" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const FloorProbe = struct {
         rig: *const Rig,
         min_y: f32 = std.math.inf(f32),
@@ -860,15 +907,15 @@ test "the hat clears the ground during a roll out of a guarded strafe" {
         const fan = paper.fan;
         const join = paper.join;
     };
-    var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) });
+    var g = sim.Game.with(.{ .pos = sim.zero, .face = v(0, 0, 1) }, area);
     g.clearFoes();
-    for (0..68) |_| g.update(.{ .guard = true, .move = v(1, 0, 0), .aim = v(0, 0, 1) });
-    g.update(.{ .roll = true, .move = v(1, 0, 0) });
+    for (0..68) |_| g.update(.{ .guard = true, .move = v(1, 0, 0), .aim = v(0, 0, 1) }, area);
+    g.update(.{ .roll = true, .move = v(1, 0, 0) }, area);
     while (g.action == .roll) {
-        const r = @import("art.zig").Actors.init(&g).rig;
+        const r = @import("art.zig").Actors.init(&g, area).rig;
         var probe = FloorProbe{ .rig = &r };
         hat(&probe, plum);
-        try std.testing.expect(probe.min_y >= @import("arena.zig").floor_y);
-        g.update(.{ .move = v(1, 0, 0), .aim = v(0, 0, 1) });
+        try std.testing.expect(probe.min_y >= arena.floor_y);
+        g.update(.{ .move = v(1, 0, 0), .aim = v(0, 0, 1) }, area);
     }
 }

@@ -148,7 +148,7 @@ const float coverWander = 0.32, coverRagged = 0.25;
 const vec2 coverGrain = vec2(1.9, 5.3);
 
 float coverNoise(vec2 p, vec2 seed) {
-    return 0.65 * latticeNoise(p * coverGrain.x + seed, 255u) + 0.35 * latticeNoise(p * coverGrain.y - seed, 255u) - 0.5;
+    return 0.65 * smoothNoise(p * coverGrain.x + seed) + 0.35 * smoothNoise(p * coverGrain.y - seed) - 0.5;
 }
 
 // Each cover's share of the four cells around a wandering sample point whose ground meets this fragment's within a
@@ -373,7 +373,7 @@ vec3 waterWaves(vec2 p, out float swell) {
     vec3 w = vec3(0.0);
     swell = 0.0;
     vec2 drift = vec2(1.0, -0.7) * (time * chopDrift);
-    vec2 chop = vec2(latticeNoise(p * chopScale + drift, 255u), latticeNoise(p.yx * (chopScale * 1.37) - drift + 17.0, 255u));
+    vec2 chop = vec2(smoothNoise(p * chopScale + drift), smoothNoise(p.yx * (chopScale * 1.37) - drift + 17.0));
     chop = mix(vec2(chopCalm), vec2(chopRough), chop);
     for (int i = 0; i < waveTrains; ++i) {
         vec2 d = normalize(waveTrain[i].xy);
@@ -395,7 +395,7 @@ float shoreRipples(vec2 p, float shore, float swell) {
     float width = max(fwidth(shore), ridgeWidth);
     float line = 1.0 - smoothstep(ridgeWidth * 0.5, width + ridgeWidth * 0.5, fromCrest);
     float reach = 1.0 - smoothstep(0.0, ridgeSpacing * float(shoreRidges), shore);
-    float strength = mix(0.35, 1.0, latticeNoise(p * 1.7 + vec2(ridge * 3.1, ridge * 1.3), 255u));
+    float strength = mix(0.35, 1.0, smoothNoise(p * 1.7 + vec2(ridge * 3.1, ridge * 1.3)));
     return ridgeFoam * line * reach * strength * (0.5 + 0.5 * swell);
 }
 
@@ -540,7 +540,7 @@ void shade() {
     vec2 grain = grainUV(uv, band);
     vec2 grainDx = dFdx(grain), grainDy = dFdy(grain);
     int taggedMaterial = bandMaterial(band);
-    int taggedPart = taggedMaterial < 0 ? -1 : materialPart(taggedMaterial);
+    int taggedPart = materialPart(taggedMaterial);
     bool plant = terrainPass && taggedPart >= 0 && partTraits[taggedPart].plant;
     // Near other ground levels a plant part eases from the floor behind it to the ground its plant stands on.
     float footing = plant && playView ? clamp(anchor.z, 0.0, 1.0) : 0.0;
@@ -603,7 +603,7 @@ void shade() {
     }
     // A stone's alpha carries its cut (wardrobe.Fitting.stoneAlpha); stone is always opaque.
     int material = stone ? stoneMaterial(pigment.a) : (cliff ? cliffPart : (landform ? -1 : taggedMaterial));
-    int part = material < 0 ? -1 : materialPart(material);
+    int part = materialPart(material);
     discardSacBack(part);
     base = partMaterial(base, material, band, uv, position, n, stone ? stoneSample : bandLocal(uv, band));
     float alpha = stone ? 1.0 : pigment.a;

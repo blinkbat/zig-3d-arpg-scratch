@@ -62,12 +62,13 @@ pub fn newSeed(random: std.Random) u64 {
 }
 
 pub fn reroll(p: Placement, random: std.Random) Placement {
-    var next = roll(p.kind, random, p.x, p.z);
-    next.id = p.id;
-    next.shape = p.shape;
-    next.lift = p.lift;
-    next.style = p.style;
-    if (p.kind.landform()) next.yaw = p.yaw;
+    const fresh = roll(p.kind, random, p.x, p.z);
+    var next = p;
+    if (!p.kind.landform()) next.yaw = fresh.yaw;
+    next.lean = fresh.lean;
+    next.lean_dir = fresh.lean_dir;
+    next.scale = fresh.scale;
+    next.seed = fresh.seed;
     return next;
 }
 

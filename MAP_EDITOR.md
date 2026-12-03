@@ -127,7 +127,7 @@ Clicking places the object under the cursor, at the ground hit: the floor plane 
 
 ## 5. Making edits feel instant
 
-The rule: **a transform edit is a matrix, never a mesh.** Each object's geometry is built once in local space (base at the origin, identity transform) and cached by `(kind, seed, shape, recipe)`. Move, yaw, lean, scale and lift only change the matrix the object draws with, which costs nothing per frame.
+The rule: **a transform edit is a matrix, never a mesh.** Each object's geometry is built once in local space (base at the origin, identity transform) and cached by `(kind, seed, shape, recipe, style, fitting)`. Move, yaw, lean, scale and lift only change the matrix the object draws with, which costs nothing per frame.
 
 The scene has two tiers.
 

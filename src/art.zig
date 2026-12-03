@@ -306,7 +306,7 @@ test "every isolated ruin triangle carries the preview stone material" {
     try previewRuinVertices(&list);
     try std.testing.expect(list.items.len > 0);
     try std.testing.expectEqual(@as(usize, 0), list.items.len % 3);
-    const uv = Part.stone.sampledUV(wardrobe.neutral_sample);
+    const uv = (wardrobe.Fitting{}).sampledUV(.stone, wardrobe.neutral_sample);
     for (list.items) |vertex| try std.testing.expectEqual(uv, vertex.uv);
 }
 
@@ -357,8 +357,8 @@ pub const Props = struct {
     // The editor draws every visible item in its baked batches.
     cull: bool = true,
 
-    pub fn loaded() Props {
-        return .{ .gates = arena.gates(), .braziers = arena.braziers(), .ground = arena.groundMap() };
+    pub fn loaded(area: *arena.Arena) Props {
+        return .{ .gates = area.gates(), .braziers = area.braziers(), .ground = area.groundMap() };
     }
 };
 
@@ -396,18 +396,12 @@ fn slab(center: V, size: V, color: Color) void {
     }
 }
 
-fn cellRange(lo: f32, hi: f32) [2]usize {
-    const first = std.math.clamp(terrain.firstCell(lo), 0, terrain.side - 1);
-    const last = std.math.clamp(terrain.lastCell(hi), 0, terrain.side - 1);
-    return .{ @intFromFloat(first), @intFromFloat(last) };
-}
-
 const cellEdge = terrain.cellEdge;
 
-const Window = struct { cols: [2]usize, rows: [2]usize };
+const Window = terrain.Window;
 
 fn floorWindow(scene: Props) Window {
-    return .{ .cols = cellRange(-scene.ground.hx, scene.ground.hx), .rows = cellRange(-scene.ground.hz, scene.ground.hz) };
+    return .floor(scene.ground.hx, scene.ground.hz);
 }
 
 fn planePoint(p: terrain.Point, y: f32) V {
@@ -444,6 +438,46 @@ fn curvedCell(g: *const terrain.Ground, c: usize, sheet: Sheet) void {
     };
 }
 
+// One row's cells in the runs a sheet draws as one flat quad; curved cells are drawn as the walk passes them.
+const Runs = struct {
+    g: *const terrain.Ground,
+    sheet: Sheet,
+    j: usize,
+    i: usize,
+    last: usize,
+
+    // The first and last column of the next run; a sloped top is a run of its own.
+    fn next(r: *Runs) ?[2]usize {
+        while (r.i <= r.last) {
+            const first = r.i;
+            const c = terrain.index(first, r.j);
+            const k = r.g.cells[c];
+            r.i += 1;
+            if (r.g.corners[c] != 0) {
+                curvedCell(r.g, c, r.sheet);
+                continue;
+            }
+            switch (r.sheet) {
+                .water => if (!k.wet) continue,
+                else => if (k.sloped()) return .{ first, first },
+            }
+            while (r.i <= r.last) : (r.i += 1) {
+                const n = terrain.index(r.i, r.j);
+                if (r.g.corners[n] != 0 or !joins(r.sheet, k, r.g.cells[n])) break;
+            }
+            return .{ first, r.i - 1 };
+        }
+        return null;
+    }
+
+    fn joins(sheet: Sheet, k: terrain.Cell, n: terrain.Cell) bool {
+        return switch (sheet) {
+            .water => n.wet and n.water == k.water,
+            else => !n.sloped() and n.y == k.y,
+        };
+    }
+};
+
 // Ground tops, basin floors included, and the floor's skirt.
 fn emitTops(scene: Props) void {
     const g = scene.ground;
@@ -452,58 +486,40 @@ fn emitTops(scene: Props) void {
     const fy = arena.floor_y;
     const moss = rgb(ground_color);
     const cliff = rgb(cliff_color);
-    const cols = floorWindow(scene).cols;
-    const rows = floorWindow(scene).rows;
+    const win = floorWindow(scene);
     texCoord(0, ground_tag);
     if (g.flat) {
         quad(v(-hx, fy, -hz), v(-hx, fy, hz), v(hx, fy, hz), v(hx, fy, -hz), moss);
-    } else for (rows[0]..rows[1] + 1) |j| {
+    } else for (win.j0..win.j1 + 1) |j| {
         const z0 = @max(-hz, cellEdge(j));
         const z1 = @min(hz, cellEdge(j + 1));
-        var i = cols[0];
-        while (i <= cols[1]) {
-            const c = terrain.index(i, j);
+        var runs = Runs{ .g = g, .sheet = .tops, .j = j, .i = win.i0, .last = win.i1 };
+        while (runs.next()) |run| {
+            const c = terrain.index(run[0], j);
             const k = g.cells[c];
-            const x0 = @max(-hx, cellEdge(i));
-            if (g.corners[c] != 0) {
-                curvedCell(g, c, .tops);
-                i += 1;
-                continue;
-            }
+            const x0 = @max(-hx, cellEdge(run[0]));
+            const x1 = @min(hx, cellEdge(run[1] + 1));
             if (k.sloped()) {
-                const x1 = @min(hx, cellEdge(i + 1));
                 facing(v(x0, fy + k.at(c, x0, z0), z0), v(x0, fy + k.at(c, x0, z1), z1), v(x1, fy + k.at(c, x1, z1), z1), v(x1, fy + k.at(c, x1, z0), z0), v(0, 1, 0), moss);
-                i += 1;
-                continue;
-            }
-            var e = i;
-            while (e < cols[1]) {
-                const next = terrain.index(e + 1, j);
-                const n = g.cells[next];
-                if (g.corners[next] != 0 or n.sloped() or n.y != k.y) break;
-                e += 1;
-            }
-            const x1 = @min(hx, cellEdge(e + 1));
-            quad(v(x0, fy + k.y, z0), v(x0, fy + k.y, z1), v(x1, fy + k.y, z1), v(x1, fy + k.y, z0), moss);
-            i = e + 1;
+            } else quad(v(x0, fy + k.y, z0), v(x0, fy + k.y, z1), v(x1, fy + k.y, z1), v(x1, fy + k.y, z0), moss);
         }
     }
     const inset = arena.plinth_inset;
     const bottom = arena.base_y + g.lowest;
     texCoord(0, cliff_tag);
     for ([_]bool{ false, true }) |far| {
-        const j = if (far) rows[1] else rows[0];
+        const j = if (far) win.j1 else win.j0;
         const z = if (far) hz else -hz;
-        for (cols[0]..cols[1] + 1) |i| {
+        for (win.i0..win.i1 + 1) |i| {
             const c = terrain.index(i, j);
             const x0 = @max(-hx, cellEdge(i));
             const x1 = @min(hx, cellEdge(i + 1));
             const bz = z - std.math.sign(z) * inset;
             facing(v(x0, fy + g.cells[c].at(c, x0, z), z), v(x1, fy + g.cells[c].at(c, x1, z), z), v(std.math.clamp(x1, -hx + inset, hx - inset), bottom, bz), v(std.math.clamp(x0, -hx + inset, hx - inset), bottom, bz), v(0, 0, std.math.sign(z)), cliff);
         }
-        const i = if (far) cols[1] else cols[0];
+        const i = if (far) win.i1 else win.i0;
         const x = if (far) hx else -hx;
-        for (rows[0]..rows[1] + 1) |row| {
+        for (win.j0..win.j1 + 1) |row| {
             const c = terrain.index(i, row);
             const z0 = @max(-hz, cellEdge(row));
             const z1 = @min(hz, cellEdge(row + 1));
@@ -521,34 +537,15 @@ fn emitWater(scene: Props) void {
     const color = rgb(water_color);
     const win = floorWindow(scene);
     texCoord(0, water_tag);
-    for (win.rows[0]..win.rows[1] + 1) |j| {
+    for (win.j0..win.j1 + 1) |j| {
         const z0 = @max(-g.hz, cellEdge(j));
         const z1 = @min(g.hz, cellEdge(j + 1));
-        var i = win.cols[0];
-        while (i <= win.cols[1]) {
-            const c = terrain.index(i, j);
-            const k = g.cells[c];
-            if (g.corners[c] != 0) {
-                curvedCell(g, c, .water);
-                i += 1;
-                continue;
-            }
-            if (!k.wet) {
-                i += 1;
-                continue;
-            }
-            var e = i;
-            while (e < win.cols[1]) {
-                const next = terrain.index(e + 1, j);
-                const n = g.cells[next];
-                if (g.corners[next] != 0 or !n.wet or n.water != k.water) break;
-                e += 1;
-            }
-            const x0 = @max(-g.hx, cellEdge(i));
-            const x1 = @min(g.hx, cellEdge(e + 1));
-            const y = fy + k.water;
+        var runs = Runs{ .g = g, .sheet = .water, .j = j, .i = win.i0, .last = win.i1 };
+        while (runs.next()) |run| {
+            const x0 = @max(-g.hx, cellEdge(run[0]));
+            const x1 = @min(g.hx, cellEdge(run[1] + 1));
+            const y = fy + g.cells[terrain.index(run[0], j)].water;
             quad(v(x0, y, z0), v(x0, y, z1), v(x1, y, z1), v(x1, y, z0), color);
-            i = e + 1;
         }
     }
 }
@@ -561,10 +558,10 @@ fn emitWalls(scene: Props, tile: Window) void {
     const fy = arena.floor_y;
     const cliff = rgb(cliff_color);
     const floor = floorWindow(scene);
-    for (tile.rows[0]..tile.rows[1] + 1) |j| for (tile.cols[0]..tile.cols[1] + 1) |i| {
+    for (tile.j0..tile.j1 + 1) |j| for (tile.i0..tile.i1 + 1) |i| {
         const a = terrain.index(i, j);
         const ka = g.cells[a];
-        if (g.corners[a] != 0) for (0..4) |corner| {
+        if (g.corners[a] != 0) for (0..terrain.turns.len) |corner| {
             const bend = g.bend(a, corner) orelse continue;
             const other = g.cells[bend.outside];
             if (ka.y == other.y) continue;
@@ -577,7 +574,7 @@ fn emitWalls(scene: Props, tile: Window) void {
             }
         };
         for ([_]bool{ true, false }) |east| {
-            if (if (east) i == floor.cols[1] else j == floor.rows[1]) continue;
+            if (if (east) i == floor.i1 else j == floor.j1) continue;
             const b = if (east) terrain.index(i + 1, j) else terrain.index(i, j + 1);
             var ends: [2][2]f32 = if (east)
                 .{ .{ cellEdge(i + 1), @max(-hz, cellEdge(j)) }, .{ cellEdge(i + 1), @min(hz, cellEdge(j + 1)) } }
@@ -660,12 +657,12 @@ fn closeItem(list: []const StoneVertex, first: usize) ?grove_mesh.Item {
 
 fn emitWallTiles(scene: Props, list: *std.ArrayListUnmanaged(StoneVertex), items: *std.ArrayListUnmanaged(grove_mesh.Item)) !void {
     const floor = floorWindow(scene);
-    var j = floor.rows[0];
-    while (j <= floor.rows[1]) : (j += wall_tile) {
-        var i = floor.cols[0];
-        while (i <= floor.cols[1]) : (i += wall_tile) {
+    var j = floor.j0;
+    while (j <= floor.j1) : (j += wall_tile) {
+        var i = floor.i0;
+        while (i <= floor.i1) : (i += wall_tile) {
             const first = list.items.len;
-            emitWalls(scene, .{ .cols = .{ i, @min(i + wall_tile - 1, floor.cols[1]) }, .rows = .{ j, @min(j + wall_tile - 1, floor.rows[1]) } });
+            emitWalls(scene, .{ .i0 = i, .i1 = @min(i + wall_tile - 1, floor.i1), .j0 = j, .j1 = @min(j + wall_tile - 1, floor.j1) });
             if (closeItem(list.items, first)) |item| try items.append(std.heap.page_allocator, item);
         }
     }
@@ -750,7 +747,7 @@ test "the fixture pond and its bed meet all four faceted banks" {
     var bends: usize = 0;
     for (g.cells, 0..) |k, c| {
         if (!k.wet) continue;
-        for (0..4) |n| if (g.bend(c, n)) |b| {
+        for (0..terrain.turns.len) |n| if (g.bend(c, n)) |b| {
             const p = b.profile;
             pond_area -= 0.5 * (p.cut[0] * p.knee[1] + p.cut[1] * p.knee[0]);
             bends += 1;
@@ -982,8 +979,17 @@ fn slimePose(foe: game.Foe, time: f32) slime.Pose {
     return pose;
 }
 
-fn pibPose(foe: game.Foe) pib.Pose {
-    var pose = pib.Pose{ .pos = foe.pos, .face = foe.face, .stride = foe.stride, .climb = arena.Climb.pose(foe.climb), .fitting = foe.fitting };
+const pib_shiver_roll: f32 = 0.02;
+const pib_shiver_pitch: f32 = 0.01;
+const pib_shiver_rate: f32 = 30;
+
+fn pibShiver(pose: *pib.Pose, timer: f32, weight: f32) void {
+    pose.shiver = weight * pib_shiver_roll * @sin(timer * pib_shiver_rate);
+    pose.tilt += weight * pib_shiver_pitch * @cos(timer * pib_shiver_rate * 1.3);
+}
+
+fn pibPose(foe: game.Foe, area: *arena.Arena) pib.Pose {
+    var pose = pib.Pose{ .pos = foe.pos, .face = foe.face, .stride = foe.stride, .climb = arena.Climb.pose(foe.climb, area), .fitting = foe.fitting };
     const t = foe.attackProgress();
     switch (foe.state) {
         .windup => {
@@ -1007,11 +1013,13 @@ fn pibPose(foe: game.Foe) pib.Pose {
             pose.lunge = set;
             pose.tilt = 0.3 * set;
             pose.drop = 0.08 * set;
+            pibShiver(&pose, foe.timer, set);
         },
         .dash => {
             pose.lunge = 1;
             pose.tilt = 0.38;
             pose.drop = 0.05;
+            pibShiver(&pose, foe.timer, 1);
         },
         .fallen => {
             pose.lunge = 1;
@@ -1024,6 +1032,25 @@ fn pibPose(foe: game.Foe) pib.Pose {
         .idle, .chase => {},
     }
     return pose;
+}
+
+test "a pib shivers through its lunge and stands still when idle" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var foe = game.Foe.spawn(.pib, v(0, 0, 0));
+    foe.state = .dash;
+    var low: f32 = 0;
+    var high: f32 = 0;
+    for (0..40) |i| {
+        foe.timer = @as(f32, @floatFromInt(i)) * game.tick;
+        const pose = pibPose(foe, area);
+        low = @min(low, pose.shiver);
+        high = @max(high, pose.shiver);
+        try std.testing.expect(@abs(pose.tilt - 0.38) <= pib_shiver_pitch + 1e-6);
+    }
+    try std.testing.expect(high - low > 1.5 * pib_shiver_roll);
+    foe.state = .idle;
+    try std.testing.expectEqual(@as(f32, 0), pibPose(foe, area).shiver);
 }
 
 pub const FoePose = union(game.FoeFamily) {
@@ -1065,7 +1092,7 @@ pub fn solidShadows(shader: rl.Shader, opacity: i32) void {
 }
 
 const BirdPose = @import("bird.zig").Pose;
-const placed_bird_slots = arena.PlacementCap.limit(.birds) + 1;
+const placed_bird_slots = game.flock_capacity;
 const bird_slots = placed_bird_slots + @import("weather.zig").flyover_slots;
 
 pub const Actors = struct {
@@ -1075,26 +1102,26 @@ pub const Actors = struct {
     foes: [game.foe_slots]?FoePose,
     visibility: [game.foe_slots]f32,
 
-    pub fn init(g: *const game.Game) Actors {
-        return withTerrainFade(g, null);
+    pub fn init(g: *const game.Game, area: *arena.Arena) Actors {
+        return withTerrainFade(g, null, area);
     }
 
-    pub fn withTerrainFade(g: *const game.Game, fade: ?*const @import("vision.zig").TerrainFade) Actors {
+    pub fn withTerrainFade(g: *const game.Game, fade: ?*const @import("vision.zig").TerrainFade, area: *arena.Arena) Actors {
         const stroke = heroStroke(g, g.actionProgress());
         const body = heroBody(g, g.actionProgress(), stroke);
-        var result = Actors{ .hero = .{ .body = body, .stroke = stroke }, .rig = hero_model.Rig.init(g, body.tilt, body.bob, stroke), .foes = undefined, .visibility = undefined };
+        var result = Actors{ .hero = .{ .body = body, .stroke = stroke }, .rig = hero_model.Rig.init(g, body.tilt, body.bob, stroke, area), .foes = undefined, .visibility = undefined };
         for (&result.foes, &result.visibility, g.foes) |*pose, *opacity, foe| {
-            opacity.* = if (foe.hp == 0) 0 else if (fade) |mask| mask.opacity(foe.pos) else g.vision.visibility(g.pos, foe.pos);
+            opacity.* = if (foe.hp == 0) 0 else if (fade) |mask| mask.opacity(foe.pos) else g.vision.visibility(g.pos, foe.pos, area);
             pose.* = if (opacity.* == 0) null else switch (foe.family()) {
                 .slime => .{ .slime = slimePose(foe, g.time) },
-                .pib => .{ .pib = pibPose(foe) },
+                .pib => .{ .pib = pibPose(foe, area) },
                 .bloat => .{ .bloat = .{ .pos = foe.pos, .face = foe.face, .phase = 2.6 * g.time + 0.4 * foe.stride, .swell = foe.attackProgress(), .fitting = foe.fitting } },
                 .golem => .{ .golem = golem.of(foe, g.time) },
             };
         }
         for (g.birds.constSlice(), 0..) |bird, i| {
             const pose = bird.pose(g.time) orelse continue;
-            if (g.vision.everything or g.vision.canSee(g.pos, pose.pos)) result.birds[i] = pose;
+            if (g.vision.everything or g.vision.canSee(g.pos, pose.pos, area)) result.birds[i] = pose;
         }
         result.birds[placed_bird_slots..].* = @import("weather.zig").flyover(g.weather);
         return result;
@@ -1210,6 +1237,8 @@ pub const Figures = struct {
 };
 
 test "figure uploads follow individual poses and retry only unfinished meshes" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const Uploads = struct {
         hero: usize = 0,
         foes: [2]usize = .{ 0, 0 },
@@ -1224,11 +1253,11 @@ test "figure uploads follow individual poses and retry only unfinished meshes" {
             if (u.fail and i == 1) return error.UploadFailed;
         }
     };
-    var g = game.Game.with(.{});
+    var g = game.Game.with(.{}, area);
     g.clearFoes();
     g.vision.revealAll();
     for (g.foes[0..2], 0..) |*foe, i| foe.* = .spawn(.pib, v(@floatFromInt(i), 0, 2));
-    var actors = Actors.init(&g);
+    var actors = Actors.init(&g, area);
     var uploads = Uploads{};
     var cache = Figures.Built{};
     try cache.update(&uploads, &actors, &g);
@@ -1250,33 +1279,35 @@ test "figure uploads follow individual poses and retry only unfinished meshes" {
     actors.foes[0] = null;
     try cache.update(&uploads, &actors, &g);
     g.foes[0] = .spawn(.slime, v(0, 0, 2));
-    actors = Actors.init(&g);
+    actors = Actors.init(&g, area);
     try cache.update(&uploads, &actors, &g);
     try std.testing.expectEqual([2]usize{ 3, 4 }, uploads.foes);
 }
 
 test "lamp face culling keeps straddling geometry, rolled swords and fallen figures" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const view = LampFace{ .origin = v(0, 0, 0), .direction = v(0, 0, 1), .near = 0.24, .far = 8 };
     try std.testing.expect(view.sees(v(4.6, 0, 4), 0.5));
     try std.testing.expect(!view.sees(v(4.8, 0, 4), 0.5));
     try std.testing.expect(view.sees(v(0, 0, 8.3), 0.31));
     try std.testing.expect(!view.sees(v(0, 0, -1), 0.30));
-    var g = game.Game.fresh();
+    var g = game.Game.fresh(area);
     for ([_]game.Action{ .swing, .heavy, .roll, .stagger }) |action| {
         g.action = action;
         g.duration = 1;
         for (0..25) |i| {
             g.timer = 1 - f(i) / 24;
             g.pos = v(0, 0, 0);
-            var hero = Actors.init(&g).hero;
+            var hero = Actors.init(&g, area).hero;
             const tip = hero.body.pt(hero.stroke.localEdge(1));
             g.pos = v(4 - tip.x, 0, 4 - tip.z);
-            hero = Actors.init(&g).hero;
+            hero = Actors.init(&g, area).hero;
             try std.testing.expect(hero.inView(view));
         }
     }
     g.state = .dead;
-    const fallen = Actors.init(&g).hero;
+    const fallen = Actors.init(&g, area).hero;
     const hand = fallen.body.pt(fallen.stroke.grip());
     const from_hand = LampFace{ .origin = height(hand, hand.y + 0.4), .direction = v(0, -1, 0), .near = 0.24, .far = 8 };
     try std.testing.expect(fallen.inView(from_hand));
@@ -1449,9 +1480,9 @@ pub const EffectLayers = struct {
         effects.count = layers.items.len;
     }
 
-    pub fn draw(effects: *const EffectLayers, g: *const game.Game, braziers: []const arena.Brazier) void {
+    pub fn draw(effects: *const EffectLayers, g: *const game.Game, braziers: []const arena.Brazier, area: *arena.Arena) void {
         drawStains(g);
-        drawParticles(g);
+        drawParticles(g, area);
         for (braziers, 0..) |bowl, i| fireMotes(bowl.pos, fireClock(g.time, i));
         paintLayers(effects.buffer[0..effects.count]);
     }
@@ -1479,7 +1510,7 @@ pub fn drawFlames(time: f32, braziers: []const arena.Brazier) void {
     for (braziers, 0..) |bowl, i| fire(bowl.pos, time, i);
 }
 
-fn drawParticles(g: *const game.Game) void {
+fn drawParticles(g: *const game.Game, area: *arena.Arena) void {
     for (g.fx.particles) |p| {
         if (p.life <= 0) continue;
         const base = switch (p.kind) {
@@ -1495,7 +1526,7 @@ fn drawParticles(g: *const game.Game) void {
             .bubble => rgb(0x9fe07a),
         };
         const age = p.life / p.max_life;
-        const color = particleColor(base, p.visualLife());
+        const color = particleColor(base, p.visualLife(area));
         const s = p.size * (0.60 + 0.40 * age);
         switch (p.kind) {
             .ichor => rl.drawCylinderEx(p.pos, height(p.pos, p.pos.y + 2.3 * s), s, 0, 6, color),
@@ -1522,15 +1553,17 @@ test "particle highlights cool and fade through the tail of a brief burst" {
 }
 
 test "the swing trail follows actual travel including a lunge stopped by the rim" {
+    const area = try arena.testArena();
+    defer area.destroy();
     for ([_]bool{ false, true }) |blocked| {
-        const edge = arena.halfX() - arena.actor_radius;
-        var g = game.Game.with(.{ .pos = v(if (blocked) edge - 0.30 else 0, 0, 0), .face = v(1, 0, 0) });
+        const edge = area.halfX() - arena.actor_radius;
+        var g = game.Game.with(.{ .pos = v(if (blocked) edge - 0.30 else 0, 0, 0), .face = v(1, 0, 0) }, area);
         g.clearFoes();
         var samples: [64]V = undefined;
         samples[0] = g.pos;
         var i: usize = 0;
         while (i == 0 or g.actionProgress() < 0.57) {
-            g.update(.{ .heavy = i == 0, .aim = g.face });
+            g.update(.{ .heavy = i == 0, .aim = g.face }, area);
             i += 1;
             samples[i] = g.pos;
         }
@@ -1554,10 +1587,12 @@ test "the swing trail follows actual travel including a lunge stopped by the rim
 }
 
 test "the textured heavy blade agrees with gameplay contact geometry through impact" {
-    var g = game.Game.with(.{ .face = v(0.6, 0, 0.8), .action = .heavy, .duration = 1 });
+    const area = try arena.testArena();
+    defer area.destroy();
+    var g = game.Game.with(.{ .face = v(0.6, 0, 0.8), .action = .heavy, .duration = 1 }, area);
     for ([_]f32{ 0.47, 0.58, 0.72 }) |t| {
         g.timer = 1 - t;
-        const actors = Actors.init(&g);
+        const actors = Actors.init(&g, area);
         const rig = actors.rig;
         const tip = rig.point(rig.bladePoint(1));
         const contact = melee.CuttingEdge.init(g.pos, g.face, t);

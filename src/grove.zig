@@ -225,7 +225,6 @@ pub const Mesh = struct {
         var mesh = try generate(w, recipes, cuts);
         errdefer mesh.deinit();
         try mesh.upload();
-        arena.applyTrunks(recipes);
         return mesh;
     }
 
@@ -273,7 +272,6 @@ pub const Mesh = struct {
         if (trees) |batch| {
             m.trees.deinit();
             m.trees = batch;
-            arena.applyTrunks(recipes);
         }
         m.recipes = recipes;
         return true;
@@ -375,11 +373,10 @@ const Builder = struct {
         b.part = if (t.snag) .wood else .bark;
         drawTrunk(b, &growth.trunk, b.part.color());
         const crown = b.list.items.len;
-        const detail_before = b.detail;
         if (t.snag) snag(b, t, growth.upright, growth.prng.random()) else leafy(b, t, growth.upright, growth.bearing, growth.prng.random());
         if (t.upright()) return;
         for (b.list.items[crown..]) |*vertex| vertex.p = t.pose(vertex.p);
-        if (b.detail != null and detail_before == null) b.detail = b.span(b.detail.?.first, b.detail.?.count);
+        if (b.detail) |d| b.detail = b.span(d.first, d.count);
     }
 
     fn ruin(b: *Builder, p: world_file.Placement) !void {
@@ -582,10 +579,14 @@ fn grow(r: Random, from: V, start: V, length: f32, segments: usize, r0: f32, r1:
     return limb;
 }
 
-fn lump(comptime build_mesh: bool, b: *Builder, r: Random, center: V, radius: f32, height: f32, color: Color) void {
+// `r` is the stream later limbs follow, so its draws stay fixed; `look` varies only this lump's shape.
+fn lump(comptime build_mesh: bool, b: *Builder, r: Random, look: Random, center: V, radius: f32, base_height: f32, color: Color) void {
     const sides = 6;
     const phase = r.float(f32) * tau;
-    const levels = [_][2]f32{ .{ 0.82, 0 }, .{ 1.0, 0.32 }, .{ 0.62, 0.74 } };
+    const puff: f32 = if (build_mesh) between(look, 0.88, 1.18) else 1;
+    const taper: f32 = if (build_mesh) between(look, 0.45, 0.8) else 0.62;
+    const height = base_height * (if (build_mesh) between(look, 0.75, 1.35) else 1);
+    const levels = [_][2]f32{ .{ 0.82, 0 }, .{ puff, 0.32 }, .{ taper, 0.74 } };
     var rings: [levels.len][sides]V = undefined;
     for (&rings, levels) |*ring, level| {
         for (ring, 0..) |*p, k| {
@@ -605,19 +606,6 @@ fn lump(comptime build_mesh: bool, b: *Builder, r: Random, center: V, radius: f3
     b.join(&rings[0], &rings[1], shade(color, 0.94));
     b.join(&rings[1], &rings[2], color);
     for (0..sides) |k| b.tri(rings[2][k], rings[2][(k + 1) % sides], top, mix(color, Color.white, 0.06));
-    for ([_]usize{ 1, 4 }) |k| {
-        const root = vec.vector3Lerp(rings[1][k], rings[1][k + 1], 0.35);
-        const yaw = azimuthOf(vec.vector3Subtract(root, center));
-        const length = radius * (0.42 + 0.10 * @sin(yaw));
-        const axis = vec.vector3Scale(heading(yaw + 0.2, -0.24), length);
-        const mid = vec.vector3Add(root, vec.vector3Scale(axis, 0.52));
-        const side = vec.vector3Scale(heading(yaw + std.math.pi * 0.5, 0), length * 0.26);
-        const ridge = vec.vector3Add(mid, v(0, length * 0.10, 0));
-        const tip = vec.vector3Add(root, axis);
-        const ink = leafTone(color, 0.5 + 0.5 * @sin(yaw));
-        b.quad(root, vec.vector3Subtract(mid, side), tip, ridge, ink);
-        b.quad(root, ridge, tip, vec.vector3Add(mid, side), shade(ink, 1.05));
-    }
 }
 
 fn leafTone(color: Color, warmth: f32) Color {
@@ -627,6 +615,12 @@ fn leafTone(color: Color, warmth: f32) Color {
 fn pad(comptime build_mesh: bool, b: *Builder, r: Random, at: V, size: f32, leaves: Color) void {
     b.part = .leaves;
     defer b.part = .bark;
+    var prng = Random.DefaultPrng.init(0);
+    if (build_mesh) {
+        b.shoot_seed +%= trunk_mesh.seed_mix;
+        prng = Random.DefaultPrng.init(b.shoot_seed);
+    }
+    const look = prng.random();
     const count = 2 + r.uintLessThan(u32, 2);
     for (0..count) |i| {
         const angle = r.float(f32) * tau;
@@ -635,8 +629,21 @@ fn pad(comptime build_mesh: bool, b: *Builder, r: Random, at: V, size: f32, leav
         const height = radius * between(r, 0.38, 0.52);
         const jitter = between(r, -0.08, 0.1);
         const tint = between(r, 0.9, 1.07);
-        const center = if (build_mesh) v(at.x + @cos(angle) * offset, at.y - 0.18 * height + (if (i == 0) 0 else jitter), at.z + @sin(angle) * offset) else at;
-        lump(build_mesh, b, r, center, radius, height, if (build_mesh) leafTone(shade(leaves, tint), 0.5 + 0.5 * @sin(angle)) else leaves);
+        if (!build_mesh) {
+            lump(false, b, r, look, at, radius, height, leaves);
+            continue;
+        }
+        const grown = radius * between(look, 0.8, 1.25);
+        const center = v(at.x + @cos(angle) * offset, at.y - 0.18 * height + (if (i == 0) 0 else jitter), at.z + @sin(angle) * offset);
+        lump(true, b, r, look, center, grown, height * grown / radius, leafTone(shade(leaves, tint * between(look, 0.92, 1.08)), look.float(f32)));
+    }
+    if (!build_mesh) return;
+    for (0..look.uintLessThan(usize, 3)) |_| {
+        const angle = look.float(f32) * tau;
+        const offset = size * between(look, 0.35, 0.7);
+        const radius = size * between(look, 0.3, 0.55);
+        const center = v(at.x + @cos(angle) * offset, at.y + size * between(look, -0.25, 0.12), at.z + @sin(angle) * offset);
+        lump(true, b, look, look, center, radius, radius * between(look, 0.36, 0.56), leafTone(shade(leaves, between(look, 0.84, 1.1)), look.float(f32)));
     }
 }
 
@@ -646,7 +653,7 @@ fn leaf(b: *Builder, at: V, angle: f32, length: f32, lift: f32, color: Color, r:
     const shape = b.recipes.tree.leaf_shape;
     if (shape == .pads) {
         const center = vec.vector3Add(at, vec.vector3Scale(heading(angle, lift), length * 0.43));
-        return lump(true, b, r, center, length * 0.47, length * 0.20, color);
+        return lump(true, b, r, r, center, length * 0.47, length * 0.20, color);
     }
     const outline: []const Profile = switch (shape) {
         .oval => &.{ .{ .along = 0.18, .width = 0.21 }, .{ .along = 0.47, .width = 0.33 }, .{ .along = 0.77, .width = 0.23 } },
@@ -735,14 +742,6 @@ fn foliage(b: *Builder, r: Random, at: V, direction: V, base_size: f32, leaves: 
             const lift = between(rng, 0.02, 0.44) - (if (style.crown == .weeping) @as(f32, 0.65) else 0);
             const length = size * between(rng, 0.9, 1.25) * (if (clustered) @as(f32, 1.45) else 1.05 - 0.32 * u);
             leaf(b, base, yaw, length, lift, leafTone(shade(leaves, between(rng, 0.86, 1.08)), rng.float(f32)), rng);
-        }
-    }
-    if (style.leaf_shape != .pads) {
-        const root = if (clustered) at else vec.vector3Add(at, axis);
-        const yaw = angle + between(rng, -0.38, 0.38);
-        for ([_]f32{ -0.44, 0.62 }) |turn| {
-            const lift = between(rng, 0.2, 0.53) - (if (style.crown == .weeping) @as(f32, 0.55) else 0);
-            leaf(b, root, yaw + turn, size * between(rng, 0.42, 0.67), lift, leafTone(leaves, between(rng, 0.62, 1)), rng);
         }
     }
 }

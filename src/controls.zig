@@ -1,3 +1,4 @@
+const arena = @import("arena.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const sim = @import("game.zig");
@@ -707,6 +708,8 @@ test "a transient native disconnect recovers rumble while the fallback stays con
 }
 
 test "controller-only menu and combat drive the selected XInput motors through impact and shutdown" {
+    const area = try arena.testArena();
+    defer area.destroy();
     const Pad = struct {
         const user: u32 = 2;
         var connected: bool = true;
@@ -760,13 +763,13 @@ test "controller-only menu and combat drive the selected XInput motors through i
     }
     try std.testing.expect(ui.screen == .playing and ui.filter.preset == .pixel and ui.filter.isCustom());
 
-    var g = sim.duel();
+    var g = sim.duel(area);
     g.souls = 0;
     Pad.raw.right_y = 32767;
     g.foes[0].timer = 10 * sim.tick;
     Pad.raw.left_trigger = 255;
     for (0..11) |_| {
-        g.update(Pad.sample(&c, 0, 0).input);
+        g.update(Pad.sample(&c, 0, 0).input, area);
         if (g.feedback == .parry) break;
     }
     try std.testing.expectEqual(.parry, g.feedback);
@@ -775,7 +778,7 @@ test "controller-only menu and combat drive the selected XInput motors through i
     const peak_writes = Pad.writes;
     c.rumble(g.motor_low, g.motor_high);
     try std.testing.expectEqual(peak_writes, Pad.writes);
-    g.update(Pad.sample(&c, 0, 0).input);
+    g.update(Pad.sample(&c, 0, 0).input, area);
     c.rumble(g.motor_low, g.motor_high);
     try Pad.expectMotors(44126, 62695);
 
@@ -785,9 +788,9 @@ test "controller-only menu and combat drive the selected XInput motors through i
     try Pad.expectMotors(0, 0);
     _ = ui.update(Pad.sample(&c, back, 0).menu, true, mouse, size, sim.tick);
     try std.testing.expectEqual(.playing, ui.screen);
-    while (g.action == .parry) g.update(Pad.sample(&c, 0, 0).input);
+    while (g.action == .parry) g.update(Pad.sample(&c, 0, 0).input, area);
     for (0..100) |_| {
-        g.update(Pad.sample(&c, 0, 255).input);
+        g.update(Pad.sample(&c, 0, 255).input, area);
         c.rumble(g.motor_low, g.motor_high);
         if (g.feedback == .riposte) break;
     }
@@ -810,7 +813,7 @@ test "controller-only menu and combat drive the selected XInput motors through i
     }
     try Pad.expectMotors(0, 0);
     for (0..60) |_| {
-        g.update(Pad.sample(&c, 0, 0).input);
+        g.update(Pad.sample(&c, 0, 0).input, area);
         c.rumble(g.motor_low, g.motor_high);
     }
     try std.testing.expectEqual(@as(f32, 0), g.motor_low);
@@ -835,22 +838,24 @@ test "a stick flick is spent once and only a new flick can switch after locking"
 }
 
 test "B launches on the first tick, holds through landing and releases without another dodge" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var c = Controls{};
-    var g = sim.Game.with(.{ .pos = sim.zero });
+    var g = sim.Game.with(.{ .pos = sim.zero }, area);
     const idle = std.mem.zeroes(xi.Gamepad);
     var raw = idle;
     raw.left_x = 32767;
     raw.buttons = @intFromEnum(bindings.roll.button);
     var press = nativeFrame(raw, idle);
     c.runButton(&press, true);
-    g.update(press.input);
+    g.update(press.input, area);
     try std.testing.expect(press.input.roll and g.action == .roll and g.pos.x > 0.09);
     for (0..75) |_| {
         var held = Frame{ .input = .{ .move = sim.v(1, 0, 0) }, .dodge_down = true };
         c.runButton(&held, true);
         const before = g.pos;
         const running = g.action == .idle;
-        g.update(held.input);
+        g.update(held.input, area);
         try std.testing.expect(held.input.run and !held.input.roll);
         if (running) try std.testing.expectApproxEqAbs(@import("hero_motion.zig").sprint_speed * sim.tick, g.pos.x - before.x, 0.00001);
     }

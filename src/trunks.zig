@@ -78,10 +78,29 @@ pub const corner: f32 = std.math.sqrt2 - 1;
 pub const apothem_ratio: f32 = @cos(@as(f32, std.math.pi) / rim.len);
 pub const rim = [_]V{ v(1, 0, corner), v(corner, 0, 1), v(-corner, 0, 1), v(-1, 0, corner), v(-1, 0, -corner), v(-corner, 0, -1), v(corner, 0, -1), v(1, 0, -corner) };
 pub const diagonal: f32 = 1.0 / std.math.sqrt2;
-pub const normals = [_]V{ v(1, 0, 0), v(0, 0, 1), v(diagonal, 0, diagonal), v(-diagonal, 0, diagonal) };
 
+// One outward normal per pair of opposite rim faces.
+pub const normals = blk: {
+    var out: [rim.len / 2]V = undefined;
+    for (&out, rim[0..out.len], rim[1 .. out.len + 1]) |*n, a, b| {
+        const length = @sqrt((b.x - a.x) * (b.x - a.x) + (b.z - a.z) * (b.z - a.z));
+        n.* = v((b.z - a.z) / length, 0, (a.x - b.x) / length);
+    }
+    break :blk out;
+};
+
+// How far out (dx, dz) lies in units of the octagon's apothem.
 pub fn gauge(dx: f32, dz: f32) f32 {
-    return @max(@abs(dx), @abs(dz), (@abs(dx) + @abs(dz)) / std.math.sqrt2);
+    var most: f32 = 0;
+    for (normals) |n| most = @max(most, @abs(dx * n.x + dz * n.z));
+    return most;
+}
+
+// The unit octagon's support along (dx, dz).
+pub fn support(dx: f32, dz: f32) f32 {
+    var most: f32 = 0;
+    for (rim[0 .. rim.len / 2]) |p| most = @max(most, @abs(dx * p.x + dz * p.z));
+    return most;
 }
 
 const max_nodes = 8;

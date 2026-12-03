@@ -1,3 +1,4 @@
+const arena = @import("arena.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const hud = @import("hud.zig");
@@ -13,7 +14,7 @@ const Part = wardrobe.Part;
 const Slider = wardrobe.Slider;
 const Model = wardrobe.Model;
 const Looks = wardrobe.Looks;
-const toByte = @import("arena.zig").toByte;
+const toByte = arena.toByte;
 const patterns = std.enums.values(Pattern);
 const v2 = rl.Vector2.init;
 const ui = @import("editor_ui.zig");
@@ -136,7 +137,7 @@ pub fn panelButton(view: hud.View, p: Panel, part: Part) rl.Rectangle {
 }
 
 pub fn generatorRow(view: hud.View, i: usize) rl.Rectangle {
-    return rl.Rectangle.init(inspectorX(view), 89 + top + 55 * @as(f32, @floatFromInt(i)), inspector_w, 50);
+    return ui.choiceRect(view, 89 + top, i);
 }
 
 fn swatchButton(view: hud.View, pattern: Pattern) rl.Rectangle {
@@ -362,28 +363,29 @@ pub const Look = struct {
 
     fn wearer(l: *const Look, e: *const editor.Editor) ?world.Placement {
         const p = e.firstPlacement() orelse return null;
-        return if (wardrobe.tailorable(p.kind) and Model.of(p.kind) == l.model) p else null;
+        return if (editor.Editor.tailoredAs(p.kind, l.model)) p else null;
     }
 
     fn wearers(e: *const editor.Editor, model: Model) usize {
         var n: usize = 0;
         for (e.selection.items) |id| if (e.map.at(id)) |p| {
-            if (wardrobe.tailorable(p.kind) and Model.of(p.kind) == model) n += 1;
+            if (editor.Editor.tailoredAs(p.kind, model)) n += 1;
         };
         return n;
     }
 
     fn ownsSlot(l: *const Look, e: *const editor.Editor) bool {
         for (e.selection.items) |id| if (e.map.at(id)) |p| {
-            if (wardrobe.tailorable(p.kind) and Model.of(p.kind) == l.model and !p.tailoring.of(l.slot).empty()) return true;
+            if (editor.Editor.tailoredAs(p.kind, l.model) and !p.tailoring.of(l.slot).empty()) return true;
         };
         return false;
     }
 
     // The map's Look tab: edits the own look of the selected objects of the lead's model, over the model's defaults.
-    pub fn updateObject(l: *Look, e: *editor.Editor, defaults: Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32) !void {
-        try l.editObject(e, defaults, input, mouse, view, dt);
-        if (!l.dragging()) try l.settle(e);
+    pub fn updateObject(l: *Look, e: *editor.Editor, defaults: Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32, area: *arena.Arena) !void {
+        try l.editObject(e, defaults, input, mouse, view, dt, area);
+        const stepping = l.tuning and (input.left_held or input.right_held);
+        if (!l.dragging() and !stepping) try l.settle(e);
     }
 
     pub fn settle(l: *Look, e: *editor.Editor) !void {
@@ -392,7 +394,7 @@ pub const Look = struct {
         if (e.gesture != null and e.gesture_serial == serial) try e.endGesture();
     }
 
-    fn editObject(l: *Look, e: *editor.Editor, defaults: Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32) !void {
+    fn editObject(l: *Look, e: *editor.Editor, defaults: Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32, area: *arena.Arena) !void {
         const p = l.wearer(e) orelse return;
         if (l.generating) l.selectSlot(defaultSlot(l.model));
         if (input.tune) {
@@ -414,7 +416,9 @@ pub const Look = struct {
         l.editMaterial(&worn, input, mouse, view, dt);
         const after = wardrobe.materialOf(worn, l.slot);
         if (std.meta.eql(before, after)) return;
-        if (try e.tailor(l.slot, before, after)) {
+        const own = if (l.tailor_gesture) |serial| e.gesture != null and e.gesture_serial == serial else false;
+        if (!own) try e.beginGesture();
+        if (try e.tailor(l.slot, before, after, area)) {
             l.tailor_gesture = e.gesture_serial;
         } else {
             l.tailor_gesture = null;

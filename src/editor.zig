@@ -414,6 +414,10 @@ pub const Editor = struct {
         return e.map.at(e.lead() orelse return null);
     }
 
+    pub fn leadKind(e: *const Editor) ?world.Kind {
+        return (e.firstPlacement() orelse return null).kind;
+    }
+
     pub fn editable(e: *const Editor, id: u32) []const Field {
         if (id == start_id) return &start_fields;
         return kindFields((e.map.at(id) orelse return &.{}).kind);
@@ -617,11 +621,19 @@ pub const Editor = struct {
 
     // The Cover brush paints the armed cover, or the base cover when erasing; any other brush paints levels.
     pub fn paint(e: *Editor, x: f32, z: f32, erase: bool) void {
+        e.paintWith(switch (e.armed) {
+            .cover => |cover| cover,
+            else => null,
+        }, x, z, erase);
+    }
+
+    // Paints `cover`, or levels when it is null.
+    fn paintWith(e: *Editor, cover: ?terrain.Cover, x: f32, z: f32, erase: bool) void {
         if (!e.map.floor().contains(x, z)) return;
-        const layer: terrain.Grid.Layer, const value: i8 = switch (e.armed) {
-            .cover => |cover| .{ .cover, @intFromEnum(if (erase) terrain.Cover.base else cover) },
-            else => .{ .levels, if (erase) 0 else e.brush.level },
-        };
+        const layer: terrain.Grid.Layer, const value: i8 = if (cover) |c|
+            .{ .cover, @intFromEnum(if (erase) terrain.Cover.base else c) }
+        else
+            .{ .levels, if (erase) 0 else e.brush.level };
         const grid = &e.map.terrain;
         const under = terrain.floorCell(x, z, e.map.halfX(), e.map.halfZ());
         const win = terrain.Window.around(x, z, e.brush.radius, e.brush.radius);
@@ -794,7 +806,7 @@ pub const Editor = struct {
             .fill, .drain => if (at) |p| try e.pour(p.x, p.z, action == .drain),
             .paint, .flatten => if (at) |p| {
                 try e.beginStroke();
-                e.paint(p.x, p.z, action == .flatten);
+                e.paintWith(null, p.x, p.z, action == .flatten);
                 try e.endStroke();
             },
             .start_here => if (at) |p| try e.placeStart(p.x, p.z),
@@ -815,21 +827,24 @@ pub const Editor = struct {
         try e.endGesture();
     }
 
+    pub fn tailoredAs(kind: world.Kind, model: wardrobe.Model) bool {
+        return wardrobe.tailorable(kind) and wardrobe.Model.of(kind) == model;
+    }
+
     fn wearsLeadModel(e: *const Editor, p: Placement) bool {
-        const lead_kind = (e.firstPlacement() orelse return false).kind;
-        return wardrobe.tailorable(p.kind) and wardrobe.Model.of(p.kind) == wardrobe.Model.of(lead_kind);
+        return tailoredAs(p.kind, wardrobe.Model.of(e.leadKind() orelse return false));
     }
 
     // Every selected object of the lead's model takes the traits of `part` that `after` changes from `before`, inside
     // the open gesture or a new one. False, with the gesture undone, when the map would outgrow the shader's looks.
-    pub fn tailor(e: *Editor, part: wardrobe.Part, before: wardrobe.Material, after: wardrobe.Material) !bool {
+    pub fn tailor(e: *Editor, part: wardrobe.Part, before: wardrobe.Material, after: wardrobe.Material, area: *arena.Arena) !bool {
         if (e.gesture == null) try e.beginGesture();
         for (e.selection.items) |id| if (e.map.get(id)) |p| {
             if (!e.wearsLeadModel(p.*)) continue;
             p.tailoring.at(part).adopt(before, after);
             e.touch(id, p.kind);
         };
-        var cuts = arena.cuts().*;
+        var cuts = area.cuts().*;
         cuts.sync(e.map.placements.items) catch {
             try e.cancelGesture();
             e.say("Refused: the map holds {d} distinct object looks already", .{wardrobe.max_cuts});
@@ -1012,10 +1027,10 @@ pub const Editor = struct {
         e.dirty = true;
     }
 
-    pub fn open(e: *Editor, name: []const u8) !void {
+    pub fn open(e: *Editor, name: []const u8, area: *arena.Arena) !void {
         var map = try e.store.load(name);
         errdefer map.deinit();
-        try arena.validateEditor(&map);
+        try area.validateEditor(&map);
         e.reset(map, name);
     }
 
@@ -1560,6 +1575,8 @@ test "a smaller floor must include every placement and the hero start" {
 }
 
 test "placing in a test map writes, reloads and round-trips every field" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var e = Editor.init(tmp.dir);
@@ -1586,7 +1603,7 @@ test "placing in a test map writes, reloads and round-trips every field" {
     try testing.expectEqualStrings("test_place", back.name.constSlice());
     try testing.expectEqual(e.map.placements.items.len, back.placements.items.len);
     for (e.map.placements.items, back.placements.items) |a, b| try testing.expect(a.same(b));
-    try e.open("test_place");
+    try e.open("test_place", area);
     try testing.expectEqual(@as(usize, 3), e.map.placements.items.len);
 }
 
@@ -1750,17 +1767,21 @@ test "undo updates a stationary ghost and rebuilds the ground only for landforms
 test "re-roll changes jitter as one entry and duplicates land in place with fresh seeds" {
     var e = Editor{};
     defer e.deinit();
-    const id = try e.place(jitter.roll(.tree, e.prng.random(), 2, 2));
+    var tree = jitter.roll(.tree, e.prng.random(), 2, 2);
+    tree.tailoring.at(.leaves).set.insert(.red);
+    const id = try e.place(tree);
     e.select(id, false);
     const before = e.map.get(id).?.*;
     try e.rerollSelection();
     const after = e.map.get(id).?.*;
     try testing.expect(after.seed != before.seed and after.x == before.x and after.z == before.z);
+    try testing.expectEqual(before.tailoring, after.tailoring);
     try testing.expectEqual(@as(usize, 2), e.history.entries.items.len);
     try e.duplicateSelection();
     try testing.expectEqual(@as(usize, 2), e.map.placements.items.len);
     const copy = e.map.get(e.selection.items[0]).?.*;
     try testing.expect(copy.id != id and copy.x == after.x and copy.seed != after.seed);
+    try testing.expectEqual(after.tailoring, copy.tailoring);
 }
 
 test "a generator row step sets the lead's choice on each selected tree as one entry, keeps their other rows and survives a re-roll" {
@@ -2082,6 +2103,17 @@ test "a brush stroke is one undo entry and a ladder ghost turns to face the clif
     try testing.expectEqual(terrain.step, e.groundNow().rise(2.25, 2.25));
 }
 
+test "the ground menu's Paint ground changes levels while a cover is armed" {
+    var e = Editor{};
+    defer e.deinit();
+    e.armed = .{ .cover = .dirt };
+    e.brush = .{ .level = 2, .radius = 0.25 };
+    try e.perform(.paint, v(1.25, 0, 2.25));
+    const c = terrain.cellAt(1.25, 2.25).?;
+    try testing.expectEqual(@as(i8, 2), e.map.terrain.levels[c]);
+    try testing.expectEqual(terrain.Cover.base, e.map.terrain.cover[c]);
+}
+
 test "a cover stroke paints only the cover layer as one undo entry and Shift paints the base cover back" {
     var e = Editor{};
     defer e.deinit();
@@ -2116,6 +2148,8 @@ test "a cover stroke paints only the cover layer as one undo entry and Shift pai
 }
 
 test "an own look reaches the selected objects of the lead's model as one undo step" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = Editor{};
     defer e.deinit();
     const a = try e.place(.{ .kind = .tree, .x = 0, .z = 0 });
@@ -2128,7 +2162,7 @@ test "an own look reaches the selected objects of the lead's model as one undo s
     var after = before;
     for ([_]u8{ 9, 11 }) |red| {
         after.red = red;
-        try std.testing.expect(try e.tailor(.leaves, before, after));
+        try std.testing.expect(try e.tailor(.leaves, before, after, area));
     }
     try e.endGesture();
     for ([_]u32{ a, b }) |id| {
@@ -2146,6 +2180,8 @@ test "an own look reaches the selected objects of the lead's model as one undo s
 }
 
 test "an own look the shader has no room for is refused and leaves the map as it was" {
+    const area = try arena.testArena();
+    defer area.destroy();
     var e = Editor{};
     defer e.deinit();
     for (0..wardrobe.max_cuts) |i| {
@@ -2161,7 +2197,7 @@ test "an own look the shader has no room for is refused and leaves the map as it
     const before = (wardrobe.Looks{}).blades;
     var after = before;
     after.blue +%= 1;
-    try std.testing.expect(!try e.tailor(.blades, before, after));
+    try std.testing.expect(!try e.tailor(.blades, before, after, area));
     try std.testing.expect(e.map.at(plain).?.tailoring.empty() and e.gesture == null);
     try std.testing.expect(std.mem.startsWith(u8, e.message.constSlice(), "Refused"));
 }

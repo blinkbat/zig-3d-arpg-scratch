@@ -5,6 +5,44 @@ pub const walk_speed: f32 = 3.6;
 pub const sprint_speed: f32 = 6.0;
 pub const guard_speed: f32 = 2.15;
 const jog_speed = walk_speed - 0.25;
+
+pub const knee_out: f32 = 0.015;
+pub const ankle_out: f32 = 0.023;
+const leg = Motion.leg_length;
+const degrees = std.math.degreesToRadians;
+pub const strafe_stance: f32 = 0.52;
+pub const strafe_reach: f32 = leg * @sin(degrees(19.0));
+pub const strafe_cycle: f32 = 2 * strafe_reach / strafe_stance;
+pub const strafe_cross: f32 = degrees(32.0);
+pub const strafe_behind: f32 = degrees(10.0);
+pub const strafe_land: f32 = degrees(7.0);
+pub const strafe_clear: f32 = 0.071 * leg;
+const strafe_sink: f32 = 0.011 * leg;
+const strafe_out = strafe_reach + knee_out + ankle_out;
+const strafe_fore = leg * @sin(strafe_land);
+pub const strafe_dip: f32 =@sqrt(leg * leg - (knee_out + ankle_out) * (knee_out + ankle_out)) - @sqrt((leg - strafe_sink) * (leg - strafe_sink) - strafe_out * strafe_out - strafe_fore * strafe_fore);
+
+pub const StrafeFoot = struct { offset: f32, arc: f32, swing: bool, travel: f32 };
+
+// One foot of the sidestep grapevine: planted it sweeps from +reach to -reach at body speed, then swings back.
+pub fn strafeFoot(phase: f32) StrafeFoot {
+    const q = @mod(phase, 1);
+    if (q < strafe_stance) return .{ .offset = strafe_reach * (1 - 2 * q / strafe_stance), .arc = 0, .swing = false, .travel = q / strafe_stance };
+    const swing_length = 1 - strafe_stance;
+    const w = (q - strafe_stance) / swing_length;
+    const w2 = w * w;
+    const w3 = w2 * w;
+    const launch = -2 * strafe_reach * swing_length / strafe_stance;
+    const offset = -strafe_reach * (2 * w3 - 3 * w2 + 1) + launch * (w3 - 2 * w2 + w) + strafe_reach * (3 * w2 - 2 * w3);
+    return .{ .offset = offset, .arc = @sin(std.math.pi * w), .swing = true, .travel = w };
+}
+
+// Hip flex the grapevine adds: the crossing leg swings through in front and settles back while planted, its partner passes behind.
+pub fn strafeFlex(foot: StrafeFoot, crossing: bool) f32 {
+    if (!crossing) return -strafe_behind * foot.arc;
+    if (!foot.swing) return strafe_land * (1 - 2 * foot.travel);
+    return strafe_cross * foot.arc + strafe_land * (2 * foot.travel - 1);
+}
 pub const reaction_time: f32 = 0.32;
 
 const Spring = struct {
@@ -84,7 +122,7 @@ pub const Motion = struct {
         const walk = -0.022 * @cos(phase);
         const bounce = 0.045 * (1 - @cos(phase - 0.4 * std.math.tau));
         const run_mix = m.run();
-        return m.moving * (@abs(m.forward) * std.math.lerp(walk, bounce, run_mix) - 0.108 * run_mix - 0.052 * @abs(m.lateral)) - 0.04 * m.guard;
+        return m.moving * (@abs(m.forward) * std.math.lerp(walk, bounce, run_mix) - 0.108 * run_mix - strafe_dip * @abs(m.lateral)) - 0.04 * m.guard;
     }
 
     pub fn step(m: *Motion, delta: V, face: V, old_face: V, walk: bool, guarding: bool, tumble: f32, clock: f32, dt: f32) void {
@@ -108,8 +146,7 @@ pub const Motion = struct {
         m.lateral = approach(m.lateral, if (stepping) dx / distance else 0, 22 * dt, 22 * dt);
         if (stepping) {
             const sagittal = 1.56 * std.math.clamp(0.55 + 0.45 * distance / (dt * guard_speed), 0.8, 2.0) * (1 - 0.15 * @max(0, -m.forward));
-            const side_rate = @min(1.45, 1.2 * @sqrt(speed / walk_speed));
-            m.gait = @mod(m.gait + std.math.lerp(distance / sagittal, dt * side_rate, @abs(m.lateral)), 1);
+            m.gait = @mod(m.gait + distance / std.math.lerp(sagittal, strafe_cycle, @abs(m.lateral)), 1);
         }
         const step_sway = @sin(m.gait * std.math.tau) * m.moving * (1 - 0.8 * @abs(m.lateral));
         m.lamp_side.step(std.math.clamp(lamp_side_rest - 0.045 * vx + 0.018 * turn + 0.28 * step_sway, -0.25, 0.64), 120, dt);
@@ -140,3 +177,17 @@ pub const Motion = struct {
         return out;
     }
 };
+
+test "a grapevine foot's sweep and hip flex never jump across the cycle" {
+    const samples = 2000;
+    const step = strafe_cycle / samples;
+    for ([_]bool{ false, true }) |crossing| {
+        var previous = strafeFoot(0);
+        for (1..samples + 1) |i| {
+            const foot = strafeFoot(@as(f32, @floatFromInt(i)) / samples);
+            try std.testing.expect(@abs(foot.offset - previous.offset) < 2 * step);
+            try std.testing.expect(@abs(strafeFlex(foot, crossing) - strafeFlex(previous, crossing)) < 0.005);
+            previous = foot;
+        }
+    }
+}

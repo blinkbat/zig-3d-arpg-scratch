@@ -21,13 +21,13 @@ int bandMaterial(int band) {
 }
 
 int materialPart(int material) {
+    if (material < 0) return -1;
     if (material < partCount) return material;
     return int(materialTexel(material, dyeRow).w + 0.5);
 }
 
 int bandPart(int band) {
-    int material = bandMaterial(band);
-    return material < 0 ? -1 : materialPart(material);
+    return materialPart(bandMaterial(band));
 }
 
 int stoneMaterial(float alpha) {
@@ -93,14 +93,14 @@ float latticeNoise(vec2 at, uint levels) {
     return mix(mix(grit.x,grit.y,f.x),mix(grit.z,grit.w,f.x),f.y);
 }
 
-float mineralNoise(vec2 at) {
+float smoothNoise(vec2 at) {
     return latticeNoise(at, 255u);
 }
 
 vec3 weatheredStone(vec3 dye, vec3 p, vec3 n) {
     vec2 at = vec2(0.89*p.x-0.61*p.z, p.y+0.45*p.z+0.21*p.x);
-    float beds = mineralNoise(at*vec2(2.8,5.1));
-    float pockets = mineralNoise(at*1.45 + vec2(3.7,1.2));
+    float beds = smoothNoise(at*vec2(2.8,5.1));
+    float pockets = smoothNoise(at*1.45 + vec2(3.7,1.2));
     float damp = (1.0-smoothstep(0.01,0.88,p.y)) * (0.40+0.60*beds);
     float lichen = smoothstep(0.63,0.79,pockets+0.08*max(0.0,n.y)+0.13*damp);
     vec3 rock = dye*(0.90+0.18*beds)*(1.0-0.28*damp);

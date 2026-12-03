@@ -99,13 +99,15 @@ const Layout = struct {
     const width = 342;
     const inset = 29;
     const arrows = PresetArrows{ .previous_inset = 132, .next_inset = 23, .previous_padding = 9, .previous_width = 33, .next_padding = 8 };
-    const height = 399;
+    const rows_top = 91;
+    const row_pitch = 49;
+    const height = rows_top + rows.len * row_pitch + 63;
     fn init(view: hud.View) Layout {
         return .{ .x = 54, .y = (view.h - height) / 2 };
     }
     fn row(l: Layout, r: Row) rl.Rectangle {
         const i: f32 = @floatFromInt(@intFromEnum(r));
-        return .{ .x = l.x + 19, .y = l.y + 91 + i * 49, .width = width - 38, .height = 44 };
+        return .{ .x = l.x + 19, .y = l.y + rows_top + i * row_pitch, .width = width - 38, .height = 44 };
     }
 };
 
