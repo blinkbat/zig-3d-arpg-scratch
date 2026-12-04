@@ -12,6 +12,7 @@ const tau = std.math.tau;
 pub const scale: f32 = 0.78;
 pub const lift: f32 = 0.45;
 const sac_center_y: f32 = 1.33;
+pub const burst_height = lift + sac_center_y * scale;
 const sac_radii = v(0.63, 0.64, 0.58);
 const eye_y: f32 = 0.89;
 pub const drip_height: f32 = lift + (sac_center_y - sac_radii.y) * scale;
@@ -31,7 +32,7 @@ pub const Pose = struct {
     }
 
     pub fn bounds(p: Pose) paper.Bounds {
-        return .{ .center = v(p.pos.x, p.pos.y + lift + 1.06 * scale, p.pos.z), .radius = 1.28 * scale };
+        return .{ .center = v(p.pos.x, p.pos.y + lift + 1.06 * scale, p.pos.z), .radius = (1.28 + 0.32 * p.swell) * scale };
     }
 };
 
@@ -41,9 +42,8 @@ const Map = struct {
     pose: Pose,
     bob: f32,
 
-    // Authored unmirrored, so the body mirror is undone.
     pub fn point(m: Map, a: V) V {
-        return melee.bodyPoint(m.pose.pos, m.pose.face, 0, m.bob, melee.mirror(vm.vector3Scale(a, scale)));
+        return melee.worldPoint(m.pose.pos, m.pose.face, m.bob, vm.vector3Scale(a, scale));
     }
 };
 
@@ -72,7 +72,7 @@ fn tendril(p: Paper, angle: f32, index: usize) void {
     for (0..tendril_rings) |j| {
         const t = @as(f32, @floatFromInt(j)) / (tendril_rings - 1);
         const bend = angle + 1.55 * t + 0.48 * @sin(p.map.pose.phase + angle + 6 * t);
-        const drift = 0.15 + 0.19 * @sin(t * 4.5);
+        const drift = 0.15 + 0.19 * @sin(t * 4.5) + 0.24 * t * p.map.pose.swell;
         const center = v(0.16 * @cos(angle) + drift * @cos(bend), 0.91 - (0.77 + 0.08 * @sin(angle)) * t, 0.16 * @sin(angle) + drift * @sin(bend));
         const width = 0.069 * (1 - t) + 0.005;
         const ring = paper.ringFrom(tendril_sides, center, width, width, 0);
@@ -99,7 +99,10 @@ const glow_segments = 16;
 
 fn membrane(p: Paper) void {
     const skin = p.painted(.sac);
-    const breath = 1 + 0.027 * @sin(p.map.pose.phase) + 0.22 * p.map.pose.swell;
+    const swell = p.map.pose.swell;
+    const pressure = swell * swell;
+    const breath = 1 + 0.027 * @sin(p.map.pose.phase) - 0.10 * @sin(tau * swell) +
+        0.38 * pressure + 0.025 * pressure * @sin(38 * swell);
     for (0..rows) |j| for (0..columns) |k| {
         const n = (k + 1) % columns;
         const a = surface[j][k];
@@ -164,8 +167,10 @@ const surface = blk: {
 
 fn dress(pose: Pose, comptime part: fn (Paper) void, mesh: *paper.Mesh) void {
     part(start(pose, mesh));
+    const key = paper.Mesh.LayoutKey{ .shape = if (part == core) .bloat_core else .bloat_membrane, .fitting = pose.fitting };
+    if (mesh.drapeCached(key)) return;
     part(start(.{ .pos = pose.pos, .face = pose.face, .fitting = pose.fitting }, paper.restLayout()));
-    paper.drape(mesh);
+    mesh.cacheDrape(key);
 }
 
 pub fn build(pose: Pose, body: *paper.Mesh, shell: *paper.Mesh) !void {
@@ -182,7 +187,10 @@ test "texture rides with the bloat's swaying tendrils and breathing sac" {
         var moving = paper.Mesh{};
         defer moving.deinit();
         dress(.{ .pos = v(0, 0, 0) }, part, &still);
-        dress(.{ .pos = v(0, 0, 0), .phase = 2.2, .swell = 0.6 }, part, &moving);
+        const pose = Pose{ .pos = v(0, 0, 0), .phase = 2.2, .swell = 0.6 };
+        dress(pose, part, &moving);
         try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
+        dress(pose, part, &still);
+        try std.testing.expectEqualSlices(paper.Vertex, moving.vertices.items, still.vertices.items);
     }
 }

@@ -3,6 +3,14 @@ const rl = @import("raylib");
 
 pub const dir = "shots";
 
+pub fn squareView() rl.Rectangle {
+    const width = rl.getScreenWidth();
+    const height = rl.getScreenHeight();
+    const side = @min(width, height);
+    const span: f32 = @floatFromInt(side);
+    return rl.Rectangle.init(@floatFromInt(@divTrunc(width - side, 2)), @floatFromInt(@divTrunc(height - side, 2)), span, span);
+}
+
 pub fn prepare() !void {
     try std.fs.cwd().makePath(dir);
 }
@@ -12,7 +20,6 @@ pub fn readScreen() !rl.Image {
     return rl.loadImageFromScreen();
 }
 
-// `scene.draw()` over black, with backface culling off, read back from `target`.
 pub fn renderTarget(target: rl.RenderTexture2D, camera: rl.Camera3D, scene: anytype) !rl.Image {
     rl.beginTextureMode(target);
     rl.clearBackground(.black);
@@ -25,8 +32,9 @@ pub fn renderTarget(target: rl.RenderTexture2D, camera: rl.Camera3D, scene: anyt
     return rl.loadImageFromTexture(target.texture);
 }
 
-pub fn saveImage(image: rl.Image, comptime name: []const u8) !void {
-    if (!rl.exportImage(image, dir ++ "/" ++ name)) return error.CaptureFailed;
+pub fn saveImage(image: rl.Image, name: []const u8) !void {
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    if (!rl.exportImage(image, try std.fmt.bufPrintZ(&path, "{s}/{s}", .{ dir, name }))) return error.CaptureFailed;
 }
 
 pub fn saveScreen(comptime name: []const u8) !void {

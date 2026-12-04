@@ -12,6 +12,10 @@ pub const V = rl.Vector3;
 pub const v = V.init;
 pub const zero = v(0, 0, 0);
 pub const tick: f32 = 1.0 / 120.0;
+
+pub fn ticksOf(seconds: f32) usize {
+    return @intFromFloat(@ceil(seconds / tick));
+}
 pub const attack_time: f32 = 0.36;
 pub const heavy_time: f32 = 0.66;
 pub const trail_fraction: f32 = 0.095;
@@ -22,6 +26,10 @@ const fall_time: f32 = 3.6;
 const roll_recovery_start: f32 = 0.68;
 pub const max_hp = 100;
 pub const max_stamina = 125;
+// Stamina per second: spent running at full speed, and regained after the recovery delay, unguarded or guarding.
+const run_cost: f32 = 14;
+const stamina_regen: f32 = 36;
+const guard_regen: f32 = 10;
 pub const stamina_flash_time: f32 = 0.24;
 pub const torso_y: f32 = 0.95;
 pub const focus_y: f32 = 0.9;
@@ -41,7 +49,6 @@ const roll_cost: f32 = 23;
 const block_cost: f32 = 20;
 const sprint_recovery: f32 = 16;
 const flask_heal: u8 = 55;
-// The landing turns toward the aim, then the stride takes over from the dodge.
 pub const roll_turn_start: f32 = 0.65;
 pub const roll_exit_end: f32 = 0.96;
 const aggro_range: f32 = 4.85;
@@ -97,8 +104,12 @@ fn travel(p: V, dir: V, amount: f32, area: *arena.Arena) V {
     return area.move(p, offset(p, dir, amount));
 }
 
-fn dot(a: V, b: V) f32 {
-    return a.x * b.x + a.z * b.z;
+const dot = arena.dotXZ;
+
+fn turnToward(from: V, to: V, max_turn: f32) V {
+    const turn = std.math.clamp(arena.angleXZ(from, to), -max_turn, max_turn);
+    const turned = melee.Rotation.of(-turn).yaw(from);
+    return v(turned.x, 0, turned.z);
 }
 
 // Bodies further apart in height than this can't trade blows.
@@ -129,7 +140,7 @@ fn drift(pos: *V, velocity: *V, drag: f32, area: *arena.Arena) void {
         return;
     }
     pos.* = area.move(pos.*, next);
-    if (distXZ(next, pos.*) > 0.00001) {
+    if (distXZ(next, pos.*) > arena.touch_eps) {
         const normal = dirXZ(pos.*, next);
         velocity.* = offset(velocity.*, normal, -@max(0, dot(velocity.*, normal)));
     }
@@ -167,6 +178,7 @@ pub const Input = struct {
     parry: bool = false,
     guard_pressed: bool = false,
     heal: bool = false,
+    interact: bool = false,
 
     pub fn moving(input: Input) bool {
         return input.move.x != 0 or input.move.z != 0;
@@ -211,11 +223,14 @@ pub const FoeState = enum {
             .idle, .chase, .windup, .recover, .crouch, .dash => false,
         };
     }
+
+    pub fn downtime(s: FoeState) bool {
+        return s == .recover or s.disrupted();
+    }
 };
 pub const FoeKind = arena.FoeKind;
 pub const FoeFamily = enum { pib, slime, bloat, golem };
 
-// Where a blow lands around the attacker's facing, out to its reach.
 pub const Zone = union(enum) {
     // A wedge: the cosine of its half-angle.
     arc: f32,
@@ -235,22 +250,24 @@ pub const Blow = struct {
     // Not chosen again until this long after it lands.
     cooldown: f32 = 0,
 };
-pub const max_blows = 3;
 
 pub const GolemBlow = enum { whack, sweep, slam };
+// `commit` is how long before the tell ends the golem commits, `leap` how far it travels, `hop` how high it jumps.
+pub const GolemMove = struct { commit: f32, leap: f32, hop: f32 };
+pub const golem_moves = std.EnumArray(GolemBlow, GolemMove).init(.{
+    .whack = .{ .commit = 0.10, .leap = 0.25, .hop = 0.09 },
+    .sweep = .{ .commit = 0.32, .leap = 0.55, .hop = 0.16 },
+    .slam = .{ .commit = 0.15, .leap = 0.75, .hop = 0.22 },
+});
 pub fn golemCommit(blow: GolemBlow) f32 {
-    return 1 - @as(f32, switch (blow) { .whack => 0.10, .sweep => 0.32, .slam => 0.15 }) / golem_blows.get(blow).tell;
+    return 1 - golem_moves.get(blow).commit / golem_blows.get(blow).tell;
 }
 pub fn golemFlight(blow: GolemBlow, progress: f32) f32 {
     const takeoff = golemCommit(blow) - 0.08;
-    return std.math.clamp((progress - takeoff) / (1 - takeoff), 0, 1);
+    return arena.ramp(progress, takeoff, 1);
 }
 
-fn golemLeapDistance(blow: GolemBlow) f32 {
-    return switch (blow) { .whack => 0.25, .sweep => 0.55, .slam => 0.75 };
-}
-
-const golem_blows = std.EnumArray(GolemBlow, Blow).init(.{
+pub const golem_blows = std.EnumArray(GolemBlow, Blow).init(.{
     .whack = .{ .trigger = 1.92, .reach = 2.15, .zone = .{ .arc = 0.15 }, .tell = 0.74, .recover = 0.70, .lunge = 0, .damage = 16 },
     .sweep = .{ .trigger = 3.4, .reach = 4.0, .zone = .{ .arc = -0.924 }, .tell = 1.33, .recover = 0.91, .lunge = 0, .damage = 24 },
     .slam = .{ .trigger = 5.5, .near = 3.1, .reach = 6.15, .zone = .pillar, .tell = 1.75, .recover = 1.4, .lunge = 0, .damage = 34, .cooldown = 5 },
@@ -261,10 +278,11 @@ pub const Dash = struct { min_range: f32, max_range: f32, tell: f32, speed: f32,
 pub const Poison = struct { chance: f32, per_second: f32, duration: f32 };
 
 pub const GasCloud = struct {
-    pub const lifetime: u16 = @intFromFloat(@round(4 / tick));
-    const interval: u16 = @intFromFloat(@round(0.5 / tick));
+    pub const lifetime: u16 = ticksOf(8);
+    const interval: u16 = ticksOf(0.5);
     const exposure: f32 = 0.6;
     const poison_rate: f32 = 7;
+    seed: u32 = 0,
     pos: V = zero,
     remaining: u16 = 0,
 
@@ -273,7 +291,8 @@ pub const GasCloud = struct {
     }
 
     pub fn radius(c: GasCloud) f32 {
-        return 0.5 + 1.65 * @min(1, c.age() / 0.7);
+        const t = @min(1, c.age() / 2.5);
+        return 0.5 + 3.25 * t * (2 - t);
     }
 
     fn covers(c: GasCloud, pos: V, area: *arena.Arena) bool {
@@ -297,7 +316,6 @@ pub const Tuning = struct {
     hops: bool = false,
     spores: bool = false,
     fluid: fx.Stain.Fluid = .blood,
-    // A gas sac: any blow or its own swell pops it into a cloud, and it drips while drifting.
     sac: bool = false,
     // Humanoids climb ladders; every foe takes ramps and drops.
     ladders: bool = false,
@@ -305,7 +323,7 @@ pub const Tuning = struct {
 
 pub fn tuning(kind: FoeKind) Tuning {
     return switch (kind) {
-        .bloat => .{ .hp = 1, .speed = 1.55, .cadence = 5, .souls = 15, .sac = true, .blows = &.{
+        .bloat => .{ .hp = 1, .speed = 1.55, .cadence = 5, .souls = 15, .sac = true, .fluid = .ichor, .blows = &.{
             .{ .trigger = 1.2, .reach = 0, .tell = 0.65, .recover = 0, .lunge = 0, .damage = 0 },
         } },
         .pib => .{ .hp = 3, .speed = 2.45, .cadence = 11, .souls = 15, .ladders = true, .blows = &.{
@@ -329,9 +347,11 @@ pub fn tuning(kind: FoeKind) Tuning {
 
 const golem_speed: f32 = 1.6;
 
-comptime {
-    for (std.enums.values(FoeKind)) |kind| if (tuning(kind).blows.len > max_blows) @compileError("more blows than a foe can recharge");
-}
+pub const max_blows = count: {
+    var largest: usize = 0;
+    for (std.enums.values(FoeKind)) |kind| largest = @max(largest, tuning(kind).blows.len);
+    break :count largest;
+};
 
 pub fn slotsFor(kind: FoeKind) usize {
     return if (tuning(kind).splits) |next| 2 * slotsFor(next) else 1;
@@ -392,6 +412,11 @@ pub const Foe = struct {
         return std.math.clamp(f.flash / hit_flash, 0, 1);
     }
 
+    // 1 while reeling, fading with the hit flash otherwise.
+    pub fn wince(f: Foe) f32 {
+        return if (f.state.disrupted()) 1 else f.flashLevel();
+    }
+
     pub fn hop(f: Foe) f32 {
         return @max(0, @sin(f.stride));
     }
@@ -406,6 +431,10 @@ pub const Foe = struct {
 
     pub fn attack(f: Foe) Blow {
         return f.tune().blows[f.blow];
+    }
+
+    pub fn golemBlow(f: Foe) ?GolemBlow {
+        return if (f.kind == .golem) @enumFromInt(f.blow) else null;
     }
 
     fn windUp(f: *Foe, blow: u8) void {
@@ -424,7 +453,6 @@ pub const Foe = struct {
         };
     }
 
-    // Counts down the distance to the next drip; true once it is due.
     fn dripDue(f: *Foe, traveled: f32) bool {
         if (traveled == 0) return false;
         f.drip_distance -= traveled;
@@ -439,7 +467,7 @@ pub const Foe = struct {
     pub fn fallProgress(f: Foe) f32 {
         if (f.state != .fallen) return 0;
         const total = f.tune().dash.?.fallen_time;
-        return @min(melee.ease(total - f.timer, 0, 0.22), melee.ease(f.timer, 0, 0.4));
+        return @min(arena.ease(total - f.timer, 0, 0.22), arena.ease(f.timer, 0, 0.4));
     }
 };
 
@@ -501,10 +529,38 @@ pub fn facingOf(degrees: f32) V {
 pub const gas_slots = foe_slots;
 
 pub const Bird = @import("bird.zig").Bird;
-pub const flock_capacity = arena.PlacementCap.limit(.birds) + 1;
+pub const flock_capacity = arena.PlacementCap.birds.drawn();
+pub const chest_capacity = arena.PlacementCap.chests.drawn();
+pub const cracked_soul_value = 20;
+pub const item_capacity = arena.PlacementCap.limit(.items) + arena.max_spawns;
 pub const Flock = std.BoundedArray(Bird, flock_capacity);
+pub const Item = @import("world.zig").Item;
+const chest_model = @import("chest.zig");
+// From the front face, so the hero's body fits between it and the chest.
+const chest_reach = arena.actor_radius + 0.55;
+const chest_side_reach: f32 = 0.15;
+pub const notice_time: f32 = 2.6;
+
+pub const Chest = struct {
+    at: arena.Chest,
+    opened: ?f32 = null,
+
+    pub fn lid(c: Chest, time: f32) f32 {
+        return chest_model.lidAt(time - (c.opened orelse return 0));
+    }
+};
+
+// What the hero gained, shown from `at` for `notice_time`.
+pub const Acquired = struct { item: Item, at: f32 };
+
+pub const Reach = union(enum) { item: usize, chest: usize };
 
 pub const Game = struct {
+    items: std.BoundedArray(V, item_capacity) = .{},
+    chests: std.BoundedArray(Chest, chest_capacity) = .{},
+    drop_luck: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0),
+    acquired: ?Acquired = null,
+    pending_notices: std.BoundedArray(Acquired, item_capacity + chest_capacity) = .{},
     birds: Flock = .{},
     pos: V = zero,
     face: V = v(0, 0, -1),
@@ -555,10 +611,12 @@ pub const Game = struct {
     fall: f32 = 0,
     climb: ?arena.Climb = null,
 
-    // The hero at the loaded map's start, with its spawns first and empty slots for split halves after them.
     pub fn fresh(area: *arena.Arena) Game {
         var g = Game{ .pos = area.heroStart(), .face = facingOf(area.heroStartYaw()) };
         if (area.hasShowers()) g.weather = .showers(std.crypto.random.int(u32));
+        g.drop_luck = std.Random.DefaultPrng.init(std.crypto.random.int(u64));
+        g.items.appendSliceAssumeCapacity(area.items());
+        for (area.chests()) |c| g.chests.appendAssumeCapacity(.{ .at = c });
         g.placeFoes(area.spawns());
         for (area.birds()) |p| g.birds.appendAssumeCapacity(Bird.spawn(p, area.cuts().fitting(p)));
         return g;
@@ -674,7 +732,7 @@ pub const Game = struct {
     }
 
     pub fn slump(g: *const Game) f32 {
-        return melee.ease(g.fallProgress(), 0, 0.5);
+        return arena.ease(g.fallProgress(), 0, 0.5);
     }
 
     pub fn staggerArc(g: *const Game) f32 {
@@ -687,6 +745,70 @@ pub const Game = struct {
         const i = @min(@as(usize, @intFromFloat(ticks_back)), roots.len - 1);
         const newer = if (i == 0) g.pos else roots[i - 1];
         return rl.math.vector3Lerp(newer, roots[i], ticks_back - @as(f32, @floatFromInt(i)));
+    }
+
+    pub fn nearbyItem(g: *const Game, area: *arena.Arena) ?usize {
+        var nearest: ?usize = null;
+        var best: f32 = 1.25 * 1.25;
+        for (g.items.constSlice(), 0..) |p, i| {
+            const distance = rl.math.vector3DistanceSqr(g.pos, p);
+            if (distance > best or !area.clearStrike(v(g.pos.x, g.pos.y + 0.5, g.pos.z), v(p.x, p.y + 0.4, p.z))) continue;
+            nearest = i;
+            best = distance;
+        }
+        return nearest;
+    }
+
+    pub fn nearbyChest(g: *const Game, area: *arena.Arena) ?usize {
+        for (g.chests.constSlice(), 0..) |c, i| {
+            if (c.opened != null or @abs(g.pos.y - c.at.y) > arena.terrain.climb) continue;
+            const box = c.at.block();
+            const l = box.local(g.pos.x, g.pos.z);
+            if (@abs(l.x) > box.w + chest_side_reach or l.y < box.d or l.y > box.d + chest_reach) continue;
+            const front = box.world(std.math.clamp(l.x, -box.w, box.w), box.d + arena.touch_eps);
+            const hand = v(g.pos.x, g.pos.y + chest_model.body_height, g.pos.z);
+            if (area.clearStrike(hand, v(front.x, box.bottom + chest_model.body_height, front.y))) return i;
+        }
+        return null;
+    }
+
+    pub fn reachable(g: *const Game, area: *arena.Arena) ?Reach {
+        if (g.nearbyChest(area)) |i| return .{ .chest = i };
+        if (g.nearbyItem(area)) |i| return .{ .item = i };
+        return null;
+    }
+
+    fn acquire(g: *Game, item: Item, shown_at: f32) void {
+        switch (item) {
+            .cracked_soul => g.souls += cracked_soul_value,
+            .flask => g.flasks += 1,
+        }
+        const next = Acquired{ .item = item, .at = shown_at };
+        if (g.acquired == null) {
+            g.acquired = next;
+        } else {
+            g.pending_notices.appendAssumeCapacity(next);
+        }
+    }
+
+    pub fn notice(g: *const Game) ?struct { item: Item, age: f32 } {
+        const a = g.acquired orelse return null;
+        const age = g.time - a.at;
+        return if (age >= 0 and age < notice_time) .{ .item = a.item, .age = age } else null;
+    }
+
+    fn interact(g: *Game, area: *arena.Arena) void {
+        switch (g.reachable(area) orelse return) {
+            .item => |i| {
+                _ = g.items.swapRemove(i);
+                g.acquire(.cracked_soul, g.time);
+            },
+            .chest => |i| {
+                const c = &g.chests.slice()[i];
+                c.opened = g.time;
+                g.acquire(c.at.item, g.time + chest_model.open_time);
+            },
+        }
     }
 
     pub fn update(g: *Game, input: Input, area: *arena.Arena) void {
@@ -704,6 +826,17 @@ pub const Game = struct {
         defer if (g.climb == null) area.settle(&g.pos, &g.fall, tick);
         if (g.climb != null) g.velocity = zero;
         g.time += tick;
+        if (g.acquired) |current| {
+            if (g.time - current.at >= notice_time) {
+                if (g.pending_notices.len == 0) {
+                    g.acquired = null;
+                } else {
+                    var next = g.pending_notices.orderedRemove(0);
+                    next.at = @max(next.at, g.time);
+                    g.acquired = next;
+                }
+            }
+        }
         g.weather.advance(tick, g.pos);
         for (g.birds.slice()) |*bird| bird.update(g.pos, tick, area);
         g.fx.update(tick, area);
@@ -716,9 +849,10 @@ pub const Game = struct {
         if (g.feedback_time == 0) g.feedback = .none;
         drift(&g.pos, &g.velocity, 10, area);
         for (&g.foes) |*f| {
+            if (f.hp == 0) continue;
             drift(&f.pos, &f.velocity, 8, area);
             f.flash = @max(0, f.flash - tick);
-            if (f.hp > 0 and !f.tune().sac and f.climb == null) area.settle(&f.pos, &f.fall, tick);
+            if (!f.tune().sac and f.climb == null) area.settle(&f.pos, &f.fall, tick);
         }
         if (g.state == .dead) {
             g.death_age = @min(fall_time, g.death_age + tick);
@@ -728,6 +862,7 @@ pub const Game = struct {
         if (g.state != .playing) return;
         g.advanceGas(area);
         if (g.state != .playing) return;
+        if (input.interact) g.interact(area);
         g.shedSpores();
 
         g.rest = @max(0, g.rest - tick);
@@ -774,7 +909,7 @@ pub const Game = struct {
                 g.hp = @min(max_hp, g.hp +| flask_heal);
                 g.fx.burst(.heal, g.pos, zero, 14, 0.65);
                 g.motor_high = @max(g.motor_high, 0.15);
-            } else if (if (input.moving() and g.fall == 0) area.ladderStart(g.pos, directionOrFacing(input.move, g.face)) else null) |c| {
+            } else if (if (input.moving() and g.fall == 0) area.ladderStart(g.pos, dirXZ(zero, input.move)) else null) |c| {
                 g.climb = c;
                 g.velocity = zero;
                 g.guard = false;
@@ -783,8 +918,8 @@ pub const Game = struct {
                 const next = travel(g.pos, velocity, tick, area);
                 if (input.run and !g.guard and !g.sprint_exhausted) {
                     const distance = distXZ(g.pos, next);
-                    if (distance > 0.00001) {
-                        g.stamina = @max(0, g.stamina - distance * (14.0 / hero_motion.sprint_speed));
+                    if (distance > arena.touch_eps) {
+                        g.stamina = @max(0, g.stamina - distance * (run_cost / hero_motion.sprint_speed));
                         g.rest = 0.55;
                     }
                 }
@@ -793,7 +928,7 @@ pub const Game = struct {
             }
         }
         g.ended = .idle;
-        if (g.rest == 0) g.stamina = @min(max_stamina, g.stamina + (if (g.guard) @as(f32, 10) else 36) * tick);
+        if (g.rest == 0) g.stamina = @min(max_stamina, g.stamina + (if (g.guard) guard_regen else stamina_regen) * tick);
         g.advanceAction(input, &walking, area);
         if (g.state != .playing) return;
         for (&g.foes, 0..) |*f, i| {
@@ -808,7 +943,7 @@ pub const Game = struct {
             for (g.foes[0..i]) |*other| {
                 if (other.hp > 0) separate(&f.pos, &other.pos, foe_spacing + girth + other.tune().girth - 2 * arena.actor_radius, 0.5, f.tune().sac, other.tune().sac, area);
             }
-            const solid = if (g.action == .roll) melee.ease(g.actionProgress(), roll_recovery_start, 0.97) else 1;
+            const solid = if (g.action == .roll) arena.ease(g.actionProgress(), roll_recovery_start, 0.97) else 1;
             separate(&f.pos, &g.pos, (arena.actor_radius + girth) * solid, 0.78, f.tune().sac, false, area);
         }
     }
@@ -848,16 +983,14 @@ pub const Game = struct {
         const progress = g.actionProgress();
         switch (g.action) {
             .roll => {
-                const exit = melee.ease(progress, 0.27, roll_exit_end);
+                const exit = arena.ease(progress, 0.27, roll_exit_end);
                 const stride = input.moveVelocity(input.guard, !g.sprint_exhausted and g.stamina > 0);
                 const forward = rl.math.vector3Scale(g.roll_heading, 11.8);
                 if (progress >= roll_turn_start) {
                     const desired = if (g.target) |i| dirXZ(g.pos, g.foes[i].pos) else input.facingDirection();
                     const aim = directionOrFacing(desired, g.roll_heading);
-                    const angle = arena.angleXZ(aim, g.roll_heading);
-                    const turn = angle * melee.ease(progress, roll_turn_start, 0.98);
-                    const turned = melee.Rotation.of(turn).yaw(g.roll_heading);
-                    g.face = v(turned.x, 0, turned.z);
+                    const turn = @abs(arena.angleXZ(g.roll_heading, aim)) * arena.ease(progress, roll_turn_start, 0.98);
+                    g.face = turnToward(g.roll_heading, aim, turn);
                 }
                 const velocity = rl.math.vector3Lerp(forward, stride, exit);
                 g.pos = travel(g.pos, velocity, tick, area);
@@ -866,7 +999,7 @@ pub const Game = struct {
             .swing, .heavy => {
                 const heavy = g.action == .heavy;
                 const w = g.action.strike().?;
-                const push = melee.ease(progress, w.contact - 0.19, w.contact + 0.11) - melee.ease(before, w.contact - 0.19, w.contact + 0.11);
+                const push = arena.ease(progress, w.contact - 0.19, w.contact + 0.11) - arena.ease(before, w.contact - 0.19, w.contact + 0.11);
                 if (push > 0) g.pos = travel(g.pos, g.face, w.advance * push, area);
                 const crossing = before < w.contact and progress >= w.contact;
                 if (crossing) g.motor_high = @max(g.motor_high, w.rumble);
@@ -898,7 +1031,7 @@ pub const Game = struct {
         const landed: Feedback = if (heavy) .heavy_hit else .hit;
         const t = f.tune();
         if (t.sac) {
-            g.defeat(f);
+            g.defeat(f, area);
             g.impact(landed);
             return;
         }
@@ -910,27 +1043,34 @@ pub const Game = struct {
         f.velocity = offset(f.velocity, direction, if (f.kind == .golem) recoil * 0.25 else recoil);
         f.flash = hit_flash;
         f.climb = null;
-        const braced = f.kind == .golem and f.state == .windup and f.blow == @intFromEnum(GolemBlow.slam);
+        const braced = f.state == .windup and f.golemBlow() == .slam;
         if (!braced and f.state != .fallen and (heavy or f.state == .chase or f.state == .idle)) {
+            f.timer = if (f.state.downtime()) @max(f.timer, w.stagger) else w.stagger;
             f.state = .stagger;
-            f.timer = w.stagger;
         }
-        if (f.hp == 0) g.defeat(f) else g.split(f, direction, area);
+        if (f.hp == 0) g.defeat(f, area) else if (g.split(f, direction, area)) |child| g.struck.set(child);
         g.fx.burst(fx.fluidKind(t.fluid), f.pos, direction, w.spray, w.spray_power);
         if (t.spores) g.fx.burst(.spore, f.pos, zero, 5, 0.4);
         g.fx.stain(f.pos, direction, w.stain, t.fluid, area);
         g.impact(if (punish) .riposte else landed);
     }
 
-    fn defeat(g: *Game, f: *Foe) void {
+    fn defeat(g: *Game, f: *Foe, area: *arena.Arena) void {
         f.hp = 0;
         g.souls += f.tune().souls;
+        if (f.kind == .pib and g.drop_luck.random().uintLessThan(u8, 4) == 0)
+            g.items.appendAssumeCapacity(v(f.pos.x, area.rise(f.pos.x, f.pos.z), f.pos.z));
         if (f.tune().sac) {
             f.velocity = zero;
+            g.fx.rupture(f.pos);
             // Gas outlives a reused enemy slot.
             for (&g.gas) |*cloud| {
                 if (cloud.remaining != 0) continue;
-                cloud.* = .{ .pos = f.pos, .remaining = GasCloud.lifetime };
+                cloud.* = .{
+                    .pos = v(f.pos.x, area.groundMap().top(f.pos.x, f.pos.z), f.pos.z),
+                    .remaining = GasCloud.lifetime,
+                    .seed = g.fx.prng.random().int(u32),
+                };
                 break;
             } else unreachable;
         } else {
@@ -944,11 +1084,17 @@ pub const Game = struct {
             cloud.remaining -= 1;
             if (cloud.remaining == 0 or cloud.remaining % GasCloud.interval != 0) continue;
             if (cloud.covers(g.pos, area)) g.gassed = GasCloud.exposure;
-            for (&g.foes) |*foe| {
-                if (foe.hp == 0 or !cloud.covers(foe.pos, area)) continue;
+            var newborn = std.StaticBitSet(foe_slots).initEmpty();
+            for (&g.foes, 0..) |*foe, i| {
+                if (foe.hp == 0 or newborn.isSet(i) or !cloud.covers(foe.pos, area)) continue;
                 foe.hp -= 1;
                 foe.flash = hit_flash;
-                if (foe.hp == 0) g.defeat(foe);
+                if (foe.hp == 0) {
+                    g.defeat(foe, area);
+                } else if (g.split(foe, directionOrFacing(dirXZ(cloud.pos, foe.pos), foe.face), area)) |child| {
+                    newborn.set(child);
+                    g.struck.setValue(child, g.struck.isSet(i));
+                }
             }
         }
     }
@@ -982,22 +1128,26 @@ pub const Game = struct {
         }
     }
 
-    fn split(g: *Game, f: *Foe, direction: V, area: *arena.Arena) void {
-        const next = f.tune().splits orelse return;
-        if (@as(u16, f.hp) * 2 >= f.max_hp) return;
+    const split_reel: f32 = 0.4;
+
+    fn split(g: *Game, f: *Foe, direction: V, area: *arena.Arena) ?usize {
+        const next = f.tune().splits orelse return null;
+        if (@as(u16, f.hp) * 2 >= f.max_hp) return null;
         const index = for (&g.foes, 0..) |*other, i| {
             if (other.hp == 0 and other != f and g.target != i) break i;
-        } else return;
+        } else return null;
         const slot = &g.foes[index];
-        g.struck.set(index);
         f.kind = next;
+        const remaining = f.hp;
         f.hp = @max(1, f.hp / 2);
         f.max_hp = f.hp;
-        f.state = .stagger;
-        f.timer = 0.4;
+        f.timer = if (f.state.downtime()) @max(f.timer, split_reel) else split_reel;
+        if (!f.state.disrupted()) f.state = .stagger;
         const across = v(-direction.z, 0, direction.x);
         const spread = 0.32 * f.tune().size;
         var half = f.*;
+        half.hp = @max(1, remaining - f.hp);
+        half.max_hp = half.hp;
         f.pos = travel(f.pos, across, spread, area);
         half.pos = travel(half.pos, across, -spread, area);
         f.velocity = offset(offset(f.velocity, across, 2.6), direction, 1.2);
@@ -1006,9 +1156,9 @@ pub const Game = struct {
         slot.* = half;
         g.fx.burst(fx.fluidKind(f.tune().fluid), f.pos, zero, 14, 1.0);
         g.fx.burst(.spore, f.pos, zero, 8, 0.5);
+        return index;
     }
 
-    // A blow the foe can begin now from `distance`, picked at random when several fit.
     fn chooseBlow(g: *Game, f: *const Foe, distance: f32, area: *arena.Arena) ?u8 {
         var ready: [max_blows]u8 = undefined;
         var count: usize = 0;
@@ -1027,10 +1177,10 @@ pub const Game = struct {
         f.flight_choice = @max(0, f.flight_choice - tick);
         if (distance < 3 and f.flight_choice == 0) {
             const random = g.luck.random();
-            f.flight_lift = if (f.flight_lift == 0 and random.float(f32) < 0.35) 2.2 + 1.5 * random.float(f32) else 0;
+            f.flight_lift = if (f.flight_lift == 0 and random.float(f32) < 0.35) arena.between(random, 2.2, 3.7) else 0;
             f.flight_choice = if (f.flight_lift > 0) 1.8 else 3;
         }
-        const approach = melee.ease(distance, 1.5, 3.5);
+        const approach = arena.ease(distance, 1.5, 3.5);
         const cruise = @max(f.flight_anchor, g.pos.y) + cruise_height;
         const desired = std.math.lerp(g.pos.y, cruise, approach) + f.flight_lift;
         const next = offset(f.pos, f.face, @min(distance, t.speed * tick));
@@ -1087,7 +1237,7 @@ pub const Game = struct {
                     if (f.kind == .golem and f.dripDue(traveled)) {
                         const fist = golem_model.of(f.*, g.time).worldFist();
                         g.fx.drip(fist, -golem_model.fist_radius * 0.65, .mud);
-                        f.drip_distance = 0.78 + g.fx.prng.random().float(f32) * 0.65;
+                        f.drip_distance = arena.between(g.fx.prng.random(), 0.78, 1.43);
                     }
                     if (t.ladders and f.fall == 0) f.climb = area.ladderStart(f.pos, f.face);
                     f.stride += tick * t.cadence;
@@ -1095,21 +1245,18 @@ pub const Game = struct {
             },
             .windup => {
                 const before = f.attackProgress();
-                if (f.kind == .golem and golemFlight(@enumFromInt(f.blow), before) == 0) {
-                    const target = directionOrFacing(dirXZ(f.pos, g.pos), f.face);
-                    const turn = std.math.clamp(arena.angleXZ(f.face, target), -2.8 * tick, 2.8 * tick);
-                    const turned = melee.Rotation.of(-turn).yaw(f.face);
-                    f.face = v(turned.x, 0, turned.z);
+                const golem = f.golemBlow();
+                if (golem) |blow| {
+                    if (golemFlight(blow, before) == 0) f.face = turnToward(f.face, directionOrFacing(dirXZ(f.pos, g.pos), f.face), 2.8 * tick);
                 }
                 f.timer -= tick;
-                if (f.kind == .golem) {
-                    const blow: GolemBlow = @enumFromInt(f.blow);
+                if (golem) |blow| {
                     const step = golemFlight(blow, f.attackProgress()) - golemFlight(blow, before);
-                    if (step > 0) f.pos = travel(f.pos, f.face, step * golemLeapDistance(blow), area);
+                    if (step > 0) f.pos = travel(f.pos, f.face, step * golem_moves.get(blow).leap, area);
                 }
                 if (f.timer <= 0) {
                     if (t.sac) {
-                        g.defeat(f);
+                        g.defeat(f, area);
                         return;
                     }
                     const b = f.attack();
@@ -1123,7 +1270,7 @@ pub const Game = struct {
                     };
                     if (b.zone == .pillar) g.quake(f.pos);
                     if (hit and g.vulnerable()) g.receive(f, b.damage, b.reach, area);
-                    if (f.state == .recover and f.kind == .golem and f.blow == @intFromEnum(GolemBlow.sweep) and
+                    if (f.state == .recover and f.golemBlow() == .sweep and
                         !f.return_sweep and distance <= b.reach and g.luck.random().boolean())
                     {
                         f.windUp(f.blow);
@@ -1184,7 +1331,7 @@ pub const Game = struct {
         const away = dirXZ(f.pos, g.pos);
         const facing = inArc(g.pos, g.face, f.pos, @max(guard_reach, reach), 0.05);
         const front = g.guard and facing;
-        const crushing = f.kind == .golem and f.blow == @intFromEnum(GolemBlow.slam);
+        const crushing = f.golemBlow() == .slam;
         if (facing and !crushing and g.parryActive()) {
             g.parry_spent = true;
             g.stamina = @min(max_stamina, g.stamina + 12);
@@ -1222,7 +1369,6 @@ pub const Game = struct {
         }
     }
 
-    // A slam's tremor, felt less the further the hero stands from it.
     fn quake(g: *Game, at: V) void {
         const near = std.math.clamp(1 - distXZ(at, g.pos) / quake_reach, 0, 1);
         g.shake = @max(g.shake, 0.26 * near);
@@ -1349,6 +1495,124 @@ test "a light hit leaves the riposte window open until its original deadline" {
     try std.testing.expectEqual(Feedback.heavy_hit, g.feedback);
 }
 
+test "a chest opens once from its front, grants its item and shows it once the lid is up" {
+    var w = @import("world.zig").World{};
+    defer w.deinit();
+    w.start = .{ .x = 6, .z = 6 };
+    _ = try w.add(.{ .kind = .chest, .x = 0, .z = 0, .item = .flask });
+    _ = try w.add(.{ .kind = .chest, .x = 4, .z = 0, .yaw = 90 });
+    const area = try arena.Arena.create();
+    defer area.destroy();
+    try area.load(&w);
+    var g = Game.fresh(area);
+    const stand = chest_model.half_depth + arena.actor_radius + 0.1;
+    g.pos = v(0, 0, -stand);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expect(g.chests.get(0).opened == null and g.acquired == null);
+    g.pos = v(0, 0, stand);
+    const flasks = g.flasks;
+    g.update(.{ .interact = true }, area);
+    try std.testing.expect(g.chests.get(0).opened != null and g.chests.get(1).opened == null);
+    try std.testing.expectEqual(flasks + 1, g.flasks);
+    try std.testing.expect(g.notice() == null);
+    advance(&g, ticksOf(chest_model.open_time) + 1, .{}, area);
+    try std.testing.expectEqual(@as(f32, 1), g.chests.get(0).lid(g.time));
+    try std.testing.expectEqual(Item.flask, g.notice().?.item);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expectEqual(flasks + 1, g.flasks);
+    advance(&g, ticksOf(notice_time), .{}, area);
+    try std.testing.expect(g.notice() == null);
+    g.pos = v(4 + stand, 0, 0);
+    const souls = g.souls;
+    g.update(.{ .interact = true }, area);
+    try std.testing.expectEqual(souls + cracked_soul_value, g.souls);
+    const stopped = area.move(v(0, 0, 2), v(0, 0, 0));
+    try std.testing.expectApproxEqAbs(chest_model.half_depth + arena.actor_radius, stopped.z, 0.01);
+    try std.testing.expect(!area.clearStrike(v(0, 0.3, 1), v(0, 0.3, -1)));
+    try std.testing.expectEqual(@as(f32, 1), area.sight().sightCoverage(v(0, 0, 2), v(0, 0, -3)));
+    try std.testing.expectEqual(@as(usize, 0), area.opaqueBlocks().len);
+}
+
+test "a pickup beside an opening chest pays immediately and both notices appear in order" {
+    var w = @import("world.zig").World{};
+    defer w.deinit();
+    w.start = .{ .x = 0, .z = 1 };
+    _ = try w.add(.{ .kind = .chest, .x = 0, .z = 0, .item = .flask });
+    _ = try w.add(.{ .kind = .cracked_soul, .x = 0, .z = 1.5 });
+    const area = try arena.Arena.create();
+    defer area.destroy();
+    try area.load(&w);
+    var g = Game.fresh(area);
+    g.update(.{ .interact = true }, area);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expectEqual(flask_count + 1, g.flasks);
+    try std.testing.expectEqual(cracked_soul_value, g.souls);
+    try std.testing.expect(g.notice() == null);
+    advance(&g, ticksOf(chest_model.open_time), .{}, area);
+    try std.testing.expectEqual(Item.flask, g.notice().?.item);
+    advance(&g, ticksOf(notice_time) + 1, .{}, area);
+    try std.testing.expectEqual(Item.cracked_soul, g.notice().?.item);
+    advance(&g, ticksOf(notice_time) + 1, .{}, area);
+    try std.testing.expect(g.notice() == null);
+}
+
+test "a wall between the hero and a chest blocks its prompt and interaction" {
+    var w = @import("world.zig").World{};
+    defer w.deinit();
+    w.start = .{ .x = 0, .z = 1.14 };
+    _ = try w.add(.{ .kind = .chest, .x = 0, .z = 0 });
+    const wall = try w.add(.{ .kind = .wall, .x = 0, .z = 0.55, .shape = .{ .w = 1, .d = 0.2, .top = 2 } });
+    const area = try arena.Arena.create();
+    defer area.destroy();
+    try area.load(&w);
+    var g = Game.fresh(area);
+    try std.testing.expect(g.reachable(area) == null);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expect(g.chests.get(0).opened == null);
+    w.get(wall).?.x = 4;
+    try area.load(&w);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expect(g.chests.get(0).opened != null);
+}
+
+test "Pib drops follow the quarter chance and other foes leave no item" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var g = Game.fresh(area);
+    g.drop_luck = std.Random.DefaultPrng.init(37);
+    var rolls = g.drop_luck;
+    var expected: usize = 0;
+    for (0..32) |_| {
+        var pib = Foe.spawn(.pib, zero);
+        g.defeat(&pib, area);
+        if (rolls.random().uintLessThan(u8, 4) == 0) expected += 1;
+    }
+    try std.testing.expect(expected > 0 and expected < 32);
+    var slime = Foe.spawn(.slime, zero);
+    g.defeat(&slime, area);
+    try std.testing.expectEqual(expected, g.items.len);
+}
+
+test "a placed Cracked Soul waits for a nearby interact press and pays once" {
+    const world = @import("world.zig");
+    var map = world.World{};
+    defer map.deinit();
+    _ = try map.add(.{ .kind = .cracked_soul, .x = 3, .z = 0 });
+    const area = try arena.Arena.create();
+    defer area.destroy();
+    try area.load(&map);
+    var g = Game.fresh(area);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expectEqual(@as(usize, 1), g.items.len);
+    g.pos = v(3, 0, 0);
+    g.update(.{}, area);
+    try std.testing.expectEqual(@as(u16, 0), g.souls);
+    g.update(.{ .interact = true }, area);
+    g.update(.{ .interact = true }, area);
+    try std.testing.expectEqual(@as(usize, 0), g.items.len);
+    try std.testing.expectEqual(@as(u16, cracked_soul_value), g.souls);
+}
+
 test "a lethal blow awards the foe's souls and play carries on" {
     const area = try arena.testArena();
     defer area.destroy();
@@ -1398,6 +1662,23 @@ test "early roll avoids contact but roll recovery can be punished" {
     g.foes[0].timer = tick;
     g.update(.{}, area);
     try std.testing.expect(g.hp == max_hp - tuning(.pib).blows[0].damage);
+}
+
+test "a heavy on a recovering foe never shortens its recovery" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var g = duel(area);
+    sturdy(&g.foes[0]);
+    g.foes[0].state = .recover;
+    g.foes[0].timer = 2;
+    g.update(.{ .heavy = true }, area);
+    for (0..60) |_| {
+        g.update(.{}, area);
+        if (g.foes[0].hp < sturdy_hp) break;
+    }
+    try std.testing.expect(g.foes[0].hp < sturdy_hp);
+    try std.testing.expectEqual(FoeState.stagger, g.foes[0].state);
+    try std.testing.expect(g.foes[0].timer > heavy_strike.stagger);
 }
 
 test "a heavy interrupts a tell, a light attack hits once, hits respect facing" {
@@ -1553,6 +1834,19 @@ test "gateposts stop player and enemy strikes while a clear stroke beside a post
         g.update(.{}, area);
         try std.testing.expectEqual(clear, g.hp < max_hp);
     }
+}
+
+test "bloat gas rolls past three meters and still covers its rim after seven seconds" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var cloud = GasCloud{ .remaining = GasCloud.lifetime };
+    const edge = v(3.7, 0, 0);
+    try std.testing.expect(!cloud.covers(edge, area));
+    cloud.remaining -= comptime ticksOf(1);
+    try std.testing.expect(cloud.radius() > 2 and cloud.radius() < 3);
+    cloud.remaining -= comptime ticksOf(6);
+    try std.testing.expect(cloud.covers(edge, area));
+    try std.testing.expect(!cloud.covers(v(3.8, 0, 0), area));
 }
 
 test "bodies and gas on different steps do not reach each other" {
@@ -1801,6 +2095,37 @@ test "a blow that leaves a slime under half its hp splits it into two halves" {
     try std.testing.expectEqual(@as(u16, 0), g.souls);
 }
 
+test "a split preserves odd remaining health across its two living children" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    for ([_]u8{ 10, 4 }) |before| {
+        var g = loneSlime(.slime, area);
+        g.foes[0].hp = before;
+        g.strike(&g.foes[0], .heavy, area);
+        try std.testing.expectEqual(@as(usize, 2), living(&g));
+        const expected = @max(2, before - heavy_strike.damage);
+        try std.testing.expectEqual(expected, g.foes[0].hp + g.foes[1].hp);
+        for (g.foes[0..2]) |child| try std.testing.expectEqual(child.hp, child.max_hp);
+    }
+}
+
+test "a split keeps a parried slime's riposte window and never shortens its downtime" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    for ([_]FoeState{ .parried, .recover, .chase }) |before| {
+        var g = loneSlime(.slime, area);
+        g.foes[0].hp = 9;
+        g.foes[0].state = before;
+        g.foes[0].timer = 1.5;
+        g.strike(&g.foes[0], .swing, area);
+        try std.testing.expectEqual(@as(usize, 2), living(&g));
+        for (g.foes) |f| if (f.hp > 0) {
+            try std.testing.expectEqual(if (before == .parried) FoeState.parried else FoeState.stagger, f.state);
+            try std.testing.expectEqual(if (before == .chase) Game.split_reel else 1.5, f.timer);
+        };
+    }
+}
+
 test "a split half cannot be struck again by the swing that split it" {
     const area = try arena.testArena();
     defer area.destroy();
@@ -1812,6 +2137,26 @@ test "a split half cannot be struck again by the swing that split it" {
     advance(&g, 45, .{}, area);
     try std.testing.expectEqual(@as(usize, 2), living(&g));
     for (g.foes) |f| if (f.hp > 0) try std.testing.expectEqual(@as(u8, 3), f.hp);
+}
+
+test "a gas pulse splits a wounded slime once and both halves inherit its sword hit state" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    for ([_]bool{ false, true }) |struck| {
+        var g = loneSlime(.slime, area);
+        g.foes[0].hp = 8;
+        g.struck.setValue(0, struck);
+        g.struck.setValue(1, !struck);
+        g.gas[0] = .{ .pos = g.foes[0].pos, .remaining = GasCloud.interval + 1 };
+        g.advanceGas(area);
+        try std.testing.expectEqual(@as(usize, 2), living(&g));
+        try std.testing.expectEqual(@as(u8, 7), g.foes[0].hp + g.foes[1].hp);
+        for (g.foes[0..2], 0..) |child, i| {
+            try std.testing.expectEqual(.slime_half, child.kind);
+            try std.testing.expectEqual(child.max_hp, child.hp);
+            try std.testing.expectEqual(struck, g.struck.isSet(i));
+        }
+    }
 }
 
 test "gas poisons at its own rate while a weaker slime poison is running" {
@@ -1902,10 +2247,6 @@ test "a slime hit can poison the hero, who then loses health over time" {
     try std.testing.expect(poisoned);
 }
 
-fn ticksOf(seconds: f32) usize {
-    return @intFromFloat(@ceil(seconds / tick));
-}
-
 fn loneGolem(distance: f32, area: *arena.Arena) Game {
     var g = Game.with(.{ .pos = zero, .face = v(0, 0, -1) }, area);
     g.clearFoes();
@@ -1944,7 +2285,7 @@ test "the golem lands forward by the end of each attack" {
     defer area.destroy();
     for (std.enums.values(GolemBlow)) |blow| {
         const g = golemSwings(blow, v(5, 0, 0), .{}, area);
-        try std.testing.expectApproxEqAbs(-4 + golemLeapDistance(blow), g.foes[0].pos.z, 0.001);
+        try std.testing.expectApproxEqAbs(-4 + golem_moves.get(blow).leap, g.foes[0].pos.z, 0.001);
     }
 }
 
@@ -2005,7 +2346,7 @@ test "the slam crushes down its lane, a step aside escapes it, and it recharges 
     try std.testing.expectEqual(FoeState.recover, g.foes[0].state);
     const aside = golemSwings(.slam, v(-1.2, 0, 0), .{}, area);
     try std.testing.expectEqual(@as(u8, max_hp), aside.hp);
-    const beyond = golemSwings(.slam, v(0, 0, slam.reach + golemLeapDistance(.slam) - 4 + 0.2), .{}, area);
+    const beyond = golemSwings(.slam, v(0, 0, slam.reach + golem_moves.get(.slam).leap - 4 + 0.2), .{}, area);
     try std.testing.expectEqual(@as(u8, max_hp), beyond.hp);
     g.hp = max_hp;
     advance(&g, ticksOf(slam.recover) + 1, .{}, area);
@@ -2113,6 +2454,27 @@ test "a sword hit bursts a bloat at impact and its last cloud can kill the hero"
     try std.testing.expectEqual(.playing, g.state);
     advance(&g, 240, .{ .guard = true }, area);
     try std.testing.expectEqual(.dead, g.state);
+}
+
+test "a bloat popped above the hero's level drops its gas onto the ground below" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var g = Game.with(.{ .pos = zero }, area);
+    g.clearFoes();
+    const at = v(0, level_reach + 0.3, -1.25);
+    g.foes[0] = .spawn(.bloat, at);
+    g.foes[0].pos = at;
+    g.foes[0].state = .stagger;
+    g.foes[0].timer = 1;
+    for (0..60) |_| {
+        if (g.gas[0].remaining != 0) break;
+        g.update(.{ .heavy = true, .aim = v(0, 0, -1) }, area);
+    }
+    try std.testing.expect(g.gas[0].remaining != 0);
+    try std.testing.expectEqual(area.groundMap().top(at.x, at.z), g.gas[0].pos.y);
+    var spread = g.gas[0];
+    spread.remaining -= comptime ticksOf(1);
+    try std.testing.expect(spread.covers(g.pos, area));
 }
 
 test "a proximity burst poisons nearby foes, chains another sac, and dissipates" {
@@ -2390,6 +2752,23 @@ test "the hero is walled by the cliff, climbs its ladder, drops off its lip and 
     try std.testing.expectApproxEqAbs(-4 + arena.actor_radius, g.pos.z, 0.001);
 }
 
+test "light stick movement mounts a ladder only in the direction of travel" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    try onTerrainMap(area);
+    const ladder = area.groundMap().ladders.get(0);
+    const heading = v(ladder.dx, 0, ladder.dz);
+    var g = Game.fresh(area);
+    g.clearFoes();
+    g.pos = ladder.endpoint(.foot);
+    g.face = heading;
+    g.update(.{ .move = heading.scale(-0.04) }, area);
+    try std.testing.expect(g.climb == null);
+    g.face = heading.scale(-1);
+    g.update(.{ .move = heading.scale(0.04) }, area);
+    try std.testing.expect(g.climb != null and g.climb.?.up);
+}
+
 test "humanoid ladder poses alternate with height and blend out at either end" {
     const area = try arena.testArena();
     defer area.destroy();
@@ -2400,11 +2779,18 @@ test "humanoid ladder poses alternate with height and blend out at either end" {
     climb.t = 0.30 / (l.high - l.low);
     const first = arena.Climb.pose(climb, area);
     try std.testing.expectEqual(@as(f32, 1), first.weight);
-    try std.testing.expectApproxEqAbs(@as(f32, 1), first.beat, 0.0001);
+    const spacing = arena.terrain.Ladder.rung_spacing;
     climb.up = false;
     try std.testing.expectEqual(first, arena.Climb.pose(climb, area));
-    climb.t = 0.90 / (l.high - l.low);
-    try std.testing.expectApproxEqAbs(-first.beat, arena.Climb.pose(climb, area).beat, 0.0001);
+    for ([_]f32{ 1, -1 }, 0..) |side, i| {
+        const start = spacing * @as(f32, @floatFromInt(i + 1));
+        const rung = arena.floor_y + l.low + arena.terrain.Ladder.first_rung + arena.terrain.Ladder.rung_thickness / 2 + start;
+        for (0..11) |sample| {
+            climb.t = (start - spacing / 4 + spacing * @as(f32, @floatFromInt(sample)) / 10) / (l.high - l.low);
+            const pose = arena.Climb.pose(climb, area);
+            try std.testing.expectApproxEqAbs(rung, l.low + pose.travel + pose.rungOffset(side), 0.0001);
+        }
+    }
     climb.t = 1;
     try std.testing.expectEqual(@as(f32, 0), arena.Climb.pose(climb, area).weight);
 }

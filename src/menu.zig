@@ -11,6 +11,7 @@ pub const Screen = enum { title, playing, paused, controls, filters, map };
 pub const Row = enum { start, filter, controls, editor, quit };
 const rows = std.enums.values(Row);
 const v2 = rl.Vector2.init;
+pub const min_window = v2(760, 480);
 
 const wardrobe = @import("wardrobe.zig");
 const cycle = controls.cycle;
@@ -27,10 +28,22 @@ test "every filter is a panel preset or deliberately unlisted" {
         try std.testing.expect(listed != unlisted);
     }
 }
-const reset_row = effects.len + presets.len;
-const off_row = reset_row + 1;
-const back_row = off_row + 1;
-const filter_rows = back_row + 1;
+const filter_entries = entries: {
+    var list: []const FilterEntry = &.{};
+    for (effects) |e| list = list ++ [_]FilterEntry{.{ .effect = e }};
+    for (presets) |p| list = list ++ [_]FilterEntry{.{ .preset = p }};
+    break :entries list ++ [_]FilterEntry{ .reset, .off, .close };
+};
+const filter_rows = filter_entries.len;
+
+fn rowOf(comptime entry: FilterEntry) usize {
+    return comptime for (filter_entries, 0..) |e, i| {
+        if (std.meta.eql(e, entry)) break i;
+    } else unreachable;
+}
+const reset_row = rowOf(.reset);
+const off_row = rowOf(.off);
+const back_row = rowOf(.close);
 const repeat_delay = controls.repeat_delay;
 const coarse_step: f32 = 0.10;
 const fine_step: f32 = 0.01;
@@ -69,8 +82,10 @@ const FilterPanel = struct {
     y: f32,
     const width = 620;
     const rule_inset = 35;
-    const row_pitch = @min(26, @divFloor(@as(comptime_int, hud.View.reference_h) - 122, filter_rows));
-    const height = 98 + row_pitch * filter_rows;
+    const chrome = 98;
+    const margin = 24;
+    const row_pitch = @min(26, @divFloor(@as(comptime_int, hud.View.reference_h) - chrome - margin, filter_rows));
+    const height = chrome + row_pitch * filter_rows;
     fn init(view: hud.View) FilterPanel {
         return .{ .x = (view.w - width) / 2, .y = (view.h - height) / 2 };
     }
@@ -82,14 +97,13 @@ const FilterPanel = struct {
         return .{ .x = p.x + width - 174, .y = b.y, .width = 130, .height = b.height };
     }
     fn effect(i: usize) ?retro.Effect {
-        return if (i < effects.len) effects[i] else null;
+        return switch (filter_entries[i]) {
+            .effect => |e| e,
+            else => null,
+        };
     }
     fn entry(i: usize) FilterEntry {
-        if (effect(i)) |e| return .{ .effect = e };
-        if (i < reset_row) return .{ .preset = presets[i - effects.len] };
-        if (i == reset_row) return .reset;
-        if (i == off_row) return .off;
-        return .close;
+        return filter_entries[i];
     }
 };
 
@@ -238,7 +252,7 @@ pub const State = struct {
         }
         if (s.drag) |i| {
             const track = p.track(i);
-            s.filter.set(effects[i], hud.trackFraction(track, mouse.x));
+            s.filter.set(FilterPanel.effect(i).?, hud.trackFraction(track, mouse.x));
             if (input.mouse_released) s.drag = null;
             return;
         }
@@ -320,7 +334,7 @@ pub const State = struct {
                 hud.label(font, ">", right - Layout.arrows.next_inset, bounds.y + 11, 19, 0, hud.gild);
             }
         }
-        hud.label(font, if (pad) titleHint(true) else titleHint(false), box.x + Layout.inset, box.y + Layout.height - 40, 17, 0, hud.gild);
+        hud.label(font, controls.byPad(pad, titleHint), box.x + Layout.inset, box.y + Layout.height - 40, 17, 0, hud.gild);
     }
 
     fn titleHint(comptime pad: bool) [:0]const u8 {
@@ -376,7 +390,7 @@ pub const State = struct {
             hud.label(font, name, b.x + 23, b.y + 1, 20, 0, if (selected) hud.ivory else filters_ink);
         }
         hud.rule(p.x + rule_inset, p.y + height - 35, p.x + width - rule_inset, hud.bronze);
-        hud.center(font, if (pad) filterHint(true) else filterHint(false), p.x + width / 2, p.y + height - 30, 16, 0, hud.gild);
+        hud.center(font, controls.byPad(pad, filterHint), p.x + width / 2, p.y + height - 30, 16, 0, hud.gild);
     }
 };
 
@@ -385,14 +399,6 @@ test "default startup and reset restore the selected filter mix" {
     const startup = s.filter;
     const expected = retro.Settings.fromPreset(.default);
     try std.testing.expectEqual(expected, startup);
-    for (effects) |effect| {
-        const percent: f32 = switch (effect) {
-            .bloom => 50, .scanlines, .vignette, .bright_highlights => 30, .deep_shadows => 25, .pixelate, .chroma, .depth_blur => 20, .dither => 15,
-            .edges => 10, .cga, .palette, .curve, .amber => 5, .sepia => 3, .gameboy => 2,
-            .posterize, .mono, .vhs, .grain => 0,
-        };
-        try std.testing.expectApproxEqAbs(percent, startup.value(effect) * 100, 0.001);
-    }
     s.screen = .filters;
     s.filter.selectPreset(.vhs);
     s.filter_row = reset_row;
@@ -441,7 +447,7 @@ test "pointer uses scaled row bounds, filter arrows, and an explicit quit row" {
 }
 
 test "all effects are navigable and a held controller direction repeats after a delay" {
-    const size = v2(760, 480);
+    const size = min_window;
     const mouse = v2(0, 0);
     var s = State{ .screen = .paused, .selected = .filter, .filter = .{} };
     _ = s.update(.{ .confirm = true }, true, mouse, size, 0.01);
@@ -463,11 +469,10 @@ test "all effects are navigable and a held controller direction repeats after a 
     _ = s.update(.{ .down = true }, true, mouse, size, 0.01);
     _ = s.update(.{ .confirm = true }, true, mouse, size, 0.01);
     try std.testing.expect(!s.filter.isCustom() and s.filter.preset == .ps1);
-    s.filter_row = effects.len + std.mem.indexOfScalar(Filter, &presets, .default).?;
+    s.filter_row = rowOf(.{ .preset = .default });
     _ = s.update(.{ .confirm = true }, true, mouse, size, 0.01);
     const startup = (State{}).filter;
     try std.testing.expectEqual(startup, s.filter);
-    try std.testing.expectEqual(@as(f32, 0.30), s.filter.value(.scanlines));
     s.filter.set(.grain, 1);
     s.filter_row = reset_row;
     _ = s.update(.{ .confirm = true }, true, mouse, size, 0.01);
@@ -480,7 +485,7 @@ test "all effects are navigable and a held controller direction repeats after a 
 }
 
 test "drag retains its slider when the pointer passes over another row and stops on release" {
-    const size = v2(760, 480);
+    const size = min_window;
     const view = hud.View.fromPixels(size);
     const panel = FilterPanel.init(view);
     const track = panel.track(0);

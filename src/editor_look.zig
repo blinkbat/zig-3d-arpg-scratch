@@ -32,7 +32,6 @@ const row_fill = ui.row_fill;
 const button = ui.button;
 const hoverOutline = ui.hoverOutline;
 const text = ui.text;
-// The Look tab sits below the Object/Look tabs and the part strip.
 const top: f32 = 72;
 
 pub const Panel = enum {
@@ -63,7 +62,7 @@ fn variationHeading(model: Model) ?[:0]const u8 {
         .ruins => "Across ruins",
         .brazier => "Across braziers",
         .tree => "Across trees",
-        .hero, .pib, .slime, .bloat, .golem, .bird, .floor => null,
+        .hero, .pib, .slime, .bloat, .golem, .bird, .floor, .cracked_soul, .chest => null,
     };
 }
 
@@ -112,6 +111,13 @@ fn tabCount(model: Model, isolated: bool) usize {
     return model.parts().len + @intFromBool(isolated and model.generator() != null);
 }
 
+const caption_y = top + 22;
+
+fn heading(font: rl.Font, x: f32, caption: [:0]const u8, title: [:0]const u8) void {
+    text(font, caption, x, caption_y, Size.caption, moss_ink);
+    text(font, title, x, caption_y + 16, Size.heading, pen);
+}
+
 pub fn partButton(view: hud.View, model: Model, isolated: bool, index: usize) rl.Rectangle {
     return ui.cell(rl.Rectangle.init(inspectorX(view), 56, inspector_w - ui.tab_gap, 28), ui.tab_gap, tabCount(model, isolated), index);
 }
@@ -120,7 +126,6 @@ pub fn generatorTab(view: hud.View, model: Model) rl.Rectangle {
     return partButton(view, model, true, model.parts().len);
 }
 
-// Opens the model's defaults in the viewer from the map, and returns from it.
 pub fn defaultsButton(view: hud.View) rl.Rectangle {
     return rl.Rectangle.init(inspectorX(view), view.h - 92, inspector_w, 44);
 }
@@ -202,6 +207,11 @@ pub const Look = struct {
         l.vertical = .{};
     }
 
+    pub fn setIsolated(l: *Look, isolated: bool) void {
+        l.cancelInteraction();
+        l.isolated = isolated;
+    }
+
     pub fn selectSlot(l: *Look, slot: Part) void {
         l.cancelInteraction();
         l.slot = slot;
@@ -214,7 +224,11 @@ pub const Look = struct {
     pub fn selectModel(l: *Look, model: Model) void {
         if (model == l.model) return;
         l.model = model;
-        l.selectSlot(defaultSlot(model));
+        if (model.parts().len != 0) l.selectSlot(defaultSlot(model)) else {
+            l.cancelInteraction();
+            l.generating = false;
+            l.tuning = false;
+        }
         l.orbit = .{ .pitch = hero_view.framing(model).pitch };
     }
 
@@ -239,14 +253,26 @@ pub const Look = struct {
         return l.isolated and (l.model == .hero or (l.generating and l.model == .tree));
     }
 
+    fn toggleTuning(l: *Look, input: MenuInput) void {
+        if (!input.tune) return;
+        l.tuning = !l.tuning;
+        l.cancelInteraction();
+    }
+
+    fn clickedPart(l: *const Look, click: bool, mouse: rl.Vector2, view: hud.View, isolated: bool) ?Part {
+        if (!click) return null;
+        for (l.model.parts(), 0..) |slot, index| {
+            if (rl.checkCollisionPointRec(mouse, partButton(view, l.model, isolated, index))) return slot;
+        }
+        return null;
+    }
+
     pub fn update(l: *Look, draft: *Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32) void {
         const click = input.mouse_pressed;
-        if (input.tune) {
-            l.tuning = !l.tuning;
-            l.cancelInteraction();
-        }
+        l.toggleTuning(input);
         if (input.model) return l.selectModel(controls.cycle(Model, l.model, true));
         const slots = l.model.parts();
+        if (slots.len == 0) return;
         if (l.model.generator() != null and click and rl.checkCollisionPointRec(mouse, generatorTab(view, l.model))) return l.selectGenerator();
         if (input.part) {
             if (l.generating) l.selectSlot(slots[0]) else if (l.model.generator() != null and l.slot == slots[slots.len - 1])
@@ -255,9 +281,7 @@ pub const Look = struct {
                 l.selectSlot(controls.stepIn(Part, slots, l.slot, true));
             return;
         }
-        for (slots, 0..) |slot, index| {
-            if (click and rl.checkCollisionPointRec(mouse, partButton(view, l.model, true, index))) return l.selectSlot(slot);
-        }
+        if (l.clickedPart(click, mouse, view, true)) |slot| return l.selectSlot(slot);
         if (l.offersPreviewAction() and (input.confirm or (click and rl.checkCollisionPointRec(mouse, previewAction(view))))) {
             if (l.model == .hero) {
                 l.clip = controls.cycle(Clip, l.clip, true);
@@ -366,22 +390,19 @@ pub const Look = struct {
         return if (editor.Editor.tailoredAs(p.kind, l.model)) p else null;
     }
 
-    fn wearers(e: *const editor.Editor, model: Model) usize {
-        var n: usize = 0;
-        for (e.selection.items) |id| if (e.map.at(id)) |p| {
-            if (editor.Editor.tailoredAs(p.kind, model)) n += 1;
-        };
-        return n;
+    const Selection = struct { wearers: usize = 0, owns_slot: bool = false };
+
+    fn selection(l: *const Look, e: *const editor.Editor) Selection {
+        var result = Selection{};
+        for (e.selection.items) |id| {
+            const p = e.map.at(id) orelse continue;
+            if (!editor.Editor.tailoredAs(p.kind, l.model)) continue;
+            result.wearers += 1;
+            result.owns_slot = result.owns_slot or !p.tailoring.of(l.slot).empty();
+        }
+        return result;
     }
 
-    fn ownsSlot(l: *const Look, e: *const editor.Editor) bool {
-        for (e.selection.items) |id| if (e.map.at(id)) |p| {
-            if (editor.Editor.tailoredAs(p.kind, l.model) and !p.tailoring.of(l.slot).empty()) return true;
-        };
-        return false;
-    }
-
-    // The map's Look tab: edits the own look of the selected objects of the lead's model, over the model's defaults.
     pub fn updateObject(l: *Look, e: *editor.Editor, defaults: Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32, area: *arena.Arena) !void {
         try l.editObject(e, defaults, input, mouse, view, dt, area);
         const stepping = l.tuning and (input.left_held or input.right_held);
@@ -397,17 +418,11 @@ pub const Look = struct {
     fn editObject(l: *Look, e: *editor.Editor, defaults: Looks, input: MenuInput, mouse: rl.Vector2, view: hud.View, dt: f32, area: *arena.Arena) !void {
         const p = l.wearer(e) orelse return;
         if (l.generating) l.selectSlot(defaultSlot(l.model));
-        if (input.tune) {
-            l.tuning = !l.tuning;
-            l.cancelInteraction();
-        }
+        l.toggleTuning(input);
         const click = input.mouse_pressed;
-        const slots = l.model.parts();
-        if (input.part) return l.selectSlot(controls.stepIn(Part, slots, l.slot, true));
-        for (slots, 0..) |slot, index| {
-            if (click and rl.checkCollisionPointRec(mouse, partButton(view, l.model, false, index))) return l.selectSlot(slot);
-        }
-        if (click and l.ownsSlot(e) and rl.checkCollisionPointRec(mouse, clearButton(view))) {
+        if (input.part) return l.selectSlot(controls.stepIn(Part, l.model.parts(), l.slot, true));
+        if (l.clickedPart(click, mouse, view, false)) |slot| return l.selectSlot(slot);
+        if (click and rl.checkCollisionPointRec(mouse, clearButton(view)) and l.selection(e).owns_slot) {
             l.cancelInteraction();
             return e.untailor(l.slot);
         }
@@ -416,7 +431,7 @@ pub const Look = struct {
         l.editMaterial(&worn, input, mouse, view, dt);
         const after = wardrobe.materialOf(worn, l.slot);
         if (std.meta.eql(before, after)) return;
-        const own = if (l.tailor_gesture) |serial| e.gesture != null and e.gesture_serial == serial else false;
+        const own = if (l.tailor_gesture) |serial| e.continuesGesture(serial) else false;
         if (!own) try e.beginGesture();
         if (try e.tailor(l.slot, before, after, area)) {
             l.tailor_gesture = e.gesture_serial;
@@ -448,50 +463,55 @@ pub const Look = struct {
         text(font, hint, ix, view.h - 32, Size.caption, moss_ink);
     }
 
-    // The map's Look tab: the selection's own look, or why there is none, and the way to the defaults.
+    fn drawBackFooter(font: rl.Font, view: hud.View) void {
+        drawFooter(font, view, "Back to the map", comptime editor.keys.isolate.keyName() ++ " or Esc also returns");
+    }
+
     pub fn drawObject(l: *const Look, e: *const editor.Editor, defaults: Looks, font: rl.Font, view: hud.View) void {
         const ix = inspectorX(view);
+        if (l.model.parts().len == 0) return heading(font, ix, "Item", l.model.name());
         var label_buf: [64]u8 = undefined;
         drawFooter(font, view, std.fmt.bufPrintZ(&label_buf, "Edit {s} defaults", .{l.model.name()}) catch unreachable, comptime editor.keys.isolate.keyName() ++ " also opens the defaults");
         const p = l.wearer(e) orelse {
-            text(font, "Own look", ix, 94, Size.caption, moss_ink);
-            text(font, l.model.name(), ix, 110, Size.heading, pen);
+            heading(font, ix, "Own look", l.model.name());
             const hint: [2][:0]const u8 = if (l.model.tailored())
                 .{ "Select one to give it its own look;", "the rest wear the defaults." }
             else
                 .{ "This model has a single look;", "edit it with the defaults below." };
-            text(font, hint[0], ix, 160, Size.small, moss_ink);
-            text(font, hint[1], ix, 182, Size.small, moss_ink);
+            ui.lines(font, hint, ix, 160, Size.small, moss_ink);
             return;
         };
         const worn = p.tailoring.over(defaults, l.model);
         l.drawParts(worn, font, view, false);
         var caption_buf: [64]u8 = undefined;
-        const count = wearers(e, l.model);
-        const caption = if (count > 1)
-            std.fmt.bufPrintZ(&caption_buf, "Own look of {d} objects", .{count}) catch unreachable
+        const selected = l.selection(e);
+        const caption = if (selected.wearers > 1)
+            std.fmt.bufPrintZ(&caption_buf, "Own look of {d} objects", .{selected.wearers}) catch unreachable
         else
             std.fmt.bufPrintZ(&caption_buf, "Own look of this {s}", .{editor.kindLabel(p.kind)}) catch unreachable;
         var title_buf: [48]u8 = undefined;
-        text(font, caption, ix, 94, Size.caption, moss_ink);
-        text(font, std.fmt.bufPrintZ(&title_buf, "{s} material", .{l.slot.name()}) catch unreachable, ix, 110, Size.heading, pen);
+        heading(font, ix, caption, std.fmt.bufPrintZ(&title_buf, "{s} material", .{l.slot.name()}) catch unreachable);
         l.drawMaterial(worn, font, view, p.tailoring.of(l.slot));
-        if (l.ownsSlot(e)) {
+        if (selected.owns_slot) {
             var clear_buf: [48]u8 = undefined;
             button(font, clearButton(view), std.fmt.bufPrintZ(&clear_buf, "Use the default {s}", .{l.slot.name()}) catch unreachable, ui.soft_fill, pen, Size.small);
         }
     }
 
     pub fn draw(l: *const Look, draft: Looks, font: rl.Font, view: hud.View, pad: bool) void {
+        if (l.model.parts().len == 0) {
+            heading(font, inspectorX(view), "Item", l.model.name());
+            drawBackFooter(font, view);
+            return;
+        }
         l.drawParts(draft, font, view, true);
         const ix = inspectorX(view);
         var title_buf: [48]u8 = undefined;
         const title = if (l.generating) "Generator" else std.fmt.bufPrintZ(&title_buf, "{s} material", .{l.slot.name()}) catch unreachable;
         var caption_buf: [48]u8 = undefined;
-        text(font, std.fmt.bufPrintZ(&caption_buf, "{s} defaults", .{l.model.name()}) catch unreachable, ix, 94, Size.caption, moss_ink);
-        text(font, title, ix, 110, Size.heading, pen);
+        heading(font, ix, std.fmt.bufPrintZ(&caption_buf, "{s} defaults", .{l.model.name()}) catch unreachable, title);
         if (l.generating) l.drawGenerator(draft, font, view) else l.drawMaterial(draft, font, view, .{});
-        drawFooter(font, view, "Back to the map", comptime editor.keys.isolate.keyName() ++ " or Esc also returns");
+        drawBackFooter(font, view);
         if (l.offersPreviewAction()) {
             var buf: [64]u8 = undefined;
             const action = if (l.model == .hero) l.clip.name() else if (l.shoot_detail) "View whole tree" else "Inspect leaf spray";
@@ -511,7 +531,6 @@ pub const Look = struct {
         text(font, draft.generators.description(kind, l.generator_row), end.x, end.y + 6, Size.small, moss_ink);
     }
 
-    // A bar left of a row marks a trait the selection owns.
     fn drawMaterial(l: *const Look, draft: Looks, font: rl.Font, view: hud.View, own: wardrobe.Tailor) void {
         var material = wardrobe.materialOf(draft, l.slot);
         const x = inspectorX(view);
@@ -584,7 +603,7 @@ pub const Look = struct {
 const testing = std.testing;
 
 test "the Look tab edits the selected part and generator rows of the draft only" {
-    const size = v2(hud.View.reference_w, hud.View.reference_h);
+    const size = hud.View.reference;
     const view = ui.view(size);
     var l = Look{};
     var draft = Looks{};
@@ -620,7 +639,7 @@ test "variation edits reach neutral in either direction" {
     l.selectSlot(.leaves);
     l.selectPanel(.variation);
     l.tuning = true;
-    const view = ui.view(v2(hud.View.reference_w, hud.View.reference_h));
+    const view = ui.view(hud.View.reference);
     for (l.panel.sliders()) |slider| {
         l.active_slider = slider;
         const lower = slider == .hue_low or slider == .value_low;
@@ -636,7 +655,7 @@ test "variation edits reach neutral in either direction" {
 test "isolate cycles the hero's clip and inspects the tree's leaf spray" {
     var l = Look{ .isolated = true };
     var draft = Looks{};
-    const view = ui.view(v2(hud.View.reference_w, hud.View.reference_h));
+    const view = ui.view(hud.View.reference);
     l.update(&draft, .{ .confirm = true }, v2(0, 0), view, 0);
     try testing.expectEqual(Clip.walk, l.clip);
     l.selectModel(.tree);
@@ -653,7 +672,7 @@ test "a cliff's Strata panel edits the soil bands and only a layered part offers
     try testing.expect(std.mem.indexOfScalar(Panel, Panel.available(.cliff), .strata) != null);
     try testing.expect(std.mem.indexOfScalar(Panel, Panel.available(.moss), .strata) == null);
     l.selectPanel(.strata);
-    const view = ui.view(v2(hud.View.reference_w, hud.View.reference_h));
+    const view = ui.view(hud.View.reference);
     const track = sliderTrack(view, .banding);
     l.update(&draft, .{ .mouse_pressed = true, .mouse_released = true }, v2(track.x, track.y), view, 0);
     try testing.expectEqual(@as(u8, 0), draft.strata.banding);

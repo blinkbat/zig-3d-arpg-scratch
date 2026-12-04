@@ -29,10 +29,6 @@ pub fn glsl(comptime body: []const u8) [:0]const u8 {
     };
 }
 
-pub fn afterVersion(comptime source: []const u8, comptime prelude: []const u8) [:0]const u8 {
-    return glsl(prelude ++ source);
-}
-
 // raylib falls back to its default shader instead of failing.
 pub fn loadShader(vertex: ?[:0]const u8, fragment: ?[:0]const u8, failure: anyerror) !rl.Shader {
     const shader = try rl.loadShaderFromMemory(vertex, fragment);
@@ -80,8 +76,23 @@ pub fn requireLocations(comptime E: type, shader: rl.Shader) !Locations(E) {
     return found;
 }
 
+pub fn bindSamplers(comptime E: type, shader: rl.Shader) !void {
+    const found = try requireLocations(E, shader);
+    inline for (comptime std.enums.values(E)) |sampler| found.put(shader, sampler, @as(i32, @intFromEnum(sampler)));
+}
+
+pub fn activeViewProjection() rl.Matrix {
+    return rl.math.matrixMultiply(gl.rlGetMatrixModelview(), gl.rlGetMatrixProjection());
+}
+
 pub fn cameraForward(camera: rl.Camera3D) rl.Vector3 {
     return rl.math.vector3Normalize(rl.math.vector3Subtract(camera.target, camera.position));
+}
+
+pub fn cameraBasis(camera: rl.Camera3D) struct { forward: rl.Vector3, right: rl.Vector3, up: rl.Vector3 } {
+    const forward = cameraForward(camera);
+    const right = rl.math.vector3Normalize(rl.math.vector3CrossProduct(forward, camera.up));
+    return .{ .forward = forward, .right = right, .up = rl.math.vector3Normalize(rl.math.vector3CrossProduct(right, forward)) };
 }
 
 pub const OrthoProjection = struct {
@@ -126,6 +137,13 @@ pub fn blit(from: u32, to: u32, w: i32, h: i32, mask: i32) void {
 
 pub fn floatTexture(texels: *anyopaque, w: i32, h: i32) !rl.Texture2D {
     return rl.loadTextureFromImage(.{ .data = texels, .width = w, .height = h, .mipmaps = 1, .format = .uncompressed_r32g32b32a32 });
+}
+
+pub fn uploadFloat(texture: *?rl.Texture2D, texels: *anyopaque, w: i32, h: i32) !void {
+    if (texture.*) |t| if (t.width == w and t.height == h) return rl.updateTexture(t, texels);
+    const next = try floatTexture(texels, w, h);
+    if (texture.*) |old| rl.unloadTexture(old);
+    texture.* = next;
 }
 
 // Keeps `target` when it already has this size, otherwise replaces it; true when replaced.

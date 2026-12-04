@@ -1,9 +1,40 @@
 const std = @import("std");
 const world = @import("world.zig");
 const masonry = @import("masonry.zig");
+const Vector3 = @import("raylib").Vector3;
 
-pub const side = 128;
+pub const side = 512;
+pub const legacy_side = 128;
 pub const count = side * side;
+// A cell's index in the grid; its largest value stays free for `Regions.none`.
+pub const CellId = u32;
+comptime {
+    std.debug.assert(count <= std.math.maxInt(CellId));
+}
+
+// std's bit sets take `self` by value, so each query on a grid-sized one copied all 32 KB of it.
+pub const CellSet = struct {
+    bits: Bits,
+
+    const Bits = std.StaticBitSet(count);
+    pub const empty: CellSet = .{ .bits = .initEmpty() };
+
+    pub fn isSet(s: *const CellSet, c: usize) bool {
+        return s.bits.masks[c / @bitSizeOf(Bits.MaskInt)] >> @as(Bits.ShiftInt, @intCast(c % @bitSizeOf(Bits.MaskInt))) & 1 != 0;
+    }
+
+    pub fn set(s: *CellSet, c: usize) void {
+        s.bits.set(c);
+    }
+
+    pub fn setValue(s: *CellSet, c: usize, value: bool) void {
+        s.bits.setValue(c, value);
+    }
+
+    pub fn eql(a: *const CellSet, b: *const CellSet) bool {
+        return std.mem.eql(Bits.MaskInt, &a.bits.masks, &b.bits.masks);
+    }
+};
 pub const cell: f32 = 0.5;
 pub const half: f32 = cell * side / 2;
 pub const step: f32 = 2.4;
@@ -17,32 +48,45 @@ pub const dry: i8 = std.math.minInt(i8);
 pub const water_drop: f32 = 0.25;
 pub const max_ramps = 64;
 pub const max_ladders = 32;
+pub const LadderId = i8;
+comptime {
+    std.debug.assert(max_ladders <= std.math.maxInt(LadderId));
+}
 pub const climb_speed: f32 = 1.7;
 pub const gravity: f32 = 26;
 
-// What grows on a cell's ground; the surface shader joins neighbouring cells' covers into ragged patches.
 pub const Cover = enum(i8) {
     moss,
     loam,
     dirt,
     dark_dirt,
     light_grass,
+    sand,
+    river_gravel,
+    red_clay,
+    pine_duff,
+    dry_grass,
+    lichen,
 
     pub const base: Cover = .moss;
 };
+
+pub const Border = enum(i8) { inherit, blend, natural, frayed, jagged, straight, tiled, scallop, speckle };
 
 pub const Grid = struct {
     levels: [count]i8 = @splat(0),
     water: [count]i8 = @splat(dry),
     cover: [count]Cover = @splat(.base),
+    border: [count]Border = @splat(.inherit),
 
-    pub const Layer = enum { levels, water, cover };
+    pub const Layer = enum { levels, water, cover, border };
 
     pub fn get(g: *const Grid, layer: Layer, c: usize) i8 {
         return switch (layer) {
             .levels => g.levels[c],
             .water => g.water[c],
             .cover => @intFromEnum(g.cover[c]),
+            .border => @intFromEnum(g.border[c]),
         };
     }
 
@@ -51,6 +95,7 @@ pub const Grid = struct {
             .levels => g.levels[c] = value,
             .water => g.water[c] = value,
             .cover => g.cover[c] = @enumFromInt(value),
+            .border => g.border[c] = @enumFromInt(value),
         }
     }
 };
@@ -73,6 +118,11 @@ pub fn firstCell(x: f32) f32 {
 
 pub fn lastCell(x: f32) f32 {
     return @ceil(x / cell) - 1 + side / 2;
+}
+
+// The floor-clipped extent of the cells from `first` up to, not including, `end`.
+pub fn cellSpan(first: usize, end: usize, extent: f32) [2]f32 {
+    return .{ @max(-extent, cellEdge(first)), @min(extent, cellEdge(end)) };
 }
 
 pub fn cellEdge(i: usize) f32 {
@@ -176,29 +226,20 @@ pub const Ramp = struct {
     }
 
     pub fn rise(r: Ramp, at: [2]f32) f32 {
-        return std.math.lerp(r.from, r.to, std.math.clamp((r.along(at) - r.lo) / (r.hi - r.lo), 0, 1));
+        return std.math.lerp(r.from, r.to, @import("arena.zig").ramp(r.along(at), r.lo, r.hi));
     }
 
     pub fn cells(r: Ramp) Cells {
         const win = Window.around(r.box.x, r.box.z, r.box.extentX(), r.box.extentZ());
-        return .{ .ramp = r, .win = win, .i = win.i0, .j = win.j0 };
+        return .{ .ramp = r, .all = win.cells() };
     }
 
     pub const Cells = struct {
         ramp: Ramp,
-        win: Window,
-        i: usize,
-        j: usize,
+        all: Window.Cells,
 
         pub fn next(it: *Cells) ?usize {
-            while (it.j <= it.win.j1) {
-                const c = index(it.i, it.j);
-                if (it.i == it.win.i1) {
-                    it.i = it.win.i0;
-                    it.j += 1;
-                } else it.i += 1;
-                if (it.ramp.covers(c)) return c;
-            }
+            while (it.all.next()) |c| if (it.ramp.covers(c)) return c;
             return null;
         }
     };
@@ -219,6 +260,26 @@ pub const Window = struct {
     pub fn floor(hx: f32, hz: f32) Window {
         return .{ .i0 = clampedCoord(-hx), .i1 = clampedLast(hx), .j0 = clampedCoord(-hz), .j1 = clampedLast(hz) };
     }
+
+    pub fn cells(w: Window) Cells {
+        return .{ .win = w, .i = w.i0, .j = w.j0 };
+    }
+
+    pub const Cells = struct {
+        win: Window,
+        i: usize,
+        j: usize,
+
+        pub fn next(it: *Cells) ?usize {
+            if (it.j > it.win.j1) return null;
+            const c = index(it.i, it.j);
+            if (it.i == it.win.i1) {
+                it.i = it.win.i0;
+                it.j += 1;
+            } else it.i += 1;
+            return c;
+        }
+    };
 };
 
 fn gridRise(grid: *const Grid, at: [2]f32) f32 {
@@ -246,7 +307,6 @@ fn ladderCells(p: world.Placement, hx: f32, hz: f32) ?struct { foot: usize, top:
     return .{ .foot = foot, .top = top, .dx = dx, .dz = dz };
 }
 
-// The yaw that faces the steepest rise beside (x, z), for ladders, or null on open ground.
 pub fn facingUp(g: *const Ground, x: f32, z: f32) ?f32 {
     const here = floorCell(x, z, g.hx, g.hz) orelse return null;
     const m = center(here);
@@ -266,7 +326,6 @@ pub fn facingUp(g: *const Ground, x: f32, z: f32) ?f32 {
     return best;
 }
 
-// The yaw whose run crosses the level change nearest (x, z), for ramps, or null on open ground.
 pub fn rampYaw(g: *const Ground, x: f32, z: f32, reach: f32) ?f32 {
     const along_x = @abs(g.rise(x + reach, z) - g.rise(x - reach, z));
     const along_z = @abs(g.rise(x, z + reach) - g.rise(x, z - reach));
@@ -281,6 +340,7 @@ pub const Cell = struct {
     water: f32 = -std.math.inf(f32),
     wet: bool = false,
     cover: Cover = .base,
+    border: Border = .inherit,
 
     pub fn at(k: Cell, c: usize, x: f32, z: f32) f32 {
         const m = center(c);
@@ -312,31 +372,34 @@ pub fn onFloor(c: usize, hx: f32, hz: f32) bool {
 // The cells 4-connected to a start cell through those it takes, and whether water at `surface` there runs off:
 // over the floor's edge, or into a neighbour it does not take whose ground lies below the surface.
 const Spread = struct {
-    seen: [count]bool,
-    cells: [count]u16,
-    len: usize,
-    leaked: bool,
+    seen: CellSet = .empty,
+    cells: [count]CellId = undefined,
+    len: usize = 0,
+    leaked: bool = false,
 
-    fn run(s: *Spread, g: *const Ground, from: usize, surface: f32, only_body: bool) void {
-        s.seen = @splat(false);
-        s.seen[from] = true;
+    fn run(s: *Spread, g: *const Ground, from: usize, surface: f32, comptime only_body: bool) void {
+        if (!only_body) s.seen = .empty;
+        s.seen.set(from);
         s.cells[0] = @intCast(from);
         s.len = 1;
         s.leaked = false;
         var head: usize = 0;
         while (head < s.len) : (head += 1) {
             const c = s.cells[head];
-            if (!onFloor(c, g.hx - cell / 2, g.hz - cell / 2)) s.leaked = true;
+            if (!onFloor(c, g.hx - cell / 2, g.hz - cell / 2)) {
+                s.leaked = true;
+                if (!only_body) return;
+            }
             for (grid_steps) |d| {
                 const m = neighbor(c, d[0], d[1]) orelse {
                     s.leaked = true;
                     continue;
                 };
-                if (s.seen[m]) continue;
                 const k = g.cells[m];
                 const under = k.low() < surface;
                 if (if (only_body) k.wet and k.water == surface else under) {
-                    s.seen[m] = true;
+                    if (s.seen.isSet(m)) continue;
+                    s.seen.set(m);
                     s.cells[s.len] = @intCast(m);
                     s.len += 1;
                 } else if (under) s.leaked = true;
@@ -344,7 +407,7 @@ const Spread = struct {
         }
     }
 
-    fn body(s: *const Spread) []const u16 {
+    fn body(s: *const Spread) []const CellId {
         return s.cells[0..s.len];
     }
 };
@@ -357,11 +420,18 @@ pub const Ladder = struct {
     dz: f32,
     low: f32,
     high: f32,
-    foot: u16,
-    top: u16,
+    foot: CellId,
+    top: CellId,
+    usable: bool = false,
 
-    pub fn usable(l: Ladder) bool {
-        return l.high - l.low > climb;
+    pub const rung_spacing: f32 = 0.30;
+    pub const first_rung: f32 = 0.28;
+    pub const rung_thickness: f32 = 0.05;
+
+    pub fn endpoint(l: Ladder, end: enum { foot, top }) Vector3 {
+        const radius = @import("arena.zig").actor_radius;
+        const at = l.back(if (end == .foot) radius + 0.02 else -(radius + 0.05));
+        return .{ .x = at[0], .y = if (end == .foot) l.low else l.high, .z = at[1] };
     }
 
     pub fn back(l: Ladder, distance: f32) [2]f32 {
@@ -370,6 +440,8 @@ pub const Ladder = struct {
 };
 
 pub const Rect = struct { x0: f32, x1: f32, z0: f32, z1: f32 };
+pub const bend_points = 3;
+pub const max_rim_points = turns.len * bend_points;
 
 // Corners run clockwise in the x/z plane from the low-x, low-z corner.
 pub const turns = [4][2]isize{ .{ -1, -1 }, .{ -1, 1 }, .{ 1, 1 }, .{ 1, -1 } };
@@ -432,7 +504,7 @@ pub const Bend = struct {
     profile: Profile,
     outside: usize,
 
-    pub fn points(b: Bend, n: usize) [3]Point {
+    pub fn points(b: Bend, n: usize) [bend_points]Point {
         const x = b.corner - b.sign * Point{ b.profile.cut[0], 0 };
         const z = b.corner - b.sign * Point{ 0, b.profile.cut[1] };
         return .{ if (n % 2 == 0) x else z, b.corner - b.sign * b.profile.knee, if (n % 2 == 0) z else x };
@@ -443,23 +515,54 @@ var builds = std.atomic.Value(u64).init(0);
 pub const Ground = struct {
     cells: [count]Cell,
     corners: [count]u32,
+    route_blocked: CellSet,
+    route_adjusted: CellSet,
     ladders: std.BoundedArray(Ladder, max_ladders),
     flat: bool,
+    stranded_water: bool,
     lowest: f32,
     highest: f32,
     hx: f32,
     hz: f32,
     // Unique to each build, so a cache of anything drawn from a ground can tell when it is stale.
     serial: u64,
+    cover_version: u64,
+    cover_rows: [side]u64,
+
+    pub fn setCover(g: *Ground, c: usize, cover: Cover, border: Border) void {
+        if (g.cells[c].cover == cover and g.cells[c].border == border) return;
+        g.cells[c].cover = cover;
+        g.cells[c].border = border;
+        g.cover_version += 1;
+        g.cover_rows[c / side] = g.cover_version;
+    }
+
+    pub fn coverRowsSince(g: *const Ground, version: u64) ?struct { first: usize, end: usize } {
+        if (version >= g.cover_version) return null;
+        var first: usize = 0;
+        while (g.cover_rows[first] <= version) first += 1;
+        var end: usize = side;
+        while (g.cover_rows[end - 1] <= version) end -= 1;
+        return .{ .first = first, .end = end };
+    }
 
     pub fn build(g: *Ground, w: *const world.World) void {
+        g.buildSurface(w);
+        g.prepareRoutes();
+    }
+
+    pub fn buildSurface(g: *Ground, w: *const world.World) void {
         const grid = &w.terrain;
         g.serial = builds.fetchAdd(1, .monotonic) + 1;
+        g.cover_version = 0;
+        g.cover_rows = @splat(0);
         g.ladders = .{};
         g.hx = w.halfX();
         g.hz = w.halfZ();
-        for (&g.cells, grid.levels, grid.water, grid.cover) |*k, level, water, cover| {
-            k.* = .{ .y = levelRise(level), .water = if (water == dry) -std.math.inf(f32) else waterRise(water), .cover = cover };
+        var has_water = false;
+        for (&g.cells, grid.levels, grid.water, grid.cover, grid.border) |*k, level, water, cover, border| {
+            k.* = .{ .y = levelRise(level), .water = if (water == dry) -std.math.inf(f32) else waterRise(water), .cover = cover, .border = border };
+            has_water = has_water or water != dry;
         }
         for (w.placements.items) |p| {
             if (p.kind != .ramp) continue;
@@ -472,12 +575,16 @@ pub const Ground = struct {
                 k.gz = if (r.axis == .z) r.slope() else 0;
             }
         }
-        for (&g.cells) |*k| k.wet = k.water > k.low();
-        g.drainLeaks();
+        if (has_water) {
+            for (&g.cells) |*k| k.wet = k.water > k.low();
+            g.drainLeaks();
+        }
         g.flat = true;
+        g.stranded_water = false;
         g.lowest = 0;
         g.highest = 0;
-        for (&g.cells) |*k| {
+        for (&g.cells, &grid.water) |*k, water| {
+            if (water != dry and !k.wet) g.stranded_water = true;
             if (k.y != 0 or k.sloped() or k.wet) g.flat = false;
             g.lowest = @min(g.lowest, k.low());
             g.highest = @max(g.highest, k.upperBound());
@@ -498,6 +605,37 @@ pub const Ground = struct {
             }) catch break;
         }
         g.buildCorners();
+        const walkable = g.walkableFloor();
+        g.route_blocked = .empty;
+        g.route_adjusted = .empty;
+        for (g.ladders.slice()) |*ladder| {
+            ladder.usable = ladder.high - ladder.low > climb;
+            for ([_]Vector3{ ladder.endpoint(.foot), ladder.endpoint(.top) }) |at| {
+                if (!walkable.contains(at.x, at.z) or @abs(g.rise(at.x, at.z) - at.y) > climb or
+                    !g.fitsBody(at.x, at.z, at.y)) ladder.usable = false;
+            }
+        }
+    }
+
+    fn walkableFloor(g: *const Ground) world.Floor {
+        const floor = world.Floor{ .hx = g.hx, .hz = g.hz };
+        return floor.inset(@import("arena.zig").actor_radius);
+    }
+
+    pub fn prepareRoutes(g: *Ground) void {
+        if (g.flat) return;
+        const walkable = g.walkableFloor();
+        var cells = Window.floor(g.hx, g.hz).cells();
+        while (cells.next()) |c| {
+            const m = center(c);
+            if (g.cells[c].wet or !onFloor(c, g.hx, g.hz)) continue;
+            if (walkable.contains(m[0], m[1]) and !g.routeObstacles(c)) continue;
+            const anchor = g.fitRoutePoint(c, m) orelse {
+                g.route_blocked.set(c);
+                continue;
+            };
+            if (!std.meta.eql(anchor, m)) g.route_adjusted.set(c);
+        }
     }
 
     fn sameSurface(a: Cell, b: Cell) bool {
@@ -512,12 +650,19 @@ pub const Ground = struct {
         return if (sameSurface(outer, g.cells[across])) .long else .tight;
     }
 
+    fn interiorCorners(half_extent: f32) struct { first: usize, end: usize } {
+        const cells: usize = @intFromFloat(half_extent / cell);
+        return .{ .first = side / 2 - cells + 1, .end = side / 2 + cells };
+    }
+
     fn buildCorners(g: *Ground) void {
         @memset(&g.corners, 0);
         if (g.flat) return;
-        for (1..side) |j| for (1..side) |i| {
-            if (@abs(cellEdge(i)) + cell > g.hx or @abs(cellEdge(j)) + cell > g.hz) continue;
-            const around = [4]usize{ index(i, j), index(i, j - 1), index(i - 1, j - 1), index(i - 1, j) };
+        const columns = interiorCorners(g.hx);
+        const rows = interiorCorners(g.hz);
+        for (rows.first..rows.end) |j| for (columns.first..columns.end) |i| {
+            var around: [turns.len]usize = undefined;
+            for (turns, &around) |d, *c| c.* = index(i - @intFromBool(d[0] > 0), j - @intFromBool(d[1] > 0));
             const first = g.cells[around[0]];
             if (sameSurface(first, g.cells[around[1]]) and sameSurface(first, g.cells[around[2]]) and sameSurface(first, g.cells[around[3]])) continue;
             for (g.ladders.constSlice()) |l| {
@@ -533,7 +678,9 @@ pub const Ground = struct {
                 }
                 const x_arm = g.arm(c, -d[0], 0, 0, d[1], outer);
                 const z_arm = g.arm(c, 0, -d[1], d[0], 0, outer);
-                const variation = ((i * 73) ^ (j * 151) ^ (i * j)) % variations;
+                const x = i -% ((side - legacy_side) / 2);
+                const z = j -% ((side - legacy_side) / 2);
+                const variation = ((x *% 73) ^ (z *% 151) ^ (x *% z)) % variations;
                 const code: u32 = @intCast(1 + profileIndex(x_arm, z_arm, variation));
                 g.corners[c] |= code << @intCast(n * corner_bits);
             }
@@ -548,7 +695,7 @@ pub const Ground = struct {
 
     pub fn surfaceCell(g: *const Ground, x: f32, z: f32) ?usize {
         const c = floorCell(x, z, g.hx, g.hz) orelse return null;
-        if (g.corners[c] != 0) for (0..4) |n| {
+        if (g.corners[c] != 0) for (0..turns.len) |n| {
             const b = g.bend(c, n) orelse continue;
             if (b.profile.clipped((b.corner - Point{ x, z }) * b.sign)) return b.outside;
         };
@@ -557,19 +704,15 @@ pub const Ground = struct {
 
     // Water stands only where ground holds it on every side; a body that runs off dries whole.
     fn drainLeaks(g: *Ground) void {
-        var done: [count]bool = @splat(false);
-        var s: Spread = undefined;
+        var s = Spread{};
         for (0..count) |c| {
             const k = g.cells[c];
-            if (done[c] or !k.wet) continue;
+            if (!k.wet or s.seen.isSet(c)) continue;
             s.run(g, c, k.water, true);
-            for (s.body()) |b| {
-                done[b] = true;
-                if (s.leaked) {
-                    g.cells[b].wet = false;
-                    g.cells[b].water = -std.math.inf(f32);
-                }
-            }
+            if (s.leaked) for (s.body()) |b| {
+                g.cells[b].wet = false;
+                g.cells[b].water = -std.math.inf(f32);
+            };
         }
     }
 
@@ -584,7 +727,7 @@ pub const Ground = struct {
     }
 
     fn fillAbove(g: *const Ground, grid: *Grid, at: usize, height: f32) bool {
-        var s: Spread = undefined;
+        var s = Spread{};
         var best: ?i8 = null;
         var level = min_level;
         while (level <= max_level) : (level += 1) {
@@ -603,7 +746,7 @@ pub const Ground = struct {
     pub fn drain(g: *const Ground, grid: *Grid, at: usize) bool {
         const k = g.cells[at];
         if (!k.wet) return false;
-        var s: Spread = undefined;
+        var s = Spread{};
         s.run(g, at, k.water, true);
         for (s.body()) |c| grid.water[c] = dry;
         return true;
@@ -632,6 +775,37 @@ pub const Ground = struct {
         return s.k.wet and s.y < s.k.water;
     }
 
+    fn fitRoutePoint(g: *const Ground, c: usize, m: [2]f32) ?[2]f32 {
+        const body = @import("arena.zig");
+        var x = m[0];
+        var z = m[1];
+        const walkable = g.walkableFloor();
+        walkable.clamp(&x, &z);
+        const height = g.rise(x, z);
+        if (!g.push(&x, &z, body.body_clearance, height + climb)) return null;
+        const settled = g.rise(x, z);
+        if (!walkable.contains(x, z) or cellAt(x, z) != c or @abs(settled - height) > stride_reach) return null;
+        if (settled < height and !g.fitsBody(x, z, settled)) return null;
+        return .{ x, z };
+    }
+
+    fn routeObstacles(g: *const Ground, c: usize) bool {
+        const i = c % side;
+        const j = c / side;
+        const limit = g.cells[c].y + climb;
+        for (j -| 1..@min(side, j + 2)) |z| {
+            for (row(&g.cells, z)[i -| 1..@min(side, i + 2)]) |k| {
+                if (k.wet or k.upperBound() > limit) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn routePoint(g: *const Ground, c: usize) [2]f32 {
+        const m = center(c);
+        return if (g.route_adjusted.isSet(c)) g.fitRoutePoint(c, m).? else m;
+    }
+
     // Its lift carries the ground under it, so geometry, gameplay and the editor all stand it there.
     pub fn seat(g: *const Ground, p: world.Placement) world.Placement {
         var out = p;
@@ -658,42 +832,68 @@ pub const Ground = struct {
         for (0..3) |_| {
             var touched = false;
             const win = Window.around(x.*, z.*, radius, radius);
-            for (win.j0..win.j1 + 1) |j| for (win.i0..win.i1 + 1) |i| {
-                if (g.contact(index(i, j), x, z, radius, above)) touched = true;
-            };
+            var cells = win.cells();
+            while (cells.next()) |c| {
+                if (g.contact(c, x, z, radius, above, .walk)) touched = true;
+            }
             if (!touched) return true;
         }
         return false;
     }
 
     pub fn clear(g: *const Ground, x: f32, z: f32, radius: f32, above: f32) bool {
+        return g.clearCircle(x, z, radius, above, .walk);
+    }
+
+    pub fn fitsBody(g: *const Ground, x: f32, z: f32, y: f32) bool {
+        return g.clear(x, z, @import("arena.zig").body_clearance, y + climb);
+    }
+
+    pub fn supportsStain(g: *const Ground, x: f32, z: f32, radius: f32, height: f32) bool {
+        return g.clearCircle(x, z, radius, height - 0.01, .below) and g.clearCircle(x, z, radius, height + 0.01, .above);
+    }
+
+    const ContactMode = enum { walk, below, above };
+
+    fn clearCircle(g: *const Ground, x: f32, z: f32, radius: f32, height: f32, comptime mode: ContactMode) bool {
         if (g.flat) return true;
         const win = Window.around(x, z, radius, radius);
-        for (win.j0..win.j1 + 1) |j| for (win.i0..win.i1 + 1) |i| {
+        var cells = win.cells();
+        while (cells.next()) |c| {
             var px = x;
             var pz = z;
-            if (g.contact(index(i, j), &px, &pz, radius, above)) return false;
-        };
+            if (g.contact(c, &px, &pz, radius, height, mode)) return false;
+        }
         return true;
     }
 
-    fn contact(g: *const Ground, c: usize, x: *f32, z: *f32, radius: f32, above: f32) bool {
+    fn contact(g: *const Ground, c: usize, x: *f32, z: *f32, radius: f32, height: f32, comptime mode: ContactMode) bool {
         const k = g.cells[c];
-        if (k.wet and k.sloped()) {
+        if (mode == .walk and k.wet and k.sloped()) {
             if (clippedCell(k, c, k.water, true)) |flooded| {
                 if (pushOut(x, z, radius, flooded)) return true;
             }
         }
-        const limit = if (k.wet and !k.sloped()) -std.math.inf(f32) else above;
-        const rect = clippedCell(k, c, limit, false);
+        const limit = if (mode == .walk and k.wet and !k.sloped()) -std.math.inf(f32) else height;
+        const rect = clippedCell(k, c, limit, mode == .below);
         if (g.corners[c] == 0) return pushOut(x, z, radius, rect orelse return false);
-        var rim: std.BoundedArray(Point, 12) = .{};
+        var rim: std.BoundedArray(Point, max_rim_points) = .{};
         for (0..turns.len) |n| {
             if (g.bend(c, n)) |b| {
                 const outer = g.cells[b.outside];
-                if ((rect != null) != (outer.wet or outer.y > above)) {
-                    const p = b.points(n);
-                    if (rect != null) rim.appendSliceAssumeCapacity(&p) else if (polygonContact(x, z, radius, &.{ b.corner, p[2], p[1], p[0] })) return true;
+                const outer_contact = switch (mode) {
+                    .walk => outer.wet or outer.y > height,
+                    .below => outer.y < height,
+                    .above => outer.y > height,
+                };
+                if ((rect != null) != outer_contact) {
+                    var points = b.points(n);
+                    if (rect != null) {
+                        rim.appendSliceAssumeCapacity(&points);
+                    } else {
+                        std.mem.reverse(Point, &points);
+                        if (polygonContact(x, z, radius, &([1]Point{b.corner} ++ points))) return true;
+                    }
                     continue;
                 }
             }
@@ -709,7 +909,6 @@ pub const Ground = struct {
         return g.clearAtHeight(from, to, height);
     }
 
-    // Whether ground in cell `c` stands more than a stride above or below `height`.
     pub fn departs(g: *const Ground, c: usize, height: f32) bool {
         const k = g.cells[c];
         return k.low() < height - stride_reach or k.upperBound() > height + stride_reach;
@@ -730,12 +929,22 @@ pub const Ground = struct {
         return if (height < g.highest) height else null;
     }
 
+    pub fn mayRiseAbove(g: *const Ground, x: f32, z: f32, radius: f32, height: f32) bool {
+        if (height < 0 and (@abs(x) + radius >= g.hx or @abs(z) + radius >= g.hz)) return true;
+        const win = Window.around(x, z, radius + cell, radius + cell);
+        for (win.j0..win.j1 + 1) |j| {
+            for (row(&g.cells, j)[win.i0..win.i1 + 1]) |k| if (k.upperBound() > height) return true;
+        }
+        return false;
+    }
+
     // A walker starting at `a.y` can follow the straight line to `b`: no rise past its stride and no water.
     pub fn direct(g: *const Ground, a: [3]f32, b: [2]f32) bool {
         if (g.flat) return true;
         var h = a[1];
         var line = March.init(.{ a[0], a[2] }, b);
         while (line.next()) |p| {
+            if (cellAt(p[0], p[1])) |c| if (g.route_blocked.isSet(c)) return false;
             const r: f32 = if (g.sample(p[0], p[1])) |s| height: {
                 if (s.k.wet and s.y < s.k.water) return false;
                 break :height s.y;
@@ -804,7 +1013,7 @@ pub fn polygonContact(x: *f32, z: *f32, radius: f32, points: []const Point) bool
     return true;
 }
 
-fn pushOut(x: *f32, z: *f32, radius: f32, r: Rect) bool {
+pub fn pushOut(x: *f32, z: *f32, radius: f32, r: Rect) bool {
     const qx = std.math.clamp(x.*, r.x0, r.x1);
     const qz = std.math.clamp(z.*, r.z0, r.z1);
     if (qx == x.* and qz == z.*) {
@@ -833,14 +1042,14 @@ fn pushOut(x: *f32, z: *f32, radius: f32, r: Rect) bool {
 // A search settles cells outward from the goal only as far as the queries so far have needed.
 pub const Paths = struct {
     dist: [count]f32 = undefined,
-    next: [count]u16 = undefined,
-    via: [count]i8 = undefined,
+    next: [count]CellId = undefined,
+    via: [count]LadderId = undefined,
     frontier: std.PriorityQueue(Item, void, Item.order) = .init(std.heap.page_allocator, {}),
     ground: *const Ground = undefined,
     ladders: bool = false,
 
     const Item = struct {
-        c: u16,
+        c: CellId,
         d: f32,
 
         fn order(_: void, a: Item, b: Item) std.math.Order {
@@ -849,7 +1058,27 @@ pub const Paths = struct {
     };
 
     fn open(g: *const Ground, c: usize) bool {
-        return onFloor(c, g.hx, g.hz) and !g.cells[c].wet;
+        return onFloor(c, g.hx, g.hz) and !g.cells[c].wet and !g.route_blocked.isSet(c);
+    }
+
+    // A body can stand over the dry strip of a closed ramp cell: it routes from the open neighbour level with it.
+    pub fn cellOf(g: *const Ground, p: [3]f32) ?usize {
+        const c = cellAt(p[0], p[2]) orelse return null;
+        if (open(g, c)) return c;
+        var best = c;
+        var nearest = std.math.inf(f32);
+        for (0..grid_moves) |k| {
+            const di, const dj = gridMove(k) orelse continue;
+            const b = neighbor(c, di, dj) orelse continue;
+            if (!open(g, b) or @abs(g.cells[b].at(b, p[0], p[2]) - p[1]) > stride_reach) continue;
+            const m = center(b);
+            const d = (m[0] - p[0]) * (m[0] - p[0]) + (m[1] - p[2]) * (m[1] - p[2]);
+            if (d < nearest) {
+                nearest = d;
+                best = b;
+            }
+        }
+        return best;
     }
 
     fn stride(g: *const Ground, a: usize, b: usize) bool {
@@ -870,7 +1099,7 @@ pub const Paths = struct {
     }
 
     fn rung(g: *const Ground, l: Ladder, c: usize) ?usize {
-        if (!l.usable()) return null;
+        if (!l.usable) return null;
         const other = if (c == l.top) l.foot else if (c == l.foot) l.top else return null;
         return if (open(g, other)) other else null;
     }
@@ -884,7 +1113,7 @@ pub const Paths = struct {
         return b;
     }
 
-    pub fn start(paths: *Paths, g: *const Ground, goal: usize, ladders: bool) void {
+    pub fn start(paths: *Paths, g: *const Ground, goal: usize, ladders: bool) error{OutOfMemory}!void {
         paths.ground = g;
         paths.ladders = ladders;
         @memset(&paths.dist, std.math.inf(f32));
@@ -892,21 +1121,20 @@ pub const Paths = struct {
         paths.dist[goal] = 0;
         paths.next[goal] = @intCast(goal);
         paths.frontier.clearRetainingCapacity();
-        paths.frontier.add(.{ .c = @intCast(goal), .d = 0 }) catch {};
+        try paths.frontier.add(.{ .c = @intCast(goal), .d = 0 });
     }
 
-    // Every cell is settled.
-    pub fn build(paths: *Paths, g: *const Ground, goal: usize, ladders: bool) void {
-        paths.start(g, goal, ladders);
-        paths.settle(null);
+    pub fn build(paths: *Paths, g: *const Ground, goal: usize, ladders: bool) error{OutOfMemory}!void {
+        try paths.start(g, goal, ladders);
+        try paths.settle(null);
     }
 
     // Settles `c` and every cell nearer the goal, so `dist`, `next` and `via` are final along its route.
-    pub fn reach(paths: *Paths, c: usize) void {
-        paths.settle(c);
+    pub fn reach(paths: *Paths, c: usize) error{OutOfMemory}!void {
+        try paths.settle(c);
     }
 
-    fn settle(paths: *Paths, until: ?usize) void {
+    fn settle(paths: *Paths, until: ?usize) error{OutOfMemory}!void {
         const g = paths.ground;
         while (paths.frontier.peek()) |top| {
             if (until) |c| if (top.d >= paths.dist[c]) break;
@@ -919,27 +1147,27 @@ pub const Paths = struct {
                 if (!open(g, a)) continue;
                 if (move(g, a, -di, -dj) != b) continue;
                 const cost: f32 = if (di != 0 and dj != 0) std.math.sqrt2 else 1;
-                paths.relax(a, b, item.d + cost, -1);
+                try paths.relax(a, b, item.d + cost, -1);
             }
             if (!paths.ladders) continue;
             for (g.ladders.constSlice(), 0..) |l, n| {
                 const a = rung(g, l, b) orelse continue;
-                paths.relax(a, b, item.d + 2 + (l.high - l.low) / climb_speed, @intCast(n));
+                try paths.relax(a, b, item.d + 2 + (l.high - l.low) / climb_speed, @intCast(n));
             }
         }
     }
 
-    fn relax(paths: *Paths, a: usize, b: usize, d: f32, via: i8) void {
+    fn relax(paths: *Paths, a: usize, b: usize, d: f32, via: i8) error{OutOfMemory}!void {
         if (d >= paths.dist[a]) return;
         paths.dist[a] = d;
         paths.next[a] = @intCast(b);
         paths.via[a] = via;
-        paths.frontier.add(.{ .c = @intCast(a), .d = d }) catch {};
+        try paths.frontier.add(.{ .c = @intCast(a), .d = d });
     }
 
     // After a `reach` that found no route the search has run dry, so these are all the cells that have none.
-    pub fn stranded(paths: *const Paths) std.StaticBitSet(count) {
-        var cells = std.StaticBitSet(count).initEmpty();
+    pub fn stranded(paths: *const Paths) CellSet {
+        var cells = CellSet.empty;
         for (paths.dist, 0..) |d, c| cells.setValue(c, std.math.isInf(d));
         return cells;
     }
@@ -948,22 +1176,21 @@ pub const Paths = struct {
 // Regions of open cells that walk to one another both ways, over the same moves as `Paths`. A cell that
 // has no route to one goal has none to any goal in that goal's region.
 pub const Regions = struct {
-    of: [count]u16 = undefined,
-    rank: [count]u16 = undefined,
-    low: [count]u16 = undefined,
-    held: [count]u16 = undefined,
+    of: [count]CellId = undefined,
+    rank: [count]CellId = undefined,
+    low: [count]CellId = undefined,
+    held: [count]CellId = undefined,
     calls: [count]Call = undefined,
 
-    const Call = struct { c: u16, edge: u8 };
-    pub const none = std.math.maxInt(u16);
+    const Call = struct { c: CellId, edge: u8 };
+    pub const none = std.math.maxInt(CellId);
     const grid_moves = Paths.grid_moves;
 
-    fn edge(g: *const Ground, ladders: bool, a: usize, k: usize) ?usize {
+    fn edge(g: *const Ground, a: usize, k: usize) ?usize {
         if (k < grid_moves) {
             const di, const dj = Paths.gridMove(k) orelse return null;
             return Paths.move(g, a, di, dj);
         }
-        if (!ladders) return null;
         return Paths.rung(g, g.ladders.get(k - grid_moves), a);
     }
 
@@ -971,10 +1198,10 @@ pub const Regions = struct {
     pub fn build(r: *Regions, g: *const Ground, ladders: bool) void {
         @memset(&r.rank, 0);
         @memset(&r.of, none);
-        const span = grid_moves + g.ladders.len;
-        var next_rank: u16 = 1;
+        const span = grid_moves + if (ladders) g.ladders.len else 0;
+        var next_rank: u32 = 1;
         var held: usize = 0;
-        var regions: u16 = 0;
+        var regions: u32 = 0;
         for (0..count) |root| {
             if (r.rank[root] != 0 or !Paths.open(g, root)) continue;
             var top: usize = 0;
@@ -985,7 +1212,7 @@ pub const Regions = struct {
                 if (call.edge < span) {
                     const k = call.edge;
                     call.edge += 1;
-                    const b = edge(g, ladders, a, k) orelse continue;
+                    const b = edge(g, a, k) orelse continue;
                     if (r.rank[b] == 0) {
                         r.enter(b, &next_rank, &held, &top);
                     } else if (r.of[b] == none) r.low[a] = @min(r.low[a], r.rank[b]);
@@ -1008,7 +1235,7 @@ pub const Regions = struct {
         }
     }
 
-    fn enter(r: *Regions, c: usize, next_rank: *u16, held: *usize, top: *usize) void {
+    fn enter(r: *Regions, c: usize, next_rank: *u32, held: *usize, top: *usize) void {
         r.rank[c] = next_rank.*;
         r.low[c] = next_rank.*;
         next_rank.* += 1;
@@ -1019,7 +1246,7 @@ pub const Regions = struct {
     }
 };
 
-const test_radius: f32 = 0.36;
+const test_radius = @import("arena.zig").actor_radius;
 
 fn testGround(w: *const world.World) *Ground {
     const g = std.testing.allocator.create(Ground) catch unreachable;
@@ -1027,11 +1254,20 @@ fn testGround(w: *const world.World) *Ground {
     return g;
 }
 
-fn paint(w: *world.World, x0: f32, x1: f32, z0: f32, z1: f32, level: i8) void {
+pub fn paint(w: *world.World, x0: f32, x1: f32, z0: f32, z1: f32, level: i8) void {
     for (0..side) |j| for (0..side) |i| {
         const m = center(index(i, j));
         if (m[0] > x0 and m[0] < x1 and m[1] > z0 and m[1] < z1) w.terrain.levels[index(i, j)] = level;
     };
+}
+
+test "the corner range leaves one whole cell on each side of every intersection" {
+    for ([_]f32{ world.min_floor / 2, 15.25, std.math.nextAfter(f32, 15.5, 0), 15.5, world.max_floor / 2 }) |extent| {
+        const range = Ground.interiorCorners(extent);
+        for (0..side + 1) |i| {
+            try std.testing.expectEqual(@abs(cellEdge(i)) + cell <= extent, i >= range.first and i < range.end);
+        }
+    }
 }
 
 test "placements at each floor boundary stand on its visible terrain" {
@@ -1164,9 +1400,33 @@ test "a ramp emerges from water within a cell for picking, clearance and routing
     _ = g.push(&x, &z, 0.02, climb);
     try std.testing.expectApproxEqAbs(@as(f32, 5.1875 + 0.02), x, 0.0001);
     const m = center(c);
-    try std.testing.expect(!g.clear(m[0], m[1], @import("arena.zig").actor_radius, climb));
+    try std.testing.expect(!g.clear(m[0], m[1], test_radius, climb));
     try std.testing.expect(!Paths.open(g, c));
     try std.testing.expect(Paths.move(g, c + 1, -1, 0) == null);
+}
+
+test "a body on the dry strip of a flooded ramp cell routes from the open cell level with it" {
+    var w = world.World{};
+    defer w.deinit();
+    paint(&w, -4, 4, -3, 3, -1);
+    _ = try w.add(.{ .kind = .ramp, .x = 4, .z = 0, .shape = .{ .w = 2, .d = 1 } });
+    const g = testGround(&w);
+    defer std.testing.allocator.destroy(g);
+    try std.testing.expect(g.fillAt(&w.terrain, 0, 0));
+    g.build(&w);
+    const radius = test_radius;
+    const body = [3]f32{ 5.96, 0, 0.25 };
+    const here = [3]f32{ body[0], g.rise(body[0], body[2]), body[2] };
+    try std.testing.expect(g.clear(here[0], here[2], radius, climb));
+    const raw = cellAt(here[0], here[2]).?;
+    try std.testing.expect(!Paths.open(g, raw));
+    const anchor = Paths.cellOf(g, here).?;
+    try std.testing.expect(Paths.open(g, anchor));
+    try std.testing.expectEqual(cellAt(6.25, 0.25).?, anchor);
+    var route = Paths{};
+    defer route.frontier.deinit();
+    try route.build(g, cellAt(7.75, 2.25).?, false);
+    try std.testing.expect(!std.math.isInf(route.dist[anchor]));
 }
 
 test "a body is walled off by the cliff, strides up the ramp and the flow field routes over it" {
@@ -1188,7 +1448,7 @@ test "a body is walled off by the cliff, strides up the ramp and the flow field 
     paths.* = .{};
     defer paths.frontier.deinit();
     const goal = cellAt(0, 5).?;
-    paths.build(g, goal, false);
+    try paths.build(g, goal, false);
     var c = cellAt(0, 0).?;
     var crossed_at: ?f32 = null;
     for (0..200) |_| {
@@ -1203,9 +1463,9 @@ test "a body is walled off by the cliff, strides up the ramp and the flow field 
     defer std.testing.allocator.destroy(partial);
     partial.* = .{};
     defer partial.frontier.deinit();
-    partial.start(g, goal, false);
+    try partial.start(g, goal, false);
     var walked = cellAt(0, 0).?;
-    partial.reach(walked);
+    try partial.reach(walked);
     try std.testing.expect(partial.frontier.count() > 0);
     while (walked != goal) : (walked = partial.next[walked]) {
         try std.testing.expectEqual(paths.dist[walked], partial.dist[walked]);
@@ -1230,15 +1490,15 @@ test "water blocks at any height and a ladder joins the foot of a cliff to its t
     _ = g.push(&x, &z, test_radius, 100);
     try std.testing.expectApproxEqAbs(-4 + test_radius, z, 0.0001);
     const l = g.ladders.get(0);
-    try std.testing.expect(l.usable() and l.dz == 1 and l.z == 2);
+    try std.testing.expect(l.usable and l.dz == 1 and l.z == 2);
     const paths = try std.testing.allocator.create(Paths);
     defer std.testing.allocator.destroy(paths);
     paths.* = .{};
     defer paths.frontier.deinit();
     const goal = cellAt(0, 5).?;
-    paths.build(g, goal, false);
+    try paths.build(g, goal, false);
     try std.testing.expect(std.math.isInf(paths.dist[cellAt(0, 0).?]));
-    paths.build(g, goal, true);
+    try paths.build(g, goal, true);
     try std.testing.expectEqual(@as(i8, 0), paths.via[l.foot]);
     try std.testing.expect(!std.math.isInf(paths.dist[cellAt(-5, 0).?]));
 }
@@ -1264,8 +1524,8 @@ test "a pit is its own region and every goal in a region is reached from the sam
     defer std.testing.allocator.destroy(b);
     b.* = .{};
     defer b.frontier.deinit();
-    a.start(g, rim, false);
-    a.reach(pit);
+    try a.start(g, rim, false);
+    try a.reach(pit);
     try std.testing.expect(std.math.isInf(a.dist[pit]) and a.stranded().isSet(pit) and !a.stranded().isSet(rim));
 
     var prng = std.Random.DefaultPrng.init(0x5ca1ab1e);
@@ -1297,12 +1557,27 @@ test "a pit is its own region and every goal in a region is reached from the sam
                         break;
                     }
                 }
-                a.build(g, first, ladders);
-                b.build(g, second, ladders);
-                try std.testing.expect(a.stranded().eql(b.stranded()));
+                try a.build(g, first, ladders);
+                try b.build(g, second, ladders);
+                try std.testing.expect(a.stranded().eql(&b.stranded()));
             }
         }
     }
+}
+
+test "a ladder keeps its cliff landing square" {
+    var w = world.World{};
+    defer w.deinit();
+    paint(&w, 0, 3, 0, 3, 1);
+    const g = testGround(&w);
+    defer std.testing.allocator.destroy(g);
+    const top = cellAt(0.25, 0.25).?;
+    try std.testing.expect(g.bend(top, 0) != null);
+    _ = try w.add(.{ .kind = .ladder, .x = 0.25, .z = -0.25 });
+    g.build(&w);
+    try std.testing.expectEqual(top, g.ladders.get(0).top);
+    try std.testing.expect(g.bend(top, 0) == null);
+    try std.testing.expectEqual(step, g.rise(0.01, 0.01));
 }
 
 test "a ladder faces the yaw of its grid step" {
@@ -1356,4 +1631,30 @@ test "freestanding water dries, a drain empties one body, and cutting a rim drai
     paint(&w, -10, -6, -0.5, 0.5, -1);
     g.build(&w);
     try std.testing.expect(!g.wet(-4, 0) and !g.wet(-3, 1));
+}
+
+test "a higher pond drains into a lower pond that has already been checked" {
+    var w = world.World{};
+    paint(&w, -2, 3, -2, 2, 2);
+    const low = cellAt(0.25, 0.25).?;
+    w.terrain.levels[low] = -1;
+    w.terrain.water[low] = 0;
+    for (low + 1..low + 3) |c| {
+        w.terrain.levels[c] = 0;
+        w.terrain.water[c] = 1;
+    }
+    const g = testGround(&w);
+    defer std.testing.allocator.destroy(g);
+    try std.testing.expect(g.cells[low].wet);
+    try std.testing.expect(!g.cells[low + 1].wet and !g.cells[low + 2].wet);
+}
+
+test "a fill starting at the floor edge stops at its first cell" {
+    const w = world.World{};
+    const g = testGround(&w);
+    defer std.testing.allocator.destroy(g);
+    var spread = Spread{};
+    spread.run(g, floorCell(w.halfX(), 0, g.hx, g.hz).?, waterRise(1), false);
+    try std.testing.expect(spread.leaked);
+    try std.testing.expectEqual(@as(usize, 1), spread.len);
 }

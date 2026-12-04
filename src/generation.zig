@@ -8,6 +8,8 @@ pub const Tree = struct {
     arrangement: enum { tip_cluster, alternate, opposite, whorled } = .tip_cluster,
     fullness: enum { sparse, natural, dense } = .natural,
     leaf_size: enum { small, medium, large } = .medium,
+    trunk_height: enum { short, medium, tall } = .medium,
+    bough_height: enum { low, middle, high } = .middle,
     seed_variation: u16 = 0,
 };
 
@@ -100,7 +102,6 @@ pub const Style = union(enum) {
         }
     }
 
-    // Sets one row of `style` to what `from` holds there, keeping its other rows.
     pub fn adopt(style: *?Style, from: ?Style, model: Model, row: usize) void {
         switch (model) {
             inline else => |m| {
@@ -136,7 +137,6 @@ pub const Recipes = struct {
     snag: Snag = .{},
     grass: Grass = .{},
 
-    // The recipes one placement grows from: these, with its own style's rows in place of theirs.
     pub fn with(recipes: Recipes, style: ?Style) Recipes {
         var out = recipes;
         switch (style orelse return out) {
@@ -196,6 +196,8 @@ pub const Recipes = struct {
                     .whorled => "Grow three leaves around\neach node along the shoot.",
                 },
                 .fullness => "Change the number of leaf\ngroups on each shoot.",
+                .trunk_height => "Set the height of the stem.",
+                .bough_height => "Move the bough attachments\nup or down the stem.",
                 .leaf_size => "Scale leaves around\ntheir attachment points.",
                 .seed_variation => seed,
             },

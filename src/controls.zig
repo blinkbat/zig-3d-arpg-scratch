@@ -62,9 +62,17 @@ pub const Binding = struct {
     }
 
     pub fn prompt(comptime b: Binding, comptime gap: [:0]const u8, pad: bool) [:0]const u8 {
-        return if (pad) comptime b.hint(true) ++ gap ++ b.name else comptime b.hint(false) ++ gap ++ b.name;
+        return byPad(pad, struct {
+            fn text(comptime on_pad: bool) [:0]const u8 {
+                return comptime b.hint(on_pad) ++ gap ++ b.name;
+            }
+        }.text);
     }
 };
+
+pub fn byPad(pad: bool, comptime text: anytype) [:0]const u8 {
+    return if (pad) comptime text(true) else comptime text(false);
+}
 pub const bindings = struct {
     pub const lock = Binding{ .name = "Toggle lock-on", .key = .tab, .keys = "Tab / Middle click", .button = .R3, .pad_label = "Click right stick" };
     pub const target = struct {
@@ -90,6 +98,7 @@ pub const bindings = struct {
     pub const parry = Binding{ .name = "Parry", .key = .u, .keys = "U", .button = .LT, .pad_label = "LT / L2" };
     pub const roll = Binding{ .name = "Dodge", .key = .space, .keys = "Space", .button = .B };
     pub const heal = Binding{ .name = "Drink flask", .key = .q, .keys = "Q", .button = .X };
+    pub const interact = Binding{ .name = "Interact", .key = .y, .keys = "Y", .button = .Y };
     pub const advance = Binding{ .name = "Advance time", .key = .t, .keys = "T", .button = .@"D-pad up" };
     pub const pause = Binding{ .name = "Pause", .key = .escape, .keys = "Esc", .button = .Menu };
     pub const restart = Binding{ .name = "Rise again", .key = .r, .keys = "R", .button = .A };
@@ -191,7 +200,6 @@ pub fn stepIn(comptime T: type, items: []const T, current: T, forward: bool) T {
 }
 
 const Keys = []const rl.KeyboardKey;
-// The arrow first, then its WASD letter.
 pub const direction_keys = struct {
     pub const up: Keys = &.{ .up, .w };
     pub const down: Keys = &.{ .down, .s };
@@ -219,7 +227,8 @@ fn anyPressed(keys: Keys) bool {
 
 pub fn keyAxis(pos: Keys, neg: Keys) f32 {
     var total: f32 = 0;
-    for (pos, neg) |p, n| total += @floatFromInt(axisStep(rl.isKeyDown(p), rl.isKeyDown(n)));
+    for (pos) |key| total += @floatFromInt(@intFromBool(rl.isKeyDown(key)));
+    for (neg) |key| total -= @floatFromInt(@intFromBool(rl.isKeyDown(key)));
     return std.math.clamp(total, -1, 1);
 }
 
@@ -237,7 +246,6 @@ fn inputBools(comptime skip: []const []const u8) []const [:0]const u8 {
 }
 const merged_fields = inputBools(&.{"guard_pressed"});
 const action_fields = inputBools(&.{ "run", "guard_pressed" });
-// MenuInput fields set by a press of the binding with the same name.
 const menu_presses = .{ "panel", "model", "part", "pattern", "tune", "confirm", "back", "pause" };
 pub const directions = .{ "up", "down", "left", "right" };
 
@@ -247,6 +255,14 @@ fn desktopDirections(m: *MenuInput, editing: bool, pressed: anytype, down: anyty
         const keys = if (editing) bound[0..1] else bound;
         @field(m, d) = pressed(keys);
         @field(m, d ++ "_held") = down(keys);
+    }
+}
+
+fn desktopMenuPresses(menu: *MenuInput, editing: bool, ctrl: bool, pressed: anytype) void {
+    inline for (menu_presses) |name| {
+        const key = @field(bindings, name).key;
+        const copying = editing and ctrl and key == @import("editor.zig").keys.copy.key;
+        @field(menu, name) = !copying and pressed(key);
     }
 }
 
@@ -281,6 +297,7 @@ pub const Controls = struct {
                 .run = shift,
                 .toggle_lock = rl.isKeyPressed(bindings.lock.key) or rl.isMouseButtonPressed(.middle),
                 .cycle_target = axisStep(rl.isKeyPressed(bindings.target.next.key) or wheel < 0, rl.isKeyPressed(bindings.target.previous.key) or wheel > 0),
+                .interact = rl.isKeyPressed(bindings.interact.key),
                 .heal = rl.isKeyPressed(bindings.heal.key),
             },
             .menu = .{
@@ -295,7 +312,7 @@ pub const Controls = struct {
             .restart = rl.isKeyPressed(bindings.restart.key),
         };
         desktopDirections(&frame.menu, editing, anyPressed, anyDown);
-        inline for (menu_presses) |name| @field(frame.menu, name) = rl.isKeyPressed(@field(bindings, name).key);
+        desktopMenuPresses(&frame.menu, editing, rl.isKeyDown(.left_control) or rl.isKeyDown(.right_control), rl.isKeyPressed);
         if (mouse_light or mouse_guard) {
             const window = @import("render_target.zig").windowPixels();
             const cursor = settings.curvePointer(rl.getMousePosition(), window.x, window.y);
@@ -458,6 +475,7 @@ fn padActions(move: sim.V, aim: sim.V, buttons: anytype) Frame {
             .parry = buttons.pressed(bindings.parry.button),
             .guard = buttons.down(bindings.guard.button),
             .roll = buttons.pressed(bindings.roll.button),
+            .interact = buttons.pressed(bindings.interact.button),
             .heal = buttons.pressed(bindings.heal.button),
         },
         .dodge_down = buttons.down(bindings.roll.button),
@@ -583,6 +601,21 @@ test "editor pan letters cannot add or suppress menu edges" {
     var c = Controls{};
     const combined = c.combine(desktop, .{ .menu = .{ .up = true } });
     try std.testing.expect(combined.menu.up);
+}
+
+test "the editor copy chord leaves panel switching to a plain key or a controller" {
+    const Keyboard = struct {
+        fn pressed(key: rl.KeyboardKey) bool {
+            return key == bindings.panel.key;
+        }
+    };
+    var desktop = Frame{};
+    desktopMenuPresses(&desktop.menu, true, false, Keyboard.pressed);
+    try std.testing.expect(desktop.menu.panel);
+    desktopMenuPresses(&desktop.menu, true, true, Keyboard.pressed);
+    try std.testing.expect(!desktop.menu.panel);
+    var controls = Controls{};
+    try std.testing.expect(controls.combine(desktop, .{ .menu = .{ .panel = true } }).menu.panel);
 }
 
 test "overlapping guard bindings require a full release before the next guard edge" {
@@ -756,7 +789,6 @@ test "controller-only menu and combat drive the selected XInput motors through i
     const up = @intFromEnum(Button.@"D-pad up");
     const down = @intFromEnum(Button.@"D-pad down");
     const right = @intFromEnum(Button.@"D-pad right");
-    // Select Pixel, edit its second slider, visit Controls, then start the fight.
     for ([_]u16{ confirm, down, right, confirm, down, 0, down, right, back, down, confirm, back, up, 0, up, confirm }) |buttons| {
         const frame = Pad.sample(&c, buttons, 0);
         try std.testing.expect(!ui.update(frame.menu, true, mouse, size, sim.tick));

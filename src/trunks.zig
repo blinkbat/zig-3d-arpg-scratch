@@ -11,12 +11,14 @@ const toByte = @import("arena.zig").toByte;
 const between = @import("arena.zig").between;
 
 // A tilt of `angle` radians toward the compass bearing `toward`, about a foot on the floor.
+pub const bush_scale: f32 = 0.42;
+
 pub const Lean = struct {
     angle: f32 = 0,
     toward: f32 = 0,
 
     pub fn degrees(angle: f32, toward: f32) Lean {
-        return .{ .angle = std.math.degreesToRadians(angle), .toward = std.math.degreesToRadians(toward) };
+        return .{ .angle = std.math.degreesToRadians(angle), .toward = std.math.degreesToRadians(@rem(toward, 360)) };
     }
 
     // `d` is relative to the foot.
@@ -35,6 +37,11 @@ pub const Lean = struct {
         const d = l.apply(v(p.x - foot_x, p.y - masonry.floor_y, p.z - foot_z));
         return v(foot_x + d.x, masonry.floor_y + d.y, foot_z + d.z);
     }
+
+    pub fn afterTurn(l: Lean, turn: masonry.Turn, d: V) V {
+        const xz = turn.apply(d.x, d.z);
+        return l.apply(v(xz.x, d.y, xz.y));
+    }
 };
 
 pub const Tree = struct {
@@ -43,6 +50,7 @@ pub const Tree = struct {
     scale: f32,
     seed: u64,
     snag: bool,
+    bush: bool = false,
     turn: masonry.Turn = .{},
     lean: Lean = .{},
     // Raises the grown tree; `grow` stays on the floor and callers shift by it.
@@ -61,16 +69,9 @@ pub const Tree = struct {
         return std.meta.eql(t.turn, masonry.Turn{}) and t.lean.angle == 0;
     }
 
-    // A turn about the trunk axis, then the lean.
     pub fn pose(t: Tree, p: V) V {
-        const o = t.turn.apply(p.x - t.x, p.z - t.z);
-        return t.lean.about(t.x, t.z, v(t.x + o.x, p.y, t.z + o.y));
-    }
-
-    pub fn unpose(t: Tree, p: V) V {
-        const q = (Lean{ .angle = -t.lean.angle, .toward = t.lean.toward }).about(t.x, t.z, p);
-        const o = t.turn.undo(q.x - t.x, q.z - t.z);
-        return v(t.x + o.x, q.y, t.z + o.y);
+        const foot = v(t.x, masonry.floor_y, t.z);
+        return vec.vector3Add(foot, t.lean.afterTurn(t.turn, vec.vector3Subtract(p, foot)));
     }
 };
 
@@ -103,7 +104,7 @@ pub fn support(dx: f32, dz: f32) f32 {
     return most;
 }
 
-const max_nodes = 8;
+pub const max_nodes = 8;
 const Node = struct { p: V, r: f32 };
 pub const Limb = struct {
     nodes: [max_nodes]Node = undefined,
@@ -132,8 +133,6 @@ pub fn heading(azimuth: f32, elevation: f32) V {
 
 pub const Growth = struct {
     trunk: Limb,
-    // `trunk` before yaw and lean; branches grow from it and are posed with the rest of the crown.
-    upright: Limb,
     prng: Random.DefaultPrng,
     sample: [2]u8,
     leaf_sample: [2]u8,
@@ -152,13 +151,11 @@ pub fn grow(t: Tree, shared: gen.Recipes) Growth {
     var bearing: f32 = 0;
     var limb = if (t.snag) snag(t, r, recipes.snag) else leafy(t, r, recipes.tree, &bearing);
     pin(t, &limb);
-    var posed = limb;
     if (!t.upright()) {
-        for (posed.nodes[0..posed.len]) |*node| node.p = t.pose(node.p);
-        pin(t, &posed);
-        for (limb.nodes[0..limb.len], posed.nodes[0..posed.len]) |*node, at| node.p = t.unpose(at.p);
+        for (limb.nodes[0..limb.len]) |*node| node.p = t.pose(node.p);
+        pin(t, &limb);
     }
-    return .{ .trunk = posed, .upright = limb, .prng = prng, .seed = seed, .sample = sample, .leaf_sample = leaves, .bearing = bearing };
+    return .{ .trunk = limb, .prng = prng, .seed = seed, .sample = sample, .leaf_sample = leaves, .bearing = bearing };
 }
 
 // The basal flare contains the entire bole at walking height. Bending and leaning resume above it.
@@ -177,6 +174,25 @@ fn pin(t: Tree, limb: *Limb) void {
     }
 }
 
+test "large lean bearings give the same pose as their compass bearing" {
+    const bearing: f32 = -3_600_000_256;
+    try std.testing.expectEqual(Lean.degrees(4, @rem(bearing, 360)).apply(v(0, 2, 0)), Lean.degrees(4, bearing).apply(v(0, 2, 0)));
+}
+
+test "trunk height changes the tip and bough height changes the lower attachment independently" {
+    const t = Tree{ .x = 0, .z = 0, .scale = 1, .seed = 71, .snag = false };
+    const low = grow(t, .{ .tree = .{ .bough_height = .low } }).trunk;
+    const high = grow(t, .{ .tree = .{ .bough_height = .high } }).trunk;
+    const tall = grow(t, .{ .tree = .{ .trunk_height = .tall } }).trunk;
+    try std.testing.expectApproxEqAbs(low.tip().y, high.tip().y, 0.0001);
+    try std.testing.expect(high.nodes[2].p.y > low.nodes[2].p.y + 0.3);
+    try std.testing.expect(tall.tip().y > low.tip().y + 0.8);
+    var bush = t;
+    bush.bush = true;
+    bush.scale = bush_scale;
+    try std.testing.expect(grow(bush, .{}).trunk.tip().y < low.tip().y * 0.35);
+}
+
 test "a tree leaning 4 degrees keeps its trunk foot at its site and tips its crown toward the lean" {
     const upright = Tree{ .x = 3, .z = -2, .scale = 1, .seed = 77, .snag = false };
     var leaning = upright;
@@ -192,17 +208,6 @@ test "a tree leaning 4 degrees keeps its trunk foot at its site and tips its cro
     const tip_height = before.tip().y - masonry.floor_y;
     const shift = after.tip().x - before.tip().x;
     try std.testing.expectApproxEqAbs(tip_height * @sin(leaning.lean.angle), shift, 0.05);
-}
-
-test "a leaning, turned tree's crown roots pose onto its pinned trunk" {
-    for ([_]bool{ false, true }) |is_snag| {
-        var t = Tree{ .x = 3, .z = -2, .scale = 1.2, .seed = 41, .snag = is_snag, .turn = .of(30) };
-        t.lean = .degrees(25, 120);
-        const g = grow(t, .{});
-        for (g.trunk.nodes[0..g.trunk.len], g.upright.nodes[0..g.upright.len]) |node, root| {
-            try std.testing.expect(vec.vector3Distance(node.p, t.pose(root.p)) < 1e-4);
-        }
-    }
 }
 
 const Stem = struct {
@@ -253,10 +258,16 @@ fn leafy(t: Tree, r: Random, style: gen.Tree, bearing: *f32) Limb {
     bearing.* = lean;
     const base = stemBase(t);
     var trunk = Limb{};
-    const length = between(r, 3.0, 3.8) * t.scale;
+    const height: f32 = switch (style.trunk_height) { .short => 0.68, .medium => 1, .tall => 1.4 };
+    const length = between(r, 3.0, 3.8) * t.scale * height * (if (t.bush) @as(f32, 0.58) else 1);
     const tilt = between(r, 0.1, 0.3);
     _ = leafy_stem.climb(&trunk, t, r, base, length, lean, tilt);
+    const flare = trunk.nodes[1].p.y;
+    const span = trunk.tip().y - flare;
+    const shift: f32 = switch (style.bough_height) { .low => -0.75, .middle => 0, .high => 0.75 };
     for (trunk.nodes[0..trunk.len]) |*node| {
+        const fraction = std.math.clamp((node.p.y - flare) / span, 0, 1);
+        node.p.y += shift * span * fraction * (1 - fraction);
         const y = node.p.y - base.y;
         switch (style.trunk) {
             .bent => {},

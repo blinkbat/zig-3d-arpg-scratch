@@ -6,6 +6,7 @@ const melee = @import("melee.zig");
 const V = rl.Vector3;
 const v = V.init;
 const vm = rl.math;
+const along = paper.along;
 const tau: f32 = std.math.tau;
 
 const gel = wardrobe.Part.gel.pigment();
@@ -30,6 +31,8 @@ pub const Pose = struct {
     lean: f32 = 0,
     reach: f32 = 1,
     jiggle: f32 = 0,
+    // 1 with the eye shut.
+    shut: f32 = 0,
     clock: f32 = 0,
     fitting: @import("wardrobe.zig").Fitting = .{},
 
@@ -68,7 +71,6 @@ fn hash(i: i32, j: i32) f32 {
     return @as(f32, @floatFromInt(h & 0xffff)) / 0xffff * 2 - 1;
 }
 
-// The gel shell stands well outside the veins and eye so it reads as a body they float in.
 const gel_spread: f32 = 1.25;
 const gel_rise: f32 = 1.15;
 const lump_depth: f32 = 0.11;
@@ -94,11 +96,45 @@ fn veinInset(step: usize) f32 {
     return if (step == 0) vein_root_inset else vein_inset;
 }
 
+const Dome = struct {
+    radial: f32,
+    flank: f32,
+    x: f32,
+    z: f32,
+    height: f32,
+
+    fn init(phi: f32, theta: f32, lump: f32) Dome {
+        return .{
+            .radial = std.math.pow(f32, @max(0, @sin(phi)), 0.55),
+            .flank = 1 + lump + flank_bulge * @cos(theta + flank_phase),
+            .x = @cos(theta),
+            .z = @sin(theta),
+            .height = 1 - @cos(phi),
+        };
+    }
+
+    fn point(d: Dome, p: Pose, inset: f32) V {
+        const r = p.bodyRadius() * d.radial * d.flank * inset;
+        return v(r * d.x, p.height() * d.height * 0.5, r * d.z);
+    }
+};
+
+const shell_lattice = grid: {
+    @setEvalBranchQuota(50_000);
+    var grid: [rows + 1][segments]Dome = undefined;
+    for (&grid, 0..) |*row, ring| {
+        const phi = std.math.pi * @as(f32, @floatFromInt(ring)) / rows;
+        for (row, 0..) |*sample, k| {
+            const theta = tau * @as(f32, @floatFromInt(k)) / segments;
+            const lump = if (ring == 0 or ring == rows) 0 else lump_depth * hash(@intCast(ring), @intCast(k));
+            sample.* = .init(phi, theta, lump);
+        }
+    }
+    break :grid grid;
+};
+
 fn surface(p: Pose, ring: usize, segment: usize) V {
-    const phi = std.math.pi * @as(f32, @floatFromInt(ring)) / rows;
-    const theta = tau * @as(f32, @floatFromInt(segment % segments)) / segments;
-    const lump = if (ring == 0 or ring == rows) 0 else lump_depth * hash(@intCast(ring), @intCast(segment % segments));
-    var point = domePoint(p, phi, theta, lump, gel_spread);
+    var point = shell_lattice[ring][segment % segments].point(p, gel_spread);
     point.y *= gel_rise;
     return point;
 }
@@ -108,8 +144,7 @@ fn surfaceAt(p: Pose, phi: f32, theta: f32, inset: f32) V {
 }
 
 fn domePoint(p: Pose, phi: f32, theta: f32, lump: f32, inset: f32) V {
-    const r = p.bodyRadius() * std.math.pow(f32, @max(0, @sin(phi)), 0.55) * (1 + lump + flank_bulge * @cos(theta + flank_phase)) * inset;
-    return v(r * @cos(theta), p.height() * (1 - @cos(phi)) * 0.5, r * @sin(theta));
+    return Dome.init(phi, theta, lump).point(p, inset);
 }
 
 const Map = struct {
@@ -170,15 +205,18 @@ fn eye(p: Paper, tell: bool) void {
     const across = frame.x;
     const up = frame.y;
     const big = 0.15 * size;
-    const rim = paper.section(12, center, across, vm.vector3Add(up, vm.vector3Scale(out, -0.2)), big, big * 0.95);
-    const dome = vm.vector3Add(center, vm.vector3Scale(out, 0.05 * size));
+    const tipped = along(up, out, -0.2);
+    const rim = paper.section(12, center, across, tipped, big, big * 0.95);
+    const dome = along(center, out, 0.05 * size);
     ink.fan(dome, &rim, sclera);
-    const iris_center = vm.vector3Add(center, vm.vector3Scale(out, iris_lift * size));
+    const iris_center = along(center, out, iris_lift * size);
     const pupil_rim = paper.section(10, iris_center, across, up, 0.55 * big, 0.6 * big);
-    ink.fan(vm.vector3Add(iris_center, vm.vector3Scale(out, 0.006)), &pupil_rim, if (tell) iris_tell else iris);
-    const shine = vm.vector3Add(vm.vector3Add(iris_center, vm.vector3Scale(out, 0.012)), vm.vector3Add(vm.vector3Scale(across, 0.2 * big), vm.vector3Scale(up, 0.25 * big)));
+    ink.fan(along(iris_center, out, 0.006), &pupil_rim, if (tell) iris_tell else iris);
+    const shine = vm.vector3Add(along(iris_center, out, 0.012), vm.vector3Add(vm.vector3Scale(across, 0.2 * big), vm.vector3Scale(up, 0.25 * big)));
     const s = 0.16 * big;
-    ink.quad(vm.vector3Add(shine, vm.vector3Scale(across, -s)), vm.vector3Add(shine, vm.vector3Scale(up, -s)), vm.vector3Add(shine, vm.vector3Scale(across, s)), vm.vector3Add(shine, vm.vector3Scale(up, s)), glint);
+    ink.quad(along(shine, across, -s), along(shine, up, -s), along(shine, across, s), along(shine, up, s), glint);
+    const lid = paper.lid(12, along(center, out, iris_lift * size + 0.018), across, tipped, big, big * 0.95, p.map.pose.shut);
+    ink.fan(lid.center, &lid.edge, gel_shade);
 }
 
 // Veins and the eye are opaque; the gel is drawn after them as a translucent shell.
@@ -229,7 +267,7 @@ test "every slime size keeps its eye and veins inside the gel at rest" {
             }
         }.inner;
         const eye_rim = surfaceAt(pose, eye_phi, eye_theta, eye_inset);
-        const bulge = @sqrt(eye_rim.x * eye_rim.x + eye_rim.z * eye_rim.z) + iris_lift * size;
+        const bulge = @import("arena.zig").lengthXZ(eye_rim) + iris_lift * size;
         try std.testing.expect(bulge < shell(pose, eye_phi));
         for (0..vein_steps) |i| {
             const phi = veinPhi(i);

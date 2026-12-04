@@ -61,7 +61,13 @@ pub fn blend(a: Stroke, b: Stroke, u: f32) Stroke {
     return heroPose(rl.math.vector3Lerp(a.grip(), b.grip(), u), std.math.lerp(a.yaw, b.yaw, u), std.math.lerp(a.pitch, b.pitch, u), std.math.lerp(a.roll, b.roll, u));
 }
 
-pub const ease = arena.ease;
+const ease = arena.ease;
+const ramp = arena.ramp;
+
+pub fn plunge(t: f32, from: f32) f32 {
+    const u = ramp(t, from, 1);
+    return u * u;
+}
 
 const rad = std.math.degreesToRadians;
 const mul = rl.math.matrixMultiply;
@@ -116,7 +122,8 @@ pub const Rotation = struct {
     }
 
     pub fn yaw(r: Rotation, a: V) V {
-        return v(a.x * r.c + a.z * r.s, a.y, a.z * r.c - a.x * r.s);
+        const turned = @import("masonry.zig").Turn.apply(.{ .c = r.c, .s = r.s }, a.x, a.z);
+        return v(turned.x, a.y, turned.y);
     }
 };
 
@@ -147,7 +154,7 @@ const SwordArm = struct {
         const rest_axis = transform(carry.axis(), inverse_rest);
         const dir = rl.math.vector3Normalize(transform(rl.math.vector3Lerp(rest_axis, blade_axis, weight), held));
         const yaw = std.math.atan2(dir.x, dir.z);
-        const pitch = std.math.atan2(dir.y, @sqrt(dir.x * dir.x + dir.z * dir.z));
+        const pitch = std.math.atan2(dir.y, arena.lengthXZ(dir));
         var s = heroPose(rl.math.vector3Lerp(carry.grip(), hand, weight), yaw, pitch, 0);
         const rest_edge = transform(carry.edgeDirection(), inverse_rest);
         const across = transform(rl.math.vector3Lerp(rest_edge, blade_edge, weight), held);

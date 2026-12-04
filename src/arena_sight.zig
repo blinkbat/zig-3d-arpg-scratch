@@ -7,7 +7,7 @@ const v = V.init;
 const Block = arena.Block;
 const Tree = wood.Tree;
 const floor_y = arena.floor_y;
-const max_blocks = arena.max_blocks;
+const max_blocks = arena.max_sight_blocks;
 const max_trees = arena.max_trees;
 const ease = arena.ease;
 
@@ -15,6 +15,10 @@ pub const ground_feather: f32 = 0.13;
 pub const sight_source_radius: f32 = 1.55;
 pub const feather_ratio: f32 = 0.65;
 pub const feather_cap: f32 = 0.32;
+
+pub fn spansEye(bottom: f32, top: f32, eye: f32) bool {
+    return bottom <= eye and eye < top;
+}
 
 fn transmission(occlusion: f32) f32 {
     return ease(1 - occlusion, 0, 1);
@@ -123,63 +127,109 @@ const SightLine = struct {
 
 pub const Coverage = struct { ground: f32 = 1, object: f32 = 1 };
 
+pub const SightSource = union(enum) {
+    observer,
+    brazier: usize,
+
+    pub const count = 1 + arena.max_braziers;
+
+    pub fn index(self: SightSource) usize {
+        return switch (self) {
+            .observer => 0,
+            .brazier => |i| i + 1,
+        };
+    }
+};
+
 pub const Geometry = struct {
+    area: *arena.Arena,
+    trunk_tops: []const f32,
+
+    pub fn atEye(self: Geometry, eye: f32, source: SightSource) EyeSection {
+        return .{ .eye = eye, .blocks = self.area.sightBlocksAt(eye, source), .trees = self.area.trees(), .trunk_tops = self.trunk_tops };
+    }
+
+    pub fn sightEye(self: Geometry, a: V) f32 {
+        return floor_y + self.area.groundMap().eye(a.x, a.z);
+    }
+
+    pub fn sightTransmission(self: Geometry, a: V, b: V) Coverage {
+        return self.sightTransmissionFrom(a, b, .observer);
+    }
+
+    pub fn sightTransmissionFrom(self: Geometry, a: V, b: V, source: SightSource) Coverage {
+        return self.atEye(self.sightEye(a), source).transmission(a, b);
+    }
+
+    pub fn sightCoverage(self: Geometry, a: V, b: V) f32 {
+        if (!self.area.groundMap().overlooks(.{ a.x, a.z }, .{ b.x, b.z })) return 0;
+        return self.sightTransmission(a, b).object;
+    }
+};
+
+pub const EyeSection = struct {
+    eye: f32,
     blocks: []const Block,
     trees: []const Tree,
     trunk_tops: []const f32,
-    ground: *const arena.terrain.Ground,
 
-    pub fn sightBlocks(self: Geometry, comptime axis: enum { x, z }, from: f32, to: f32) SightBlocks {
+    pub fn sightBlocks(self: EyeSection, comptime axis: arena.terrain.Axis, from: f32, to: f32) SightBlocks {
         const half = (to - from) * 0.5;
         const midpoint = from + half;
         const all = self.blocks;
         var candidates = SightBlocks.initEmpty(all.len + self.trees.len);
         for (all, 0..) |box, i| {
+            if (axis == .x and !spansEye(box.bottom, box.top, self.eye)) continue;
             const center = if (axis == .x) box.x else box.z;
             const extent = if (axis == .x) box.extentX() else box.extentZ();
             if (overlapsAxis(midpoint, half, center, extent + sight_source_radius)) Bits.set(&candidates.masks, i);
         }
         const first_tree = self.blocks.len;
         for (self.trees, 0..) |tree, i| {
+            if (axis == .x and !spansEye(floor_y + tree.lift, self.trunk_tops[i], self.eye)) continue;
             const center = if (axis == .x) tree.x else tree.z;
             if (overlapsAxis(midpoint, half, center, tree.footRadius() + sight_source_radius)) Bits.set(&candidates.masks, first_tree + i);
         }
         return candidates;
     }
 
-    pub fn sightEye(self: Geometry, a: V) f32 {
-        return floor_y + self.ground.eye(a.x, a.z);
-    }
-
-    pub fn gridSightCoverage(self: Geometry, a: V, b: V, candidates: *const SightBlocks) Coverage {
+    pub fn gridSightCoverage(self: EyeSection, a: V, b: V, candidates: *const SightBlocks) Coverage {
         var it = candidates.iterator();
         var i = it.next() orelse return .{};
         var line = SightLine.init(a, b);
         if (line.half_length < 0.001) return .{};
-        const eye = self.sightEye(a);
         const first_tree = self.blocks.len;
         while (true) {
-            if (i < first_tree) {
-                const box = self.blocks[i];
-                if (box.top > eye) line.consider(box);
-            } else if (self.trunk_tops[i - first_tree] > eye) line.considerTree(self.trees[i - first_tree]);
+            if (i < first_tree) line.consider(self.blocks[i]) else line.considerTree(self.trees[i - first_tree]);
             if (line.object >= 1 and line.ground >= 1) return .{ .ground = 0, .object = 0 };
             i = it.next() orelse break;
         }
         return line.coverage();
     }
 
-    pub fn sightTransmission(self: Geometry, a: V, b: V) Coverage {
+    pub fn transmission(self: EyeSection, a: V, b: V) Coverage {
         const candidates = self.sightBlocks(.x, a.x, b.x).intersectWith(self.sightBlocks(.z, a.z, b.z));
         return self.gridSightCoverage(a, b, &candidates);
     }
 
-    pub fn sightCoverage(self: Geometry, a: V, b: V) f32 {
-        if (!self.ground.overlooks(.{ a.x, a.z }, .{ b.x, b.z })) return 0;
-        return self.sightTransmission(a, b).object;
-    }
-
 };
+
+test "sight masks retain only blockers at the eye's height" {
+    const post = Block{ .x = 0, .z = 2, .w = 0.30, .d = 0.30, .bottom = 0, .top = 1 };
+    const tree = Tree{ .x = 0, .z = 3, .scale = 1, .seed = 0, .snag = false, .lift = 2 };
+    var section = EyeSection{ .eye = 0, .blocks = &.{post}, .trees = &.{tree}, .trunk_tops = &.{3} };
+    const a = v(0, 0, 0);
+    const b = v(0, 0, 6);
+    for ([_]f32{ -1, 0, 1, floor_y + tree.lift, 3 }, [_]u64{ 0, 1, 0, 2, 0 }) |eye, bits| {
+        section.eye = eye;
+        const mask = section.sightBlocks(.x, a.x, b.x).intersectWith(section.sightBlocks(.z, a.z, b.z));
+        try std.testing.expectEqual(bits, mask.masks[0]);
+        var line = SightLine.init(a, b);
+        if (bits == 1) line.consider(post);
+        if (bits == 2) line.considerTree(tree);
+        try std.testing.expectEqual(line.coverage(), section.gridSightCoverage(a, b, &mask));
+    }
+}
 
 test "a post casts a dense contact shadow and a wider penumbra behind it" {
     const source = v(0, 0, 0);

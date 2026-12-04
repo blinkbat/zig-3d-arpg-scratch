@@ -96,7 +96,7 @@ const tube = struct {
         \\
     ;
 };
-const film_fragment = render_target.afterVersion(@embedFile("retro.frag"), render_target.luma_glsl ++ tube.glsl);
+const film_fragment = render_target.glsl(render_target.luma_glsl ++ tube.glsl ++ @embedFile("retro.frag"));
 
 pub const Settings = struct {
     preset: Filter = .original,
@@ -189,6 +189,13 @@ pub const Settings = struct {
         );
     }
 
+    pub fn projectWorld(s: *const Settings, world: rl.Vector3, camera: rl.Camera3D, size: rl.Vector2) rl.Vector2 {
+        const w = @round(size.x);
+        const h = @round(size.y);
+        const pixel = rl.getWorldToScreenEx(world, camera, @intFromFloat(w), @intFromFloat(h));
+        return s.curveProjection(pixel, w, h);
+    }
+
     pub fn curveProjection(s: *const Settings, pixel: rl.Vector2, w: f32, h: f32) rl.Vector2 {
         if (s.value(.curve) == 0 or w <= 0 or h <= 0) return pixel;
         var display = pixel;
@@ -254,7 +261,7 @@ const Film = struct {
     fn bind(f: *Film, s: *const Settings, size: Size, seconds: f32) void {
         if (!std.meta.eql(f.size, size)) {
             const res = rl.Vector2.init(@floatFromInt(size.width), @floatFromInt(size.height));
-            rl.setShaderValue(f.shader, f.uniforms.get(.resolution), &res, .vec2);
+            f.uniforms.put(f.shader, .resolution, res);
             f.size = size;
         }
         for (std.enums.values(EffectUniform)) |uniform| {
@@ -264,7 +271,7 @@ const Film = struct {
             if (effect == .curve) f.effects.put(f.shader, uniform, tube.coefficients(strength)) else f.effects.put(f.shader, uniform, strength);
         }
         f.applied = s.values;
-        if (s.value(.vhs) > 0 or s.value(.grain) > 0) rl.setShaderValue(f.shader, f.uniforms.get(.time), &seconds, .float);
+        if (s.value(.vhs) > 0 or s.value(.grain) > 0) f.uniforms.put(f.shader, .time, seconds);
         rl.beginShaderMode(f.shader);
     }
 };
@@ -340,7 +347,7 @@ pub const Screen = struct {
             const film = &s.film.?;
             film.bind(settings, .{ .width = texture.width, .height = texture.height }, seconds);
             if (settings.value(.depth_blur) > 0) {
-                rl.setShaderValue(film.shader, film.uniforms.get(.lens), &s.lens, .vec4);
+                film.uniforms.put(film.shader, .lens, s.lens);
                 rl.setShaderValueTexture(film.shader, film.uniforms.get(.sceneDepth), s.target.?.depth);
             }
         }
@@ -372,7 +379,6 @@ test "raster sizes fit the window and preserve target framing" {
         for ([_]f32{ 0, 0.15, 0.35, 0.45, 0.7, 1 }) |strength| {
             const t = w.raster(strength);
             try std.testing.expect(t.width > 0 and t.height > 0 and t.height <= w.height);
-            try std.testing.expectApproxEqAbs(1 / w.aspect(), (1 / t.aspect()) * (t.aspect() / w.aspect()), 1e-6);
             try std.testing.expect(@abs(t.aspect() - w.aspect()) <= 0.5 / @as(f32, @floatFromInt(t.height)) + 1e-6);
         }
     }

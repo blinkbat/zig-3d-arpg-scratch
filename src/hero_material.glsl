@@ -32,9 +32,11 @@ int bandPart(int band) {
 
 int stoneMaterial(float alpha) {
     int cut = int(alpha * 255.0 + 0.5);
-    return cut < maxCuts ? partCount + cut : stonePart;
+    return cut == uncutAlpha ? stonePart : partCount + cut;
 }
 
+// Keeps firelight finite at its source.
+const float fireSoftening = 0.4;
 const float paperScale = 0.75;
 vec2 grainUV(vec2 uv, int band) {
     if (band < propBandStart) return uv * paperScale;
@@ -73,7 +75,7 @@ vec3 tileInk(ivec2 cell, int pattern) {
     if ((seed & 2u) != 0u) cell.x = -cell.x;
     cell += ivec2(int((seed >> 3) & 7u), int((seed >> 6) & 7u));
     cell &= ivec2(tileSide - 1);
-    int ink = (clothRows[pattern * tileSide + cell.y] >> (2 * cell.x)) & 3;
+    int ink = (clothRows[pattern * tileSide + cell.y] >> (inkBits * cell.x)) & inkMask;
     return stains[ink];
 }
 
@@ -83,7 +85,6 @@ vec2 materialCoords(int part, int band, vec2 uv, vec3 position, vec3 n) {
     return face.y > 0.9 ? position.xz : (face.x > face.z ? position.zy : position.xy);
 }
 
-// Smoothly blends the corner hashes of each lattice cell, each masked to `levels`.
 float latticeNoise(vec2 at, uint levels) {
     ivec2 cell = ivec2(floor(at));
     vec2 f = fract(at);
@@ -174,14 +175,13 @@ vec3 polishedSteel(vec3 tint, vec2 uv, vec3 n, vec3 viewDir, vec3 lightDir,
     float sweep = reflection.x * 0.65 + reflection.y * 0.3 + uv.y + bandLocal(uv, steelBand).x * 0.7;
     float stripe = 1.0 - smoothstep(0.025, 0.115, abs(fract(sweep + 0.5) - 0.5));
     float spec = pow(max(dot(reflection, lightDir), 0.0), 32.0);
-    float fire = pow(max(dot(reflection, normalize(toLamp)), 0.0), 10.0) / (0.4 + dot(toLamp, toLamp));
+    float fire = pow(max(dot(reflection, normalize(toLamp)), 0.0), 10.0) / (fireSoftening + dot(toLamp, toLamp));
     float polish = float(patchHash(ivec2(floor(bandLocal(uv, steelBand) * 3.0))) & 255u) / 255.0;
     vec3 steelGlow = (0.98 + 0.04 * polish) * tint * vec3(0.38, 0.42, 0.46);
     return steelGlow + tint * skyColor * (0.40 + 0.95 * sky + 0.7 * horizon + 1.75 * stripe)
          + keyColor * spec * 2.5 + vec3(1.0, 0.55, 0.20) * fire;
 }
 
-const float mossTexels = 4.5;
 
 // Seeded clumps, `density` per meter: lit crowns and dark loam in the gaps between them.
 float tuftShade(vec2 at, float density) {
@@ -196,15 +196,13 @@ float tuftShade(vec2 at, float density) {
         float reach = 0.45 + 0.3 * float((h >> 16) & 255u) / 255.0;
         nearest = min(nearest, distance(q, crown) / reach);
     }
-    return mix(1.14, 0.68, smoothstep(0.3, 1.0, nearest));
+    return mix(1.065, 0.90, smoothstep(0.3, 1.0, nearest));
 }
 
 vec3 groundCover(int cover, vec2 world) {
     int part = coverParts[cover];
-    float scale = patternScale(part, part);
-    vec2 texel = (floor(world * scale) + 0.5) / scale;
-    float shade = latticeNoise(vec2(ivec2(floor(world * mossTexels))) / 23.0, 0xffffffffu);
-    vec3 tone = baseDye[part] / 255.0 * mix(0.96, 1.045, shade) * tuftShade(texel, coverTufts[cover]);
+    float shade = 0.72 * smoothNoise(world * 0.56) + 0.28 * smoothNoise(world * 1.7);
+    vec3 tone = baseDye[part] / 255.0 * mix(0.87, 1.13, shade) * tuftShade(world, coverTufts[cover]);
     return dyedMaterial(tone, world, part, part, vec2(0));
 }
 
@@ -223,7 +221,6 @@ struct PartLight {
 
 const vec3 lampSheen = vec3(1.0, 0.80, 0.58);
 
-// Steel, the gas sac and the bloat's eye finish differently from the lit material.
 vec3 specialPart(vec3 lit, vec3 glow, int part, int band, vec3 tint, vec2 uv, vec3 n, PartLight light) {
     if (band == steelBand) return polishedSteel(tint, uv, n, light.view, light.key, light.keyColor, light.sky, light.toLamp);
     if (part == sacPart) {

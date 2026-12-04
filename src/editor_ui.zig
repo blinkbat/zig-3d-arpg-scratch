@@ -5,7 +5,6 @@ const gen = @import("generation.zig");
 const v2 = rl.Vector2.init;
 const col = rl.Color.init;
 
-// The editor's chrome is the HUD drawn at this size.
 pub const zoom: f32 = 0.75;
 
 pub fn view(size: rl.Vector2) hud.View {
@@ -30,7 +29,6 @@ pub fn inspectorX(v: hud.View) f32 {
     return v.w - inspector + rail_x;
 }
 
-// Between the rail and the inspector, where the map or the isolated model shows.
 pub fn inViewport(v: hud.View, x: f32) bool {
     return x > rail and x < v.w - inspector;
 }
@@ -101,11 +99,14 @@ pub fn text(font: rl.Font, s: [:0]const u8, x: f32, y: f32, size: f32, color: rl
     rl.drawTextEx(font, s, v2(x, y), size, 0, color);
 }
 
+pub fn lines(font: rl.Font, rows: [2][:0]const u8, x: f32, y: f32, size: f32, color: rl.Color) void {
+    for (rows, 0..) |s, i| text(font, s, x, y + 22 * @as(f32, @floatFromInt(i)), size, color);
+}
+
 pub fn centeredX(font: rl.Font, box: rl.Rectangle, s: [:0]const u8, size: f32) f32 {
     return box.x + (box.width - hud.width(font, s, size, 0)) / 2;
 }
 
-// Right-aligned inside `box`, `inset` from its right edge.
 pub fn textRight(font: rl.Font, s: [:0]const u8, box: rl.Rectangle, inset: f32, y: f32, size: f32, color: rl.Color) void {
     text(font, s, box.x + box.width - inset - hud.width(font, s, size, 0), y, size, color);
 }
@@ -141,9 +142,14 @@ pub fn choiceRect(v: hud.View, top: f32, i: usize) rl.Rectangle {
 const choice_pitch = 55;
 const choice_height = 50;
 
-// A row whose option steps back from a click on its left half and forward from its right half.
 pub fn choiceRow(font: rl.Font, box: rl.Rectangle, label: [:0]const u8, option: [:0]const u8, colors: RowColors) void {
     rl.drawRectangleRec(box, colors.fill);
+    if (box.height < choice_height) {
+        text(font, label, box.x + 6, box.y + 8, Size.caption, colors.ink);
+        text(font, option, box.x + box.width - 8 - hud.width(font, option, Size.value, 0), box.y + 6, Size.value, colors.ink);
+        hoverOutline(box);
+        return;
+    }
     text(font, label, box.x + 8, box.y + 3, Size.caption, colors.ink);
     text(font, option, centeredX(font, box, option, Size.section), box.y + 22, Size.section, colors.ink);
     text(font, "<", box.x + 9, box.y + 22, Size.value, colors.ink);
@@ -170,7 +176,6 @@ pub fn valueText(buf: []u8, step: f32, value: f32) [:0]const u8 {
     return (if (step >= 1) std.fmt.bufPrintZ(buf, "{d:.0}", .{value}) else std.fmt.bufPrintZ(buf, "{d:.2}", .{value})) catch unreachable;
 }
 
-// A value in `[lo, hi]` from a point on the track, and back.
 pub fn fromFraction(lo: f32, hi: f32, t: f32) f32 {
     return lo + t * (hi - lo);
 }
@@ -183,7 +188,6 @@ pub fn knob(track: rl.Rectangle, t: f32) void {
     hud.rect(track.x + track.width * t - 3, track.y - 5, 6, track.height + 10, pen);
 }
 
-// The bare track, its fill up to `t`, and the knob.
 pub fn gauge(track: rl.Rectangle, t: f32, fill: rl.Color) void {
     rl.drawRectangleRec(track, rule);
     hud.rect(track.x, track.y, track.width * t, track.height, fill);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const gpa = std.heap.page_allocator;
 const rl = @import("raylib");
 const arena = @import("arena.zig");
 const art = @import("art.zig");
@@ -16,8 +17,8 @@ const world_file = @import("world.zig");
 const terrain = @import("terrain.zig");
 
 fn groundOf(w: *const World) !*terrain.Ground {
-    const ground = try std.heap.page_allocator.create(terrain.Ground);
-    ground.build(w);
+    const ground = try gpa.create(terrain.Ground);
+    ground.buildSurface(w);
     return ground;
 }
 const World = world_file.World;
@@ -27,7 +28,10 @@ const gl = rl.gl;
 const paper = @import("paper.zig");
 pub const Vertex = paper.Vertex;
 // One placement's run of vertices; the editor hides an item while its object draws live.
-pub const Item = struct { center: V, radius: f32, first: u32, count: u32, id: u32 = world_file.unplaced_id, hidden: bool = false, footing: ?Footing = null };
+pub const Item = struct { center: V, radius: f32, first: u32, count: u32, id: u32 = world_file.unplaced_id, hidden: bool = false, footing: ?Footing = null, joint: Joint = .whole };
+const Joint = union(enum) { whole, segment: u8, crown: u8 };
+const max_tree_parts = 2 * trunk_mesh.max_nodes;
+const TreeParts = std.BoundedArray(Item, max_tree_parts);
 // The ground a plant's fog anchor was read from, so new terrain can tell whether it changed.
 pub const Footing = struct { window: terrain.Window, level: f32, sig: u64 };
 
@@ -62,12 +66,11 @@ test "orthographic culling keeps distant and edge-straddling items inside a wide
 }
 
 pub const Batch = struct {
-    vertices: []Vertex,
-    items: []Item,
+    vertices: []Vertex = &.{},
+    items: []Item = &.{},
     array: ?paper.VertexArray = null,
 
     fn take(b: *Builder, items: *std.ArrayListUnmanaged(Item)) !Batch {
-        const gpa = std.heap.page_allocator;
         const owned = try b.toOwned();
         errdefer gpa.free(owned);
         return .{ .vertices = owned, .items = try items.toOwnedSlice(gpa) };
@@ -81,14 +84,10 @@ pub const Batch = struct {
         batch.array = array;
     }
 
-    pub fn vao(batch: Batch) u32 {
-        return if (batch.array) |array| array.vao else 0;
-    }
-
     pub fn deinit(batch: Batch) void {
         if (batch.array) |array| array.deinit();
-        std.heap.page_allocator.free(batch.vertices);
-        std.heap.page_allocator.free(batch.items);
+        gpa.free(batch.vertices);
+        gpa.free(batch.items);
     }
 
     // Draws the whole batch once; the caller has bound the shader and its matrices.
@@ -107,7 +106,6 @@ pub const Batch = struct {
     }
 };
 
-// Consecutive items the view sees, merged into one draw.
 const SeenRuns = struct {
     items: []const Item,
     view: View,
@@ -128,21 +126,25 @@ const SeenRuns = struct {
 
 fn uploadOwned(vertices: *[]Vertex) !paper.VertexArray {
     const array = try paper.loadVertexArray(vertices.ptr, vertices.len, false);
-    std.heap.page_allocator.free(vertices.*);
+    gpa.free(vertices.*);
     vertices.* = &.{};
     return array;
 }
 
 pub const Mesh = struct {
-    ruins: Batch,
-    trees: Batch,
-    grass: Batch,
+    ruins: Batch = .{},
+    trees: Batch = .{},
+    grass: Batch = .{},
     recipes: gen.Recipes = .{},
     cuts: wardrobe.Cuts,
     world: World,
+    ground_serial: u64 = 0,
+
+    pub fn adoptTerrain(m: *Mesh, map: *const World) void {
+        m.world.terrain = map.terrain;
+    }
 
     fn buildRuins(w: *const World, ground: *const terrain.Ground, cuts: *const wardrobe.Cuts) !Batch {
-        const gpa = std.heap.page_allocator;
         var b = Builder{};
         defer b.list.deinit(gpa);
         var items = std.ArrayListUnmanaged(Item){};
@@ -163,7 +165,6 @@ pub const Mesh = struct {
     }
 
     fn buildTrees(w: *const World, ground: *const terrain.Ground, recipes: gen.Recipes, cuts: *const wardrobe.Cuts) !Batch {
-        const gpa = std.heap.page_allocator;
         var b = Builder{ .recipes = recipes };
         defer b.list.deinit(gpa);
         var items = std.ArrayListUnmanaged(Item){};
@@ -174,9 +175,6 @@ pub const Mesh = struct {
             const first = b.list.items.len;
             b.fitting = cuts.fitting(p);
             b.tree(arena.treeOf(p));
-            if (p.lift != 0) for (b.list.items[first..]) |*vertex| {
-                vertex.p.y += p.lift;
-            };
             var item = b.item(first, p.id);
             item.footing = try anchor(b.list.items[first..], ground, p.x, p.z);
             try items.append(gpa, item);
@@ -185,7 +183,6 @@ pub const Mesh = struct {
     }
 
     fn buildGrass(w: *const World, ground: *const terrain.Ground, style: gen.Grass, cuts: *const wardrobe.Cuts) !Batch {
-        const gpa = std.heap.page_allocator;
         var b = Builder{ .recipes = .{ .grass = style } };
         defer b.list.deinit(gpa);
         var items = std.ArrayListUnmanaged(Item){};
@@ -204,26 +201,45 @@ pub const Mesh = struct {
         return Batch.take(&b, &items);
     }
 
-    // CPU only, so a worker thread can bake while the main thread keeps drawing.
-    pub fn generate(w: *const World, recipes: gen.Recipes, cuts: *const wardrobe.Cuts) !Mesh {
-        var copy = try w.clone();
-        errdefer copy.deinit();
-        const ground = try groundOf(w);
-        defer std.heap.page_allocator.destroy(ground);
-        const trees = try buildTrees(w, ground, recipes, cuts);
+    pub fn snapshot(w: *const World, recipes: gen.Recipes, cuts: *const wardrobe.Cuts) !Mesh {
+        return .{ .world = try w.clone(), .recipes = recipes, .cuts = cuts.* };
+    }
+
+    pub fn generateBatches(mesh: *Mesh) !void {
+        const ground = try groundOf(&mesh.world);
+        defer gpa.destroy(ground);
+        try mesh.generateOn(ground);
+    }
+
+    fn generateOn(mesh: *Mesh, ground: *const terrain.Ground) !void {
+        const w = &mesh.world;
+        const trees = try buildTrees(w, ground, mesh.recipes, &mesh.cuts);
         errdefer trees.deinit();
-        const ruins = try buildRuins(w, ground, cuts);
+        const ruins = try buildRuins(w, ground, &mesh.cuts);
         errdefer ruins.deinit();
-        return .{ .ruins = ruins, .trees = trees, .grass = try buildGrass(w, ground, recipes.grass, cuts), .recipes = recipes, .cuts = cuts.*, .world = copy };
+        const grass = try buildGrass(w, ground, mesh.recipes.grass, &mesh.cuts);
+        for (mesh.batches()) |batch| batch.deinit();
+        mesh.trees = trees;
+        mesh.ruins = ruins;
+        mesh.grass = grass;
+        mesh.ground_serial = ground.serial;
+    }
+
+    pub fn generate(w: *const World, recipes: gen.Recipes, cuts: *const wardrobe.Cuts) !Mesh {
+        var mesh = try snapshot(w, recipes, cuts);
+        errdefer mesh.deinit();
+        try mesh.generateBatches();
+        return mesh;
     }
 
     pub fn upload(mesh: *Mesh) !void {
         for (mesh.batches()) |batch| try batch.upload();
     }
 
-    pub fn init(w: *const World, recipes: gen.Recipes, cuts: *const wardrobe.Cuts) !Mesh {
-        var mesh = try generate(w, recipes, cuts);
+    pub fn init(w: *const World, recipes: gen.Recipes, cuts: *const wardrobe.Cuts, ground: *const terrain.Ground) !Mesh {
+        var mesh = try snapshot(w, recipes, cuts);
         errdefer mesh.deinit();
+        try mesh.generateOn(ground);
         try mesh.upload();
         return mesh;
     }
@@ -232,7 +248,6 @@ pub const Mesh = struct {
         return .{ &m.ruins, &m.trees, &m.grass };
     }
 
-    // Whether `ground` would change the fog any baked plant takes from near its foot.
     pub fn footingMoved(m: *const Mesh, ground: *const terrain.Ground) bool {
         for ([_]*const Batch{ &m.trees, &m.grass }) |batch| for (batch.items) |item| {
             const f = item.footing orelse continue;
@@ -248,17 +263,18 @@ pub const Mesh = struct {
         };
     }
 
-    pub fn rebuild(m: *Mesh, w: *const World, cuts: *const wardrobe.Cuts) !void {
-        var next = try init(w, m.recipes, cuts);
+    pub fn rebuild(m: *Mesh, w: *const World, cuts: *const wardrobe.Cuts, ground: *const terrain.Ground) !void {
+        var next = try init(w, m.recipes, cuts, ground);
         errdefer next.deinit();
         m.deinit();
         m.* = next;
     }
 
-    pub fn apply(m: *Mesh, recipes: gen.Recipes) !bool {
+    pub fn apply(m: *Mesh, recipes: gen.Recipes, active_ground: *const terrain.Ground) !bool {
         if (std.meta.eql(m.recipes, recipes)) return false;
-        const ground = try groundOf(&m.world);
-        defer std.heap.page_allocator.destroy(ground);
+        const owned = if (m.ground_serial == active_ground.serial) null else try groundOf(&m.world);
+        defer if (owned) |ground| gpa.destroy(ground);
+        const ground = owned orelse active_ground;
         var trees = if (!recipes.sameTrunks(m.recipes)) try buildTrees(&m.world, ground, recipes, &m.cuts) else null;
         errdefer if (trees) |batch| batch.deinit();
         if (trees) |*batch| try batch.upload();
@@ -316,7 +332,6 @@ pub const Specimen = struct {
 
     pub fn init(kind: gen.Kind, recipes: gen.Recipes) !Specimen {
         var b = Builder{ .recipes = recipes };
-        const gpa = std.heap.page_allocator;
         errdefer b.list.deinit(gpa);
         switch (kind) {
             .tree, .snag => b.tree(specimenTree(kind == .snag)),
@@ -335,7 +350,7 @@ pub const Specimen = struct {
 
     pub fn deinit(s: Specimen) void {
         if (s.array) |array| array.deinit();
-        std.heap.page_allocator.free(s.vertices);
+        gpa.free(s.vertices);
     }
 
     pub fn upload(s: *Specimen) !void {
@@ -362,21 +377,33 @@ const Builder = struct {
     failed: bool = false,
 
     fn tree(b: *Builder, t: arena.Tree) void {
+        const parts = b.treeParts(t);
+        const transforms = treeMatrices(t, b.recipes, parts.constSlice());
+        for (parts.constSlice(), transforms.constSlice()) |part, matrix| {
+            for (b.list.items[part.first..][0..part.count]) |*vertex| vertex.p = vec.vector3Transform(vertex.p, matrix);
+        }
+        if (b.detail) |d| b.detail = b.span(d.first, d.count);
+    }
+
+    fn treeParts(b: *Builder, t: arena.Tree) TreeParts {
         const shared = b.recipes;
         b.recipes = shared.with(t.style);
         defer b.recipes = shared;
-        var growth = trunk_mesh.grow(t, shared);
+        const local = arena.Tree{ .x = 0, .z = 0, .scale = 1, .seed = t.seed, .snag = t.snag, .bush = t.bush, .style = t.style };
+        var growth = trunk_mesh.grow(local, shared);
         b.shoot_seed = growth.seed;
         b.sample = growth.sample;
         b.leaf_sample = growth.leaf_sample;
         b.detail = null;
         b.part = if (t.snag) .wood else .bark;
-        drawTrunk(b, &growth.trunk, b.part.color());
-        const crown = b.list.items.len;
-        if (t.snag) snag(b, t, growth.upright, growth.prng.random()) else leafy(b, t, growth.upright, growth.bearing, growth.prng.random());
-        if (t.upright()) return;
-        for (b.list.items[crown..]) |*vertex| vertex.p = t.pose(vertex.p);
-        if (b.detail) |d| b.detail = b.span(d.first, d.count);
+        var parts = TreeParts{};
+        drawTrunk(b, &growth.trunk, b.part.color(), &parts);
+        if (t.snag) snag(b, growth.trunk, local.radius(), growth.prng.random(), &parts) else leafy(b, growth.trunk, growth.bearing, growth.prng.random(), &parts);
+        return parts;
+    }
+
+    fn finishPart(b: *const Builder, parts: *TreeParts, first: usize, joint: Joint) void {
+        parts.appendAssumeCapacity(.{ .first = @intCast(first), .count = @intCast(b.list.items.len - first), .center = v(0, 0, 0), .radius = 0, .joint = joint });
     }
 
     fn ruin(b: *Builder, p: world_file.Placement) !void {
@@ -397,7 +424,7 @@ const Builder = struct {
 
     fn toOwned(b: *Builder) ![]Vertex {
         if (b.failed) return error.OutOfMemory;
-        return b.list.toOwnedSlice(std.heap.page_allocator);
+        return b.list.toOwnedSlice(gpa);
     }
 
     fn close(b: *const Builder, first: usize) Item {
@@ -422,7 +449,6 @@ const anchor_margin = terrain.cell + vision.cell_size;
 // No steeper than the sight circle's own falloff.
 const anchor_blend = vision.day_radius * vision.falloff_fraction;
 
-// The floor a plant part's fog follows: under it, and behind it on screen down to the plant's own ground.
 fn fogSamples(p: V, base: f32) [2][2]f32 {
     const eye = @import("game.zig").view_offset;
     const drop = p.y - base;
@@ -447,50 +473,58 @@ fn anchor(run: []Vertex, ground: *const terrain.Ground, x: f32, z: f32) !Footing
     // The rim test also reads each window cell's neighbours.
     const read = terrain.Window.around(mid[0], mid[1], half[0] + terrain.cell, half[1] + terrain.cell);
     const footing = Footing{ .window = read, .level = level, .sig = footingSig(ground, read, level) };
-    if (ground.flat) return footing;
-    const gpa = std.heap.page_allocator;
+    if (footing.sig == 0) return footing;
     var rim = std.ArrayListUnmanaged([2]f32){};
     defer rim.deinit(gpa);
-    for (win.j0..win.j1 + 1) |j| for (win.i0..win.i1 + 1) |i| {
-        const c = terrain.index(i, j);
+    var cells = win.cells();
+    while (cells.next()) |c| {
         if (!ground.departs(c, level)) continue;
         const edge = for (terrain.grid_steps) |d| {
             const n = terrain.neighbor(c, d[0], d[1]) orelse continue;
             if (!ground.departs(n, level)) break true;
         } else false;
         if (edge) try rim.append(gpa, terrain.center(c));
-    };
+    }
     if (rim.items.len == 0) return footing;
     for (run) |*vertex| {
-        var nearest: f32 = reach;
-        for (fogSamples(vertex.p, base)) |q| {
-            const c = terrain.cellAt(q[0], q[1]);
-            if (c != null and ground.departs(c.?, level)) nearest = 0;
-            for (rim.items) |m| {
-                const dx = @max(0, @abs(q[0] - m[0]) - terrain.cell / 2);
-                const dz = @max(0, @abs(q[1] - m[1]) - terrain.cell / 2);
-                nearest = @min(nearest, @sqrt(dx * dx + dz * dz));
+        const nearest = distance: {
+            var squared: f32 = reach * reach;
+            for (fogSamples(vertex.p, base)) |q| {
+                if (terrain.cellAt(q[0], q[1])) |c| if (ground.departs(c, level)) break :distance 0;
+                for (rim.items) |m| {
+                    const dx = @max(0, @abs(q[0] - m[0]) - terrain.cell / 2);
+                    const dz = @max(0, @abs(q[1] - m[1]) - terrain.cell / 2);
+                    squared = @min(squared, dx * dx + dz * dz);
+                    if (squared <= anchor_margin * anchor_margin) break :distance 0;
+                }
             }
-        }
+            break :distance @sqrt(squared);
+        };
         vertex.anchor = .{ x, z, 1 - arena.ease(nearest, anchor_margin, reach) };
     }
     return footing;
 }
 
 fn footingSig(ground: *const terrain.Ground, win: terrain.Window, level: f32) u64 {
+    if (ground.lowest >= level - terrain.stride_reach and ground.highest <= level + terrain.stride_reach) return 0;
     var h = std.hash.Wyhash.init(0);
     var bits: u64 = 0;
+    var occupied: u64 = 0;
     var count: usize = 0;
-    for (win.j0..win.j1 + 1) |j| for (win.i0..win.i1 + 1) |i| {
-        bits = bits << 1 | @intFromBool(ground.departs(terrain.index(i, j), level));
+    var cells = win.cells();
+    while (cells.next()) |c| {
+        bits = bits << 1 | @intFromBool(ground.departs(c, level));
         count += 1;
-        if (count % 64 == 0) h.update(std.mem.asBytes(&bits));
-    };
+        if (count % 64 == 0) {
+            occupied |= bits;
+            h.update(std.mem.asBytes(&bits));
+        }
+    }
+    if (occupied | bits == 0) return 0;
     h.update(std.mem.asBytes(&bits));
-    return h.final();
+    return @max(1, h.final());
 }
 
-// The draw run of `count` vertices from `first`, bounded by the sphere around their box.
 pub fn itemOver(list: []const Vertex, first: usize, count: usize) Item {
     const run = list[first..][0..count];
     var lo = run[0].p;
@@ -511,7 +545,7 @@ fn mix(a: Color, b: Color, t: f32) Color {
     return .{ .r = lerp(a.r, b.r, t), .g = lerp(a.g, b.g, t), .b = lerp(a.b, b.b, t), .a = 255 };
 }
 
-const shade = art.tint;
+const shade = paper.tint;
 
 const between = arena.between;
 const heading = trunk_mesh.heading;
@@ -527,13 +561,18 @@ fn azimuthOf(d: V) f32 {
 const trunk_mesh = @import("trunks.zig");
 const Limb = trunk_mesh.Limb;
 
-fn drawTrunk(b: *Builder, limb: *const Limb, color: Color) void {
-    var previous: [trunk_mesh.rim.len]V = undefined;
-    for (limb.nodes[0..limb.len], 0..) |node, i| {
-        var ring: [trunk_mesh.rim.len]V = undefined;
-        for (trunk_mesh.rim, &ring) |unit, *vertex| vertex.* = vec.vector3Add(node.p, vec.vector3Scale(unit, node.r));
-        if (i > 0) b.strip(&previous, &ring, if (i + 1 == limb.len) node.p else null, color);
-        previous = ring;
+fn drawTrunk(b: *Builder, limb: *const Limb, color: Color, parts: *TreeParts) void {
+    for (1..limb.len) |i| {
+        const first = b.list.items.len;
+        var low: [trunk_mesh.rim.len]V = undefined;
+        var high: [trunk_mesh.rim.len]V = undefined;
+        for (trunk_mesh.rim, &low, &high) |unit, *a, *z| {
+            a.* = vec.vector3Scale(unit, limb.nodes[i - 1].r);
+            z.* = vec.vector3Scale(unit, limb.nodes[i].r);
+            z.y = 1;
+        }
+        b.strip(&low, &high, if (i + 1 == limb.len) v(0, 1, 0) else null, color);
+        b.finishPart(parts, first, .{ .segment = @intCast(i - 1) });
     }
 }
 
@@ -673,7 +712,7 @@ fn leaf(b: *Builder, at: V, angle: f32, length: f32, lift: f32, color: Color, r:
     for (outline, 0..) |point, i| {
         var mid = vec.vector3Add(at, vec.vector3Scale(axis, point.along));
         mid = vec.vector3Add(mid, vec.vector3Scale(side, sweep * point.along * point.along));
-        mid.y += length * curl * @sin(std.math.pi * point.along);
+        mid.y += length * curl * @import("melee.zig").arch(point.along);
         const wing = vec.vector3Scale(side, point.width);
         const l = vec.vector3Subtract(mid, wing);
         const h = vec.vector3Add(mid, wing);
@@ -767,15 +806,17 @@ fn crownLimb(limb: *Limb, style: gen.Tree) void {
     }
 }
 
-fn leafy(b: *Builder, t: arena.Tree, trunk: Limb, lean: f32, r: Random) void {
-    const s = t.scale;
+fn leafy(b: *Builder, trunk: Limb, lean: f32, r: Random, parts: *TreeParts) void {
     const segments = trunk.len - 1;
     const style = b.recipes.tree;
     const bark = Part.bark.color();
     const leaves = Part.leaves.color();
-    foliage(b, r, trunk.tip(), trunk.direction(trunk.len - 1), between(r, 0.72, 0.88) * s, leaves);
+    const tip_first = b.list.items.len;
+    foliage(b, r, v(0, 0, 0), trunk.direction(trunk.len - 1), between(r, 0.72, 0.88), leaves);
+    b.finishPart(parts, tip_first, .{ .crown = @intCast(segments) });
     var spin = r.float(f32) * tau;
     for (2..segments) |i| {
+        const branch_first = b.list.items.len;
         const forks: usize = switch (style.branching) {
             .spiral => if (i == segments - 1) 1 else 1 + r.uintLessThan(usize, 2),
             .opposite_pairs => 2,
@@ -784,43 +825,44 @@ fn leafy(b: *Builder, t: arena.Tree, trunk: Limb, lean: f32, r: Random) void {
         for (0..forks) |j| {
             if (style.branching == .spiral) spin += golden_angle + between(r, -0.3, 0.3) else spin = lean + @as(f32, @floatFromInt(i)) * 1.45 + tau * @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(forks));
             const node = trunk.nodes[i];
-            const reach = between(r, 1.3, 2.0) * s * (1.25 - 0.1 * @as(f32, @floatFromInt(i)));
-            var branch = grow(r, node.p, heading(spin, between(r, 0.15, 0.45)), reach, 3, node.r * 0.55, 0.035 * s, 0.25, 0, 0.16);
+            const reach = between(r, 1.3, 2.0) * (1.25 - 0.1 * @as(f32, @floatFromInt(i)));
+            var branch = grow(r, v(0, 0, 0), heading(spin, between(r, 0.15, 0.45)), reach, 3, node.r * 0.55, 0.035, 0.25, 0, 0.16);
             crownLimb(&branch, style);
             tube(b, &branch, 4, bark, false);
             const first = b.list.items.len;
-            foliage(b, r, branch.tip(), branch.direction(branch.len - 1), between(r, 0.55, 0.75) * s, leaves);
+            foliage(b, r, branch.tip(), branch.direction(branch.len - 1), between(r, 0.55, 0.75), leaves);
             if (b.detail == null) b.detail = b.close(first);
             if (r.float(f32) < 0.45) {
                 const mid = branch.nodes[1];
-                var twig = grow(r, mid.p, heading(spin + between(r, 0.6, 1.1) * (if (r.boolean()) @as(f32, 1) else -1), 0.45), reach * 0.55, 2, mid.r * 0.6, 0.025 * s, 0.25, 0, 0.2);
+                var twig = grow(r, mid.p, heading(spin + between(r, 0.6, 1.1) * (if (r.boolean()) @as(f32, 1) else -1), 0.45), reach * 0.55, 2, mid.r * 0.6, 0.025, 0.25, 0, 0.2);
                 crownLimb(&twig, style);
                 tube(b, &twig, 3, bark, false);
-                foliage(b, r, twig.tip(), twig.direction(twig.len - 1), between(r, 0.4, 0.55) * s, leaves);
+                foliage(b, r, twig.tip(), twig.direction(twig.len - 1), between(r, 0.4, 0.55), leaves);
             }
         }
+        b.finishPart(parts, branch_first, .{ .crown = @intCast(i) });
     }
 }
 
-fn snag(b: *Builder, t: arena.Tree, trunk: Limb, r: Random) void {
-    const s = t.scale;
+fn snag(b: *Builder, trunk: Limb, radius: f32, r: Random, parts: *TreeParts) void {
     const segments = trunk.len - 1;
     const style = b.recipes.snag;
     const wood = Part.wood.color();
     const roots = 3 + r.uintLessThan(usize, 3);
     var spin = r.float(f32) * tau;
+    const root_first = b.list.items.len;
     for (0..roots) |_| {
         spin += tau / @as(f32, @floatFromInt(roots)) + between(r, -0.4, 0.4);
-        const from = v(t.x + @cos(spin) * t.radius() * 0.6, arena.floor_y + 0.3 * s, t.z + @sin(spin) * t.radius() * 0.6);
+        const from = v(@cos(spin) * radius * 0.6, 0.3, @sin(spin) * radius * 0.6);
         var root = Limb{};
-        root.add(from, t.radius() * 0.45);
-        const reach = between(r, 0.5, 0.95) * s;
+        root.add(from, radius * 0.45);
+        const reach = between(r, 0.5, 0.95);
         var bend = spin;
         for (1..4) |k| {
             bend += between(r, -0.6, 0.6);
             const along = reach * @as(f32, @floatFromInt(k)) / 3;
-            const lift = if (k == 3) 0.015 else between(r, 0.03, 0.12) * s * @as(f32, @floatFromInt(3 - k));
-            root.add(v(from.x + @cos(bend) * along, arena.floor_y + lift, from.z + @sin(bend) * along), t.radius() * std.math.lerp(0.45, 0.04, @as(f32, @floatFromInt(k)) / 3));
+            const lift = if (k == 3) 0.015 else between(r, 0.03, 0.12) * @as(f32, @floatFromInt(3 - k));
+            root.add(v(from.x + @cos(bend) * along, lift, from.z + @sin(bend) * along), radius * std.math.lerp(0.45, 0.04, @as(f32, @floatFromInt(k)) / 3));
         }
         for (root.nodes[0..root.len]) |*node| switch (style.roots) {
             .natural => {},
@@ -830,27 +872,32 @@ fn snag(b: *Builder, t: arena.Tree, trunk: Limb, r: Random) void {
             },
             .shallow => {
                 node.r *= 0.72;
-                node.p.y = std.math.lerp(arena.floor_y, node.p.y, 0.55);
+                node.p.y *= 0.55;
             },
         };
         tube(b, &root, 4, shade(wood, 0.9), true);
     }
-    const crown = trunk.nodes[segments];
+    b.finishPart(parts, root_first, .{ .crown = 0 });
+    const tip_first = b.list.items.len;
+    const tip = v(0, 0, 0);
+    const tip_radius = trunk.nodes[segments].r;
     // The bundled split crown's draws always run, so another crown cannot move the limbs below it.
-    if (style.crown == .split) prongs(true, b, r, .split, crown.p, crown.r, s, &spin) else {
+    if (style.crown == .split) prongs(true, b, r, .split, tip, tip_radius, &spin) else {
         const crown_spin = spin;
-        prongs(false, b, r, .split, crown.p, crown.r, s, &spin);
+        prongs(false, b, r, .split, tip, tip_radius, &spin);
         var prng = Random.DefaultPrng.init(b.shoot_seed +% trunk_mesh.seed_mix);
         var own_spin = crown_spin;
-        prongs(true, b, prng.random(), style.crown, crown.p, crown.r, s, &own_spin);
+        prongs(true, b, prng.random(), style.crown, tip, tip_radius, &own_spin);
     }
+    b.finishPart(parts, tip_first, .{ .crown = @intCast(segments) });
     for (1..segments) |i| {
+        const branch_first = b.list.items.len;
         const forks = 1 + r.uintLessThan(usize, 2);
         for (0..forks) |_| {
             spin += golden_angle + between(r, -0.4, 0.4);
             const node = trunk.nodes[i];
-            const reach = between(r, 0.9, 1.6) * s * (1.2 - 0.1 * @as(f32, @floatFromInt(i)));
-            var branch = grow(r, node.p, heading(spin, between(r, 0.05, 0.45)), reach, 5, node.r * 0.5, 0.012, 0.25, 0.45, 0.17);
+            const reach = between(r, 0.9, 1.6) * (1.2 - 0.1 * @as(f32, @floatFromInt(i)));
+            var branch = grow(r, v(0, 0, 0), heading(spin, between(r, 0.05, 0.45)), reach, 5, node.r * 0.5, 0.012, 0.25, 0.45, 0.17);
             switch (style.limbs) {
                 .jagged => {},
                 .reaching => shapeLimb(&branch, 1.15, 0.85),
@@ -863,10 +910,11 @@ fn snag(b: *Builder, t: arena.Tree, trunk: Limb, r: Random) void {
                 tube(b, &twig, 3, wood, true);
             }
         }
+        b.finishPart(parts, branch_first, .{ .crown = @intCast(i) });
     }
 }
 
-fn prongs(comptime build_mesh: bool, b: *Builder, r: Random, crown: @FieldType(gen.Snag, "crown"), at: V, radius: f32, s: f32, spin: *f32) void {
+fn prongs(comptime build_mesh: bool, b: *Builder, r: Random, crown: @FieldType(gen.Snag, "crown"), at: V, radius: f32, spin: *f32) void {
     const count: usize = switch (crown) {
         .split => 2 + r.uintLessThan(usize, 2),
         .splintered => 6,
@@ -874,7 +922,7 @@ fn prongs(comptime build_mesh: bool, b: *Builder, r: Random, crown: @FieldType(g
     };
     for (0..count) |_| {
         spin.* += tau / @as(f32, @floatFromInt(count)) + between(r, -0.5, 0.5);
-        const prong = grow(r, at, heading(spin.*, between(r, 0.95, 1.3)), between(r, 0.6, 1.1) * s, 4, radius * 0.8, 0.012, 0.3, 0.35, 0.02);
+        const prong = grow(r, at, heading(spin.*, between(r, 0.95, 1.3)), between(r, 0.6, 1.1), 4, radius * 0.8, 0.012, 0.3, 0.35, 0.02);
         if (build_mesh) tube(b, &prong, 4, Part.wood.color(), true);
     }
 }
@@ -901,8 +949,8 @@ pub const Placing = struct {
 
     // `local` is relative to the foot, with y measured from the floor.
     pub fn apply(pl: Placing, local: V) V {
-        const o = pl.turn.apply(local.x * pl.scale, local.z * pl.scale);
-        return pl.tilt(v(pl.x + o.x, arena.floor_y + local.y * pl.scale, pl.z + o.y));
+        const offset = pl.lean.afterTurn(pl.turn, vec.vector3Scale(local, pl.scale));
+        return vec.vector3Add(v(pl.x, arena.floor_y + pl.lift, pl.z), offset);
     }
 
     pub fn tilt(pl: Placing, p: V) V {
@@ -916,9 +964,7 @@ pub fn baked(kind: world_file.Kind) bool {
     return kind.plant() or kind.ruin();
 }
 
-// The live mesh is upright at the origin at scale 1, drawn under `matrixOf`.
-pub fn localVertices(p: world_file.Placement, recipes: gen.Recipes, fitting: wardrobe.Fitting) ![]Vertex {
-    const gpa = std.heap.page_allocator;
+pub fn localBatch(p: world_file.Placement, recipes: gen.Recipes, fitting: wardrobe.Fitting) !Batch {
     var b = Builder{ .recipes = recipes, .fitting = fitting };
     errdefer b.list.deinit(gpa);
     var local = p;
@@ -929,15 +975,52 @@ pub fn localVertices(p: world_file.Placement, recipes: gen.Recipes, fitting: war
     local.lean_dir = 0;
     local.scale = 1;
     local.lift = 0;
-    if (p.kind.ruin()) try b.ruin(local) else switch (p.kind) {
-        .tree, .snag => b.tree(arena.treeOf(local)),
-        .grass => placeTuft(&b, local),
-        else => {},
+    var parts = TreeParts{};
+    if (p.kind.trunked()) {
+        parts = b.treeParts(arena.treeOf(local));
+    } else {
+        if (p.kind.ruin()) try b.ruin(local) else if (p.kind == .grass) placeTuft(&b, local);
+        b.finishPart(&parts, 0, .whole);
     }
-    return b.toOwned();
+    const vertices = try b.toOwned();
+    errdefer gpa.free(vertices);
+    return .{ .vertices = vertices, .items = try gpa.dupe(Item, parts.constSlice()) };
 }
 
-// The affine map `Placing.apply` makes, as a matrix over vertices whose y already includes the floor.
+const Matrices = std.BoundedArray(rl.Matrix, max_tree_parts);
+
+pub fn liveMatrices(p: world_file.Placement, recipes: gen.Recipes, parts: []const Item) Matrices {
+    if (p.kind.trunked()) return treeMatrices(arena.treeOf(p), recipes, parts);
+    var matrices = Matrices{};
+    std.debug.assert(parts.len == 1);
+    matrices.appendAssumeCapacity(matrixOf(p));
+    return matrices;
+}
+
+fn treeMatrices(t: arena.Tree, recipes: gen.Recipes, parts: []const Item) Matrices {
+    const limb = trunk_mesh.grow(t, recipes).trunk;
+    const right = t.lean.afterTurn(t.turn, v(t.scale, 0, 0));
+    const up = t.lean.apply(v(0, t.scale, 0));
+    const forward = t.lean.afterTurn(t.turn, v(0, 0, t.scale));
+    var matrices = Matrices{};
+    for (parts) |part| {
+        const matrix = switch (part.joint) {
+            .segment => |i| segment: {
+                const from = limb.nodes[i].p;
+                const to = limb.nodes[i + 1].p;
+                break :segment affine(v(from.x, from.y + t.lift, from.z), v(t.scale, 0, 0), vec.vector3Subtract(to, from), v(0, 0, t.scale));
+            },
+            .crown => |i| crown: {
+                const node = limb.nodes[i].p;
+                break :crown affine(v(node.x, node.y + t.lift, node.z), right, up, forward);
+            },
+            .whole => unreachable,
+        };
+        matrices.appendAssumeCapacity(matrix);
+    }
+    return matrices;
+}
+
 pub fn matrixOf(p: world_file.Placement) rl.Matrix {
     const placing = Placing.of(p);
     const o = placing.apply(v(0, 0, 0));
@@ -945,6 +1028,10 @@ pub fn matrixOf(p: world_file.Placement) rl.Matrix {
     const ey = vec.vector3Subtract(placing.apply(v(0, 1, 0)), o);
     const ez = vec.vector3Subtract(placing.apply(v(0, 0, 1)), o);
     const t = vec.vector3Subtract(o, vec.vector3Scale(ey, arena.floor_y));
+    return affine(t, ex, ey, ez);
+}
+
+fn affine(t: V, ex: V, ey: V, ez: V) rl.Matrix {
     return .{
         .m0 = ex.x, .m4 = ey.x, .m8 = ez.x, .m12 = t.x,
         .m1 = ex.y, .m5 = ey.y, .m9 = ez.y, .m13 = t.y,
@@ -1032,9 +1119,12 @@ test "every tree and snag has geometry around its trunk and every tuft stands wh
     specimen.x = 7;
     specimen.z = -3;
     _ = try w.add(.{ .kind = .tree, .x = 7, .z = -3, .scale = specimen.scale, .seed = specimen.seed });
-    var mesh = try Mesh.generate(&w, recipes, &.{});
+    const ground = try groundOf(&w);
+    defer gpa.destroy(ground);
+    var mesh = try Mesh.snapshot(&w, recipes, &.{});
     defer mesh.deinit();
-    try std.testing.expect(!try mesh.apply(recipes));
+    try mesh.generateOn(ground);
+    try std.testing.expect(!try mesh.apply(recipes, ground));
     const preview = try Specimen.init(.tree, recipes);
     defer preview.deinit();
     try std.testing.expectEqual(preview.vertices.len, mesh.trees.items[mesh.trees.items.len - 1].count);
@@ -1075,14 +1165,14 @@ test "a styled tree grows, bakes and stands exactly as the shared recipe with it
         const resolved = shared.with(style);
         try std.testing.expect(!std.meta.eql(resolved, shared));
 
-        const expected = try localVertices(plain, resolved, .{});
-        defer std.heap.page_allocator.free(expected);
-        const got = try localVertices(styled, shared, .{});
-        defer std.heap.page_allocator.free(got);
-        try std.testing.expect(sameVertices(expected, got));
-        const unstyled = try localVertices(plain, shared, .{});
-        defer std.heap.page_allocator.free(unstyled);
-        try std.testing.expect(!sameVertices(expected, unstyled));
+        const expected = try localBatch(plain, resolved, .{});
+        defer expected.deinit();
+        const got = try localBatch(styled, shared, .{});
+        defer got.deinit();
+        try std.testing.expect(sameVertices(expected.vertices, got.vertices));
+        const unstyled = try localBatch(plain, shared, .{});
+        defer unstyled.deinit();
+        try std.testing.expect(!sameVertices(expected.vertices, unstyled.vertices));
 
         const profile = trunk_mesh.grow(arena.treeOf(styled), shared).trunk;
         const want = trunk_mesh.grow(arena.treeOf(plain), resolved).trunk;
@@ -1111,13 +1201,48 @@ fn sameVertices(a: []const Vertex, b: []const Vertex) bool {
     return true;
 }
 
+test "a footing changes only when the departure mask in its window changes" {
+    var w = World{};
+    const ground = try groundOf(&w);
+    defer gpa.destroy(ground);
+    const win = terrain.Window.around(0, 0, 4, 4);
+    const flat = footingSig(ground, win, 0);
+    w.terrain.levels[terrain.cellAt(8, 0).?] = 1;
+    ground.build(&w);
+    try std.testing.expectEqual(flat, footingSig(ground, win, 0));
+
+    const first = terrain.index(win.i0, win.j0);
+    w.terrain.levels[first] = -1;
+    ground.build(&w);
+    const low = footingSig(ground, win, 0);
+    try std.testing.expect(low != flat);
+    w.terrain.levels[first] = 0;
+    w.terrain.levels[terrain.index(win.i1, win.j1)] = 1;
+    ground.build(&w);
+    const high = footingSig(ground, win, 0);
+    try std.testing.expect(high != flat and high != low);
+}
+
+test "a fog anchor saturates at the near and far cliff margins" {
+    var w = World{};
+    w.terrain.levels[terrain.cellAt(0.25, 0.25).?] = 1;
+    const ground = try groundOf(&w);
+    defer gpa.destroy(ground);
+    const reach = anchor_margin + anchor_blend;
+    for ([_]f32{ 0, anchor_margin, anchor_margin + anchor_blend * 0.5, reach, reach + 0.25 }) |distance| {
+        var vertices = [_]Vertex{.{ .p = v(terrain.cell + distance, arena.floor_y, 0.25), .c = .white, .uv = .{ .x = 0, .y = 0 } }};
+        _ = try anchor(&vertices, ground, 1, 0.25);
+        try std.testing.expectEqual(1 - arena.ease(distance, anchor_margin, reach), vertices[0].anchor[2]);
+    }
+}
+
 test "plants that reach other ground levels take their whole fog from their foot, and flat ground anchors none" {
     var cliffs = try world_file.loadBundled(world_file.cliffs_fixture);
     defer cliffs.deinit();
     var mesh = try Mesh.generate(&cliffs, .{}, &.{});
     defer mesh.deinit();
     const ground = try groundOf(&cliffs);
-    defer std.heap.page_allocator.destroy(ground);
+    defer gpa.destroy(ground);
     var index: usize = 0;
     for (cliffs.placements.items) |p| {
         if (!p.kind.trunked()) continue;
@@ -1143,32 +1268,54 @@ test "plants that reach other ground levels take their whole fog from their foot
     }
 }
 
-test "a baked object's vertices equal its live mesh under its matrix" {
+test "live object matrices reproduce baked vertices and pin each tree ring to its collision profile" {
     const cases = [_]world_file.Placement{
         .{ .kind = .grass, .x = 3, .z = -2, .yaw = 75, .scale = 1.1, .lean = 9, .lean_dir = 40, .lift = 0.02, .seed = 120 },
         .{ .kind = .arch, .x = -4, .z = 5, .yaw = 37, .lean = 1.5, .lean_dir = 200, .seed = 4, .shape = .{ .w = 1.7, .d = 0.46, .top = 3.1, .missing = 3 } },
         .{ .kind = .wall, .x = 1, .z = 1, .yaw = 270, .shape = .{ .w = 1.6, .d = 0.44, .top = 2 } },
         .{ .kind = .tree, .x = 6, .z = 2, .seed = 99 },
         .{ .kind = .tree, .x = -6, .z = 2, .lift = -0.3, .seed = 98 },
+        .{ .kind = .tree, .x = 32, .z = -12, .yaw = 22.5, .lean = 21, .lean_dir = 127, .scale = 0.43, .lift = 0.4, .seed = 51, .style = .{ .tree = .{ .trunk = .windswept } } },
+        .{ .kind = .snag, .x = -9, .z = -7, .yaw = 63, .lean = -13, .lean_dir = 49, .scale = 1.8, .lift = -0.7, .seed = 75 },
         .{ .kind = .pier, .x = 2, .z = -6, .scale = 2, .shape = .{ .w = 0.5, .d = 0.5, .top = 2.4 } },
     };
+    const recipes = gen.Recipes{ .tree = .{ .leaf_shape = .oval }, .snag = .{ .roots = .shallow } };
     for (cases) |p| {
         var w = World{};
         defer w.deinit();
         _ = try w.add(p);
-        var mesh = try Mesh.generate(&w, .{}, &.{});
+        var mesh = try Mesh.generate(&w, recipes, &.{});
         defer mesh.deinit();
         const batch = switch (p.kind) {
             .grass => &mesh.grass,
             .tree, .snag => &mesh.trees,
             else => &mesh.ruins,
         };
-        const local = try localVertices(p, .{}, .{});
-        defer std.heap.page_allocator.free(local);
-        try std.testing.expectEqual(local.len, batch.vertices.len);
-        const m = matrixOf(p);
+        const local = try localBatch(p, recipes, .{});
+        defer local.deinit();
+        try std.testing.expectEqual(local.vertices.len, batch.vertices.len);
+        const matrices = liveMatrices(p, recipes, local.items);
         var worst: f32 = 0;
-        for (local, batch.vertices) |a, b| worst = @max(worst, vec.vector3Distance(vec.vector3Transform(a.p, m), b.p));
+        var end: usize = 0;
+        for (local.items, matrices.constSlice()) |part, m| {
+            try std.testing.expectEqual(end, part.first);
+            end += part.count;
+            for (local.vertices[part.first..end], batch.vertices[part.first..end]) |a, b| {
+                worst = @max(worst, vec.vector3Distance(vec.vector3Transform(a.p, m), b.p));
+            }
+            if (part.joint == .segment) {
+                const limb = trunk_mesh.grow(arena.treeOf(p), recipes).trunk;
+                const node = limb.nodes[part.joint.segment];
+                const point = vec.vector3Transform(local.vertices[part.first].p, m);
+                const expected = vec.vector3Add(v(node.p.x, node.p.y + p.lift, node.p.z), vec.vector3Scale(trunk_mesh.rim[0], node.r));
+                try std.testing.expect(vec.vector3Distance(point, expected) < 0.0001);
+            } else if (part.joint == .crown) {
+                const limb = trunk_mesh.grow(arena.treeOf(p), recipes).trunk;
+                const node = limb.nodes[part.joint.crown].p;
+                try std.testing.expectEqual(v(node.x, node.y + p.lift, node.z), vec.vector3Transform(v(0, 0, 0), m));
+            }
+        }
+        try std.testing.expectEqual(local.vertices.len, end);
         try std.testing.expect(worst < 0.0005);
     }
 }
@@ -1197,7 +1344,7 @@ test "an object's own look bakes into its cut's band, and a ruin's into its ston
     }
     try std.testing.expect(counts[0] > 0 and counts[1] > 0);
     const alpha = cuts.fitting(w.placements.items[1]).stoneAlpha();
-    try std.testing.expect(alpha != std.math.maxInt(u8));
+    try std.testing.expect(alpha != wardrobe.uncut_alpha);
     for (mesh.ruins.vertices) |vertex| try std.testing.expectEqual(alpha, vertex.c.a);
 }
 
@@ -1233,9 +1380,9 @@ test "an independently seeded tuft matches the preview stream at the same state"
     const color = Part.blades.color();
     for ([_]u16{ 0, 59 }) |seed_variation| {
         var placed = Builder{ .recipes = .{ .grass = .{ .tuft = .clumps, .seed_variation = seed_variation } } };
-        defer placed.list.deinit(std.heap.page_allocator);
+        defer placed.list.deinit(gpa);
         var preview = Builder{ .recipes = placed.recipes };
-        defer preview.list.deinit(std.heap.page_allocator);
+        defer preview.list.deinit(gpa);
         var shared = Random.DefaultPrng.init(42);
         for (0..4) |_| {
             var independent = shared;

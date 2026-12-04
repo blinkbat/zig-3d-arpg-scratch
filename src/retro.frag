@@ -93,11 +93,10 @@ const vec3 gbRamp[4] = vec3[4](
     vec3(0.188, 0.384, 0.188),
     vec3(0.545, 0.675, 0.059),
     vec3(0.741, 0.890, 0.420));
-// CGA mode-4 high intensity: black / cyan / magenta / white.
-const vec3 cga4[4] = vec3[4](
-    vec3(0.0), vec3(0.333, 1.0, 1.0), vec3(1.0, 0.333, 1.0), vec3(1.0));
-// DawnBringer 16 palette.
-const vec3 db16[16] = vec3[16](
+// CGA mode-4 high intensity (black / cyan / magenta / white), then the DawnBringer 16 palette.
+const int cgaSwatches = 4, dbSwatches = 16;
+const vec3 swatches[cgaSwatches + dbSwatches] = vec3[](
+    vec3(0.0), vec3(0.333, 1.0, 1.0), vec3(1.0, 0.333, 1.0), vec3(1.0),
     vec3(0.078, 0.047, 0.110), vec3(0.267, 0.141, 0.204),
     vec3(0.188, 0.204, 0.427), vec3(0.306, 0.290, 0.306),
     vec3(0.522, 0.298, 0.188), vec3(0.204, 0.396, 0.141),
@@ -106,6 +105,16 @@ const vec3 db16[16] = vec3[16](
     vec3(0.522, 0.584, 0.631), vec3(0.427, 0.667, 0.173),
     vec3(0.824, 0.667, 0.600), vec3(0.427, 0.761, 0.792),
     vec3(0.855, 0.831, 0.369), vec3(0.871, 0.933, 0.839));
+vec3 nearestSwatch(vec3 col, int first, int count){
+  vec3 best = swatches[first];
+  float bestD = dot(col - best, col - best);
+  for (int i = first + 1; i < first + count; i++){
+    vec3 d = col - swatches[i];
+    float dist = dot(d, d);
+    if (dist < bestD){ bestD = dist; best = swatches[i]; }
+  }
+  return best;
+}
 void main(){
   vec2 tube = tubeUV(fragTexCoord, fCurve);
   vec2 uv = tube;
@@ -160,26 +169,8 @@ void main(){
     int gstep = int(clamp(floor(luma(col)*4.0), 0.0, 3.0));
     col = mix(col, gbRamp[gstep], fGameBoy);
   }
-  if (fCGA > 0.0){
-    vec3 best = cga4[0];
-    float bestD = dot(col - cga4[0], col - cga4[0]);
-    for (int i = 1; i < cga4.length(); i++){
-      vec3 d = col - cga4[i];
-      float dist = dot(d, d);
-      if (dist < bestD){ bestD = dist; best = cga4[i]; }
-    }
-    col = mix(col, best, fCGA);
-  }
-  if (fPalette > 0.0){
-    vec3 best = db16[0];
-    float bestD = dot(col - db16[0], col - db16[0]);
-    for (int i = 1; i < db16.length(); i++){
-      vec3 d = col - db16[i];
-      float dist = dot(d, d);
-      if (dist < bestD){ bestD = dist; best = db16[i]; }
-    }
-    col = mix(col, best, fPalette);
-  }
+  if (fCGA > 0.0) col = mix(col, nearestSwatch(col, 0, cgaSwatches), fCGA);
+  if (fPalette > 0.0) col = mix(col, nearestSwatch(col, cgaSwatches, dbSwatches), fPalette);
   if (fSepia > 0.0){
     float l = luma(col);
     col = mix(col, vec3(l*1.07 + 0.04, l*0.87, l*0.55), fSepia);

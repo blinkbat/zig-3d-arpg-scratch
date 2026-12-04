@@ -12,6 +12,10 @@ pub fn uv(band: u8, point: V) rl.Vector2 {
 pub const flash_color: u24 = 0xffc39e;
 pub const tell_glow: u24 = 0xffa153;
 
+pub fn tint(color: rl.Color, factor: f32) rl.Color {
+    return .{ .r = @intFromFloat(@min(255, @as(f32, @floatFromInt(color.r)) * factor)), .g = @intFromFloat(@min(255, @as(f32, @floatFromInt(color.g)) * factor)), .b = @intFromFloat(@min(255, @as(f32, @floatFromInt(color.b)) * factor)), .a = color.a };
+}
+
 pub fn along(from: V, dir: V, d: f32) V {
     return rl.math.vector3Add(from, rl.math.vector3Scale(dir, d));
 }
@@ -38,11 +42,39 @@ pub fn section(comptime n: usize, center: V, x: V, y: V, width: f32, depth: f32)
     return contour;
 }
 
+// What a lid closing from the top covers of a `section`: nothing at `shut` 0, all of it at 1. Fan it from `center`.
+pub fn lid(comptime n: usize, center: V, x: V, y: V, width: f32, depth: f32, shut: f32) struct { center: V, edge: [n]V } {
+    const line = depth * (1 - 2 * shut);
+    var edge: [n]V = undefined;
+    inline for (0..n) |i| {
+        const a = (@as(f32, @floatFromInt(i)) + 0.5) * std.math.tau / @as(f32, @floatFromInt(n));
+        edge[i] = along(along(center, x, width * @cos(a)), y, @max(depth * @sin(a), line));
+    }
+    return .{ .center = along(center, y, (line + depth) / 2), .edge = edge };
+}
+
 inline fn ellipsePoint(center: V, x: V, y: V, width: f32, depth: f32, a: f32) V {
     return along(along(center, x, width * @cos(a)), y, depth * @sin(a));
 }
 
 pub const Basis = struct { x: V, y: V };
+
+pub const Frame = struct {
+    origin: V = V.init(0, 0, 0),
+    x: V,
+    y: V,
+    z: V,
+
+    pub fn at(f: Frame, origin: V) Frame {
+        var out = f;
+        out.origin = origin;
+        return out;
+    }
+
+    pub fn point(f: Frame, a: V) V {
+        return along(along(along(f.origin, f.x, a.x), f.y, a.y), f.z, a.z);
+    }
+};
 
 pub fn basis(axis: V, ref: V, limit: ?f32) Basis {
     const up = if (limit) |most| (if (@abs(rl.math.vector3DotProduct(axis, ref)) < most) ref else V.init(ref.y, ref.z, ref.x)) else ref;
@@ -56,7 +88,6 @@ pub fn bendPoint(root: V, aim: V, span: f32, upper: f32, lower: f32, out: V) V {
     return along(along(root, aim, projected), out, @sqrt(@max(0, upper * upper - projected * projected)));
 }
 
-// The unit part of `ref` square to the unit `axis`.
 pub fn orthogonal(ref: V, axis: V) V {
     return rl.math.vector3Normalize(along(ref, axis, -rl.math.vector3DotProduct(ref, axis)));
 }
@@ -207,7 +238,6 @@ pub const VertexArray = struct {
         gl.rlUnloadVertexBuffer(array.vbo);
     }
 
-    // Inside `beginVertexArrays`: draws each run `runs.next()` yields.
     pub fn drawRuns(array: VertexArray, runs: anytype) void {
         _ = gl.rlEnableVertexArray(array.vao);
         defer gl.rlDisableVertexArray();
@@ -256,7 +286,7 @@ pub fn loadVertexArray(vertices: [*]const Vertex, count: usize, dynamic: bool) !
 pub fn beginVertexArrays(shader: rl.Shader, texture: u32) rl.Matrix {
     gl.rlDrawRenderBatchActive();
     gl.rlEnableShader(shader.id);
-    const mvp = rl.math.matrixMultiply(gl.rlGetMatrixModelview(), gl.rlGetMatrixProjection());
+    const mvp = @import("render_target.zig").activeViewProjection();
     gl.rlSetUniformMatrix(shader.locs[@intFromEnum(rl.ShaderLocationIndex.matrix_mvp)], mvp);
     gl.rlActiveTextureSlot(0);
     gl.rlEnableTexture(texture);
@@ -285,13 +315,21 @@ pub fn restLayout() *Mesh {
 
 // Lays the texture out on the rest build, so it stays painted on every part however the posed build moves.
 pub fn drape(mesh: *Mesh) void {
+    mesh.out_of_memory = mesh.out_of_memory or rest_build.out_of_memory;
+    if (mesh.out_of_memory) return;
     const rest = rest_build.vertices.items;
-    std.debug.assert(rest.len == mesh.vertices.items.len or mesh.out_of_memory or rest_build.out_of_memory);
-    if (rest.len != mesh.vertices.items.len) return;
+    std.debug.assert(rest.len == mesh.vertices.items.len);
     for (mesh.vertices.items, rest) |*posed, still| posed.uv = still.uv;
 }
 
-// The same figure at rest and in motion: every vertex keeps its texture while a good share of them move.
+test "an incomplete rest pose fails the figure upload" {
+    var mesh = Mesh{};
+    restLayout().out_of_memory = true;
+    defer _ = restLayout();
+    drape(&mesh);
+    try std.testing.expectError(error.OutOfMemory, mesh.upload());
+}
+
 pub fn expectPaintedOn(rest: []const Vertex, posed: []const Vertex) !void {
     try std.testing.expectEqual(rest.len, posed.len);
     var moved: usize = 0;
@@ -304,7 +342,15 @@ pub fn expectPaintedOn(rest: []const Vertex, posed: []const Vertex) !void {
 
 // Built once per frame and replayed by every shadow and view pass.
 pub const Mesh = struct {
+    pub const LayoutKey = struct {
+        shape: enum { hero, pib, golem, bloat_core, bloat_membrane, flock },
+        fitting: wardrobe.Fitting = .{},
+        flash: bool = false,
+    };
+
     vertices: std.ArrayListUnmanaged(Vertex) = .{},
+    rest_uvs: std.ArrayListUnmanaged(rl.Vector2) = .{},
+    layout_key: ?LayoutKey = null,
     pen: rl.Color = .white,
     array: ?VertexArray = null,
     uploaded: usize = 0,
@@ -318,6 +364,25 @@ pub const Mesh = struct {
 
     pub fn tint(m: *Mesh, c: u24, alpha: u8) void {
         m.pen = wardrobe.hexColor(c, alpha);
+    }
+
+    pub fn drapeCached(m: *Mesh, key: LayoutKey) bool {
+        if (m.out_of_memory) return true;
+        const cached = m.layout_key orelse return false;
+        if (!std.meta.eql(key, cached) or m.rest_uvs.items.len != m.vertices.items.len) return false;
+        for (m.vertices.items, m.rest_uvs.items) |*posed, cached_uv| posed.uv = cached_uv;
+        return true;
+    }
+
+    pub fn cacheDrape(m: *Mesh, key: LayoutKey) void {
+        drape(m);
+        if (m.out_of_memory) return;
+        m.rest_uvs.resize(std.heap.page_allocator, m.vertices.items.len) catch {
+            m.layout_key = null;
+            return;
+        };
+        for (m.rest_uvs.items, m.vertices.items) |*cached_uv, posed| cached_uv.* = posed.uv;
+        m.layout_key = key;
     }
 
     pub fn vertex(m: *Mesh, t: rl.Vector2, p: V) void {
@@ -343,6 +408,7 @@ pub const Mesh = struct {
 
     pub fn deinit(m: *Mesh) void {
         if (m.array) |array| array.deinit();
+        m.rest_uvs.deinit(std.heap.page_allocator);
         m.vertices.deinit(std.heap.page_allocator);
     }
 

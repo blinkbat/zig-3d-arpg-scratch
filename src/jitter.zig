@@ -17,17 +17,37 @@ pub const Range = struct {
 
 pub const Bounds = struct { yaw: Range, lean: Range, scale: Range };
 
-// Tree and snag scales match the old generated ranges; the rest are starting values to tune by eye.
-pub fn bounds(kind: Kind) Bounds {
+const still = Range{ .lo = 0, .hi = 0 };
+const unscaled = Range{ .lo = 1, .hi = 1 };
+
+fn leanLimit(kind: Kind) f32 {
     return switch (kind) {
-        .tree => .{ .yaw = .{ .lo = 0, .hi = 360 }, .lean = .{ .lo = 0, .hi = 4 }, .scale = .{ .lo = 0.78, .hi = 1.28 } },
-        .snag => .{ .yaw = .{ .lo = 0, .hi = 360 }, .lean = .{ .lo = 0, .hi = 8 }, .scale = .{ .lo = 0.85, .hi = 1.20 } },
-        .grass => .{ .yaw = .{ .lo = 0, .hi = 360 }, .lean = .{ .lo = 0, .hi = 12 }, .scale = .{ .lo = 0.80, .hi = 1.25 } },
-        .arch, .pier, .wall => .{ .yaw = .{ .lo = 0, .hi = 360 }, .lean = .{ .lo = 0, .hi = 2 }, .scale = .{ .lo = 1, .hi = 1 } },
-        .brazier => .{ .yaw = .{ .lo = 0, .hi = 360 }, .lean = .{ .lo = 0, .hi = 3 }, .scale = .{ .lo = 0.95, .hi = 1.05 } },
-        .gate => .{ .yaw = .{ .lo = 0, .hi = 0 }, .lean = .{ .lo = 0, .hi = 0 }, .scale = .{ .lo = 1, .hi = 1 } },
-        .bird, .pib, .slime, .bloat, .golem => .{ .yaw = .{ .lo = 0, .hi = 360 }, .lean = .{ .lo = 0, .hi = 0 }, .scale = .{ .lo = 1, .hi = 1 } },
-        .ramp, .ladder => .{ .yaw = .{ .lo = 0, .hi = 0 }, .lean = .{ .lo = 0, .hi = 0 }, .scale = .{ .lo = 1, .hi = 1 } },
+        .tree, .bush => 4,
+        .snag => 8,
+        .grass => 12,
+        .arch, .pier, .wall => 2,
+        .brazier => 3,
+        else => unreachable,
+    };
+}
+
+fn scaleRange(kind: Kind) Range {
+    return switch (kind) {
+        .tree, .bush => .{ .lo = 0.78, .hi = 1.28 },
+        .snag => .{ .lo = 0.85, .hi = 1.20 },
+        .grass => .{ .lo = 0.80, .hi = 1.25 },
+        .brazier => .{ .lo = 0.95, .hi = 1.05 },
+        .bird, .standing_torch, .wall_torch => unscaled,
+        else => unreachable,
+    };
+}
+
+pub fn bounds(kind: Kind) Bounds {
+    const leans = std.mem.indexOfScalar(world.Field, world.fieldsOf(kind), .lean) != null;
+    return .{
+        .yaw = if (kind.turns() and !kind.landform()) .{ .lo = 0, .hi = 360 } else still,
+        .lean = if (leans) .{ .lo = 0, .hi = leanLimit(kind) } else still,
+        .scale = if (kind.resizable()) scaleRange(kind) else unscaled,
     };
 }
 
@@ -140,14 +160,16 @@ pub const tuft_radius: f32 = 0.15;
 pub fn footprint(p: Placement) Footprint {
     var f = Footprint{};
     switch (p.kind) {
-        .tree, .snag => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = arena.treeOf(p).footRadius() } }),
+        .tree, .bush, .snag => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = arena.treeOf(p).footRadius() } }),
+        .cracked_soul => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = 0.2 } }),
+        .chest => f.add(.{ .box = arena.chestOf(p).block() }),
         .bird => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = 0.32 * p.scale } }),
         .grass => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = tuft_radius * p.scale } }),
-        .brazier => {
+        .brazier, .standing_torch, .wall_torch => {
             const bowl = arena.brazierOf(p);
             f.add(.{ .circle = .{ .x = bowl.contact.x, .z = bowl.contact.z, .r = bowl.radius } });
         },
-        .pib, .slime, .bloat, .golem => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = sim.tuning(world.sameTag(arena.FoeKind, p.kind).?).girth } }),
+        .pib, .slime, .bloat, .golem => f.add(.{ .circle = .{ .x = p.x, .z = p.z, .r = sim.tuning(arena.foeKind(p.kind).?).girth } }),
         .arch => {
             var boxes: std.BoundedArray(arena.Block, masonry.max_stones) = .{};
             arena.addFabric(&boxes, &masonry.Fabric.build(arena.siteOf(p))) catch unreachable;
@@ -199,11 +221,11 @@ pub const Refusal = enum { ok, overlap, full };
 pub fn full(map: *const world.World, kind: Kind) bool {
     const cap = arena.PlacementCap.of(kind) orelse return false;
     var count: usize = 1;
-    var bodies: usize = if (world.sameTag(arena.FoeKind, kind)) |foe| sim.slotsFor(foe) else 0;
+    var bodies: usize = if (arena.foeKind(kind)) |foe| sim.slotsFor(foe) else 0;
     for (map.placements.items) |p| {
         if (arena.PlacementCap.of(p.kind) != cap) continue;
         count += 1;
-        if (cap == .spawns) bodies += sim.slotsFor(world.sameTag(arena.FoeKind, p.kind).?);
+        if (cap == .spawns) bodies += sim.slotsFor(arena.foeKind(p.kind).?);
     }
     return count > cap.limit() or bodies > sim.foe_slots;
 }
@@ -220,7 +242,6 @@ pub fn check(map: *const world.World, candidate: Placement, ignore: []const u32)
             const bounds_shape = Shape{ .box = arena.siteOf(p).bounds() };
             if (!reach.overlaps(bounds_shape.extent())) continue;
         }
-        // Disjoint bounds cover nothing, so most placements skip the sampled coverage.
         const theirs = footprint(p);
         if (!reach.overlaps(theirs.extent())) continue;
         if (std.mem.indexOfScalar(u32, ignore, p.id) != null) continue;

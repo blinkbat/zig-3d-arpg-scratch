@@ -27,15 +27,15 @@ pub const Bird = struct {
 
     pub fn spawn(p: world.Placement, fitting: wardrobe.Fitting) Bird {
         var random = std.Random.DefaultPrng.init(p.seed ^ @as(u64, @bitCast([2]f32{ p.x, p.z })));
-        const phase = random.random().float(f32) * 24;
-        return .{ .pos = v(p.x, arena.floor_y + p.lift, p.z), .yaw = std.math.degreesToRadians(p.yaw), .scale = p.scale, .phase = phase, .shade = brightness(random.random().float(f32)), .fitting = fitting };
+        const phase = arena.between(random.random(), 0, 24);
+        return .{ .pos = v(p.x, arena.floor_y + p.lift, p.z), .yaw = std.math.degreesToRadians(@rem(p.yaw, 360)), .scale = p.scale, .phase = phase, .shade = brightness(random.random().float(f32)), .fitting = fitting };
     }
 
     pub fn update(b: *Bird, player: V, dt: f32, area: *arena.Arena) void {
         if (b.flight == null) {
             const delta = b.pos.subtract(player);
             if (delta.lengthSqr() > 3.2 * 3.2) return;
-            b.departure_yaw = if (delta.x * delta.x + delta.z * delta.z > 0.001)
+            b.departure_yaw = if (arena.distSquaredXZ(b.pos, player) > 0.001)
                 std.math.atan2(delta.x, delta.z)
             else
                 b.yaw;
@@ -69,7 +69,15 @@ pub const Bird = struct {
     }
 };
 
+test "a bird starts at its wrapped map heading even after many revolutions" {
+    for ([_]f32{ 360_000_032, -360_000_032 }) |yaw| {
+        const bird = Bird.spawn(.{ .kind = .bird, .x = 0, .z = 0, .yaw = yaw }, .{});
+        try std.testing.expectEqual(std.math.degreesToRadians(@as(f32, if (yaw > 0) 32 else -32)), bird.yaw);
+    }
+}
+
 test "a placed bird shifts and pecks, then climbs away once startled" {
+    const tick = @import("game.zig").tick;
     const area = try arena.testArena();
     defer area.destroy();
     var bird = Bird.spawn(.{ .kind = .bird, .x = 1, .z = 1, .yaw = 90, .seed = 17 }, .{});
@@ -79,19 +87,19 @@ test "a placed bird shifts and pecks, then climbs away once startled" {
     var pecks: f32 = 0;
     var shifts: f32 = 0;
     for (0..900) |i| {
-        bird.update(v(-8, 0, 1), 1.0 / 120.0, area);
-        const pose = bird.pose(@as(f32, @floatFromInt(i)) / 120).?;
+        bird.update(v(-8, 0, 1), tick, area);
+        const pose = bird.pose(@as(f32, @floatFromInt(i)) * tick).?;
         pecks = @max(pecks, pose.peck);
         shifts = @max(shifts, @abs(pose.shift));
     }
     try std.testing.expect(pecks > 0.85 and shifts > 0.85);
     try std.testing.expectEqual(perch, bird.pos);
-    bird.update(v(2, 0, 1), 1.0 / 120.0, area);
-    for (0..120) |_| bird.update(v(-8, 0, 1), 1.0 / 120.0, area);
+    bird.update(v(2, 0, 1), tick, area);
+    for (0..120) |_| bird.update(v(-8, 0, 1), tick, area);
     try std.testing.expect(bird.pos.x < perch.x - 2 and bird.pos.y > perch.y + 2);
     try std.testing.expectEqual(@as(f32, 1), bird.pose(1).?.spread);
     try std.testing.expectEqual(perched_shade, bird.pose(1).?.shade);
-    for (0..600) |_| bird.update(v(-8, 0, 1), 1.0 / 120.0, area);
+    for (0..600) |_| bird.update(v(-8, 0, 1), tick, area);
     try std.testing.expect(bird.pose(6) == null);
 }
 
@@ -118,7 +126,7 @@ pub const Pose = struct {
     const Pen = paper.Figure(Map);
 
     fn tinted(s: Pose, pigment: u24) u24 {
-        const c = @import("art.zig").tint(@import("wardrobe.zig").hexColor(pigment, 255), s.shade);
+        const c = paper.tint(@import("wardrobe.zig").hexColor(pigment, 255), s.shade);
         return (@as(u24, c.r) << 16) | (@as(u24, c.g) << 8) | c.b;
     }
 
@@ -170,14 +178,29 @@ pub const Pose = struct {
     }
 };
 
-// Every bird into a fresh `mesh`, each one's texture laid out on it perched still.
-pub fn appendFlock(poses: []const ?Pose, mesh: *paper.Mesh) void {
+fn nextBand(poses: *[]const ?Pose) ?u8 {
+    while (poses.len > 0) {
+        const head = poses.*[0];
+        poses.* = poses.*[1..];
+        if (head) |bird| return bird.fitting.band(.plumage);
+    }
+    return null;
+}
+
+fn sameLayout(a: []const ?Pose, b: []const ?Pose) bool {
+    var left = a;
+    var right = b;
+    while (nextBand(&left)) |band| if (band != nextBand(&right)) return false;
+    return nextBand(&right) == null;
+}
+
+pub fn appendFlock(poses: []const ?Pose, previous: ?[]const ?Pose, mesh: *paper.Mesh) void {
+    for (poses) |optional| if (optional) |pose| pose.append(mesh);
+    const key = paper.Mesh.LayoutKey{ .shape = .flock };
+    if (previous) |prior| if (sameLayout(prior, poses) and mesh.drapeCached(key)) return;
     const rest = paper.restLayout();
-    for (poses) |optional| if (optional) |pose| {
-        pose.append(mesh);
-        pose.still().append(rest);
-    };
-    paper.drape(mesh);
+    for (poses) |optional| if (optional) |pose| pose.still().append(rest);
+    mesh.cacheDrape(key);
 }
 
 test "texture rides with a bird's wings and neck as it flaps and pecks" {
@@ -186,7 +209,38 @@ test "texture rides with a bird's wings and neck as it flaps and pecks" {
     var moving = paper.Mesh{};
     defer moving.deinit();
     const perched = Pose{ .pos = v(0, 0, 0), .yaw = 0.4 };
-    appendFlock(&.{perched}, still.start());
-    appendFlock(&.{Pose{ .pos = perched.pos, .yaw = perched.yaw, .peck = 0.7, .shift = 0.5, .spread = 1, .flap = 0.8 }}, moving.start());
+    appendFlock(&.{perched}, null, still.start());
+    appendFlock(&.{Pose{ .pos = perched.pos, .yaw = perched.yaw, .peck = 0.7, .shift = 0.5, .spread = 1, .flap = 0.8 }}, null, moving.start());
     try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
+}
+
+test "flock rest UVs follow visible plumage bands through animation and slot changes" {
+    const plain = Pose{ .pos = v(0, 0, 0), .yaw = 0.4 };
+    var cut = plain;
+    cut.fitting.cuts[0] = 3;
+    var flying = plain;
+    flying.spread = 1;
+    flying.flap = 0.7;
+    flying.pos = v(3, 2, -1);
+    const frames = [_][3]?Pose{
+        .{ plain, null, cut },
+        .{ null, flying, cut },
+        .{ cut, null, flying },
+        .{ null, cut, null },
+        .{ null, null, null },
+        .{ flying, null, null },
+    };
+    var mesh = paper.Mesh{};
+    defer mesh.deinit();
+    var fresh = paper.Mesh{};
+    defer fresh.deinit();
+    var previous: ?[]const ?Pose = null;
+    for (&frames, 0..) |*frame, i| {
+        const scratch = paper.restLayout();
+        appendFlock(frame, previous, mesh.start());
+        if (i == 1) try std.testing.expectEqual(@as(usize, 0), scratch.vertices.items.len);
+        appendFlock(frame, null, fresh.start());
+        try std.testing.expectEqualSlices(paper.Vertex, fresh.vertices.items, mesh.vertices.items);
+        previous = frame;
+    }
 }

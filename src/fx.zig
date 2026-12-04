@@ -5,7 +5,7 @@ const V = rl.Vector3;
 const v = V.init;
 const zero = v(0, 0, 0);
 
-pub const Kind = enum { blood, spark, dust, ember, heal, goo, spore, bubble, ichor, mud };
+pub const Kind = enum { blood, spark, dust, ember, heal, goo, spore, bubble, ichor, membrane, mud };
 
 pub fn particleColor(base: rl.Color, remaining: f32) rl.Color {
     const life = std.math.clamp(remaining, 0, 1);
@@ -42,6 +42,7 @@ const styles = std.EnumArray(Kind, Style).init(.{
     .spore = .{ .life = .{ 1.4, 2.6 }, .height = .{ 0.3, 0.75 }, .size = .{ 0.018, 0.034 }, .gravity = -0.35, .drifts = true, .rise_cap = 0.45 },
     .bubble = .{ .life = .{ 0.6, 1.0 }, .height = .{ 0.3, 1.2 }, .size = .{ 0.03, 0.055 }, .gravity = -1.6, .drifts = true },
     .ichor = .{ .gravity = 11, .fluid = .ichor },
+    .membrane = .{ .gravity = 10 },
     .mud = .{ .size = .{ 0.045, 0.1 }, .gravity = 15, .fluid = .mud },
 });
 
@@ -68,7 +69,7 @@ pub const Particle = struct {
 
     pub fn visualLife(p: Particle, area: *arena.Arena) f32 {
         const remaining = p.life / p.max_life;
-        if (p.velocity.y >= 0 or (p.kind == .spark and !p.bounced) or area.floorClearance(p.pos) <= 0) return remaining;
+        if (p.velocity.y >= 0 or (styles.get(p.kind).bounce != null and !p.bounced) or area.floorClearance(p.pos) <= 0) return remaining;
         const above = p.pos.y - area.floorAt(p.pos.x, p.pos.z);
         if (above < 0) return remaining;
         return @min(remaining, above / (-p.velocity.y * 0.16));
@@ -137,6 +138,27 @@ pub const Effects = struct {
         });
     }
 
+    pub fn rupture(e: *Effects, origin: V) void {
+        const phase = e.between(0, std.math.tau);
+        const center_y = origin.y + @import("bloat.zig").burst_height;
+        for (0..30) |i| {
+            const skin = i % 3 == 0;
+            const a = phase + @as(f32, @floatFromInt(i)) * @import("paper.zig").golden_angle + e.between(-0.14, 0.14);
+            const speed = e.between(1.6, if (skin) 3.6 else 5.2);
+            const y = e.between(-0.32, 0.38);
+            const rim = @sqrt(0.22 - y * y);
+            const life = e.between(0.65, 1.15);
+            e.push(.{
+                .kind = if (skin) .membrane else .ichor,
+                .pos = v(origin.x + rim * @cos(a), center_y + y, origin.z + rim * @sin(a)),
+                .velocity = v(speed * @cos(a), 4 * y + e.between(0.2, 2.1), speed * @sin(a)),
+                .size = if (skin) e.between(0.11, 0.20) else e.between(0.025, 0.07),
+                .life = life,
+                .max_life = life,
+            });
+        }
+    }
+
     pub fn burst(e: *Effects, kind: Kind, origin: V, direction: V, count: usize, power: f32) void {
         e.burstScaled(kind, origin, direction, count, power, 1);
     }
@@ -166,11 +188,8 @@ pub const Effects = struct {
         if (clearance <= 0) return;
         const stretch = e.between(1.1, 2.0);
         const fitted = @min(size, clearance / stretch);
-        // A splash across a step would hang in the air over its lower side.
         const level = area.rise(pos.x, pos.z);
-        for ([_][2]f32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } }) |d| {
-            if (@abs(area.rise(pos.x + d[0] * fitted * stretch, pos.z + d[1] * fitted * stretch) - level) > 0.01) return;
-        }
+        if (!area.groundMap().supportsStain(pos.x, pos.z, fitted * stretch, level)) return;
         e.stains[e.next_stain] = .{
             .fluid = fluid,
             .life = Stain.lifetime,
@@ -271,6 +290,23 @@ test "an uphill spark bounces where its flight meets the ramp" {
     try std.testing.expect(e.particles[1].life > 0);
     const rising = e.particles[1].pos;
     try std.testing.expect(rising.y > area.floorAt(rising.x, rising.z));
+}
+
+test "a slam stain needs support inside its footprint at a faceted pit" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var map = @import("world.zig").World{};
+    const pit = @import("terrain.zig").cellAt(0.25, 0.25).?;
+    map.terrain.levels[pit] = -1;
+    try area.loadEditor(&map);
+    try std.testing.expect(area.groundMap().corners[pit] != 0);
+    try std.testing.expect(area.rise(0.25, 0.25) < area.rise(-0.03, -0.03));
+    var e = Effects{};
+    const center = v(-0.03, 0, -0.03);
+    e.stain(center, zero, @import("golem.zig").fist_radius * 1.6, .mud, area);
+    try std.testing.expectEqual(@as(usize, 0), e.next_stain);
+    e.stain(center, zero, 0.02, .mud, area);
+    try std.testing.expectEqual(@as(usize, 1), e.next_stain);
 }
 
 test "floor stains fade gradually and reused slots start fresh" {

@@ -19,7 +19,8 @@ pub const Turn = struct {
     s: f32 = 0,
 
     pub fn of(degrees: f32) Turn {
-        const quarters = @mod(degrees / 90, 4);
+        const wrapped = @rem(degrees, 360);
+        const quarters = wrapped / 90;
         if (quarters == @round(quarters)) {
             const q: i32 = @mod(@as(i32, @intFromFloat(quarters)), 4);
             return switch (q) {
@@ -29,7 +30,7 @@ pub const Turn = struct {
                 else => .{ .c = 0, .s = -1 },
             };
         }
-        const r = std.math.degreesToRadians(degrees);
+        const r = std.math.degreesToRadians(wrapped);
         return .{ .c = @cos(r), .s = @sin(r) };
     }
 
@@ -46,7 +47,6 @@ pub const Turn = struct {
         return t.apply(0, 1);
     }
 
-    // The yaw whose `forward` is (dx, dz).
     pub fn yawFacing(dx: f32, dz: f32) f32 {
         const degrees = std.math.radiansToDegrees(std.math.atan2(@as(f64, dx), @as(f64, dz)));
         return @floatCast(@mod(degrees, 360));
@@ -117,17 +117,21 @@ pub const Stone = struct {
     }
 
     pub fn localFootprint(s: Stone, ceiling: f32) ?Block {
+        return s.localSection(ceiling, .below);
+    }
+
+    pub fn localSection(s: Stone, ceiling: f32, region: enum { below, at }) ?Block {
         var lo = std.math.inf(f32);
         var hi = -lo;
         var top = floor_y;
         for (s.profile, 0..) |a, i| {
             const b = s.profile[(i + 1) % s.profile.len];
             top = @max(top, a.y);
-            if (a.y <= ceiling) {
+            if (region == .below and a.y <= ceiling) {
                 lo = @min(lo, a.x);
                 hi = @max(hi, a.x);
             }
-            if ((a.y < ceiling) != (b.y < ceiling)) {
+            if ((a.y <= ceiling) != (b.y <= ceiling)) {
                 const x = std.math.lerp(a.x, b.x, (ceiling - a.y) / (b.y - a.y));
                 lo = @min(lo, x);
                 hi = @max(hi, x);
@@ -166,7 +170,12 @@ pub const Site = struct {
         return .{ .x = s.x, .z = s.z, .w = s.w, .d = s.d, .top = s.top, .turn = .of(s.yaw) };
     }
 };
+const arch_inner: f32 = 0.61;
 const arch_outer: f32 = 0.94;
+
+pub fn archPost(w: f32) f32 {
+    return w * (arch_inner + arch_outer) / 2;
+}
 // Course heights: the arch's in metres, the pier's as fractions of its height.
 const arch_plinth = 0.19;
 const arch_impost = 0.16;
@@ -208,10 +217,10 @@ pub const Fabric = struct {
         switch (s.kind) {
             .arch => {
                 const shaft_rows = 4;
-                const inner = span * 0.61;
+                const inner = span * arch_inner;
                 const outer = span * arch_outer;
                 const spring = h - outer;
-                const post = (inner + outer) / 2;
+                const post = archPost(span);
                 const shaft = (outer - inner) / 2;
                 const shaft_height = spring - (arch_plinth + arch_impost);
                 for ([_]f32{ -post, post }, 0..) |x, side| {
@@ -280,6 +289,19 @@ pub const Fabric = struct {
 
 fn number(i: usize) f32 {
     return @floatFromInt(i);
+}
+
+test "large yaw values retain the angle within their last turn" {
+    try std.testing.expectEqual(Turn.of(280), Turn.of(1_000_000_000));
+    try std.testing.expectEqual(Turn.of(-280), Turn.of(-1_000_000_000));
+}
+
+test "every ruin's stones fit the fabric for each count of missing stones" {
+    const world = @import("world.zig");
+    for ([_]Kind{ .arch, .pier, .wall }) |kind| for (0..world.max_missing + 1) |missing| {
+        const fabric = Fabric.build(.{ .kind = kind, .x = 0, .z = 0, .w = 1.7, .d = 0.46, .top = 3.1, .missing = missing });
+        try std.testing.expect(fabric.count <= max_stones);
+    };
 }
 
 test "every stone of the shortest wall winds the same way as a long wall's" {

@@ -49,16 +49,7 @@ const bevel_ridge_height: f32 = 0.016;
 
 const Rotation = melee.Rotation;
 
-const Frame = struct {
-    origin: V,
-    x: V,
-    y: V,
-    z: V,
-
-    fn point(f: Frame, a: V) V {
-        return along(along(along(f.origin, f.x, a.x), f.y, a.y), f.z, a.z);
-    }
-};
+const Frame = paper.Frame;
 
 const bendPoint = paper.bendPoint;
 
@@ -103,15 +94,15 @@ pub const Rig = struct {
         const guard = @max(m.guard, parry);
         const impact = m.reaction_age;
         const u = std.math.clamp(impact / motion.reaction_time, 0, 1);
-        const w = std.math.clamp((u - 0.33) / 0.67, 0, 1);
-        const recoil = melee.ease(u, 0, 0.33) * (1 - w) * (1 - w) * @cos(std.math.tau * 0.75 * w) * guard;
+        const w = arena.ramp(u, 0.33, 1);
+        const recoil = arena.ease(u, 0, 0.33) * (1 - w) * (1 - w) * @cos(std.math.tau * 0.75 * w) * guard;
         const block = if (m.reaction == .block) recoil else 0;
-        const sweep = if (parrying) (2 * melee.ease(t, sim.parry_open, sim.parry_close) - melee.ease(t, 0, sim.parry_open)) * parry else 0;
+        const sweep = if (parrying) (2 * arena.ease(t, sim.parry_open, sim.parry_close) - arena.ease(t, 0, sim.parry_open)) * parry else 0;
         const hurt = g.staggerArc();
         const fall = g.slump();
         const bend = if (striking) stroke.bend else 0.76 * tuck + std.math.lerp(0.052 * m.forward, 0.419, run) * m.moving + 0.07 * guard - 0.15 * block - 0.22 * hurt + 0.977 * fall;
         const landing_roll = g.action == .roll and t >= RollFlip.end;
-        const gait_blend: f32 = if (landing_roll) melee.ease(t, RollFlip.end, sim.roll_exit_end) else if (g.action == .idle and g.state == .playing and !g.guard) 1 else 0;
+        const gait_blend: f32 = if (landing_roll) arena.ease(t, RollFlip.end, sim.roll_exit_end) else if (g.action == .idle and g.state == .playing and !g.guard) 1 else 0;
         const upright_tilt = if (landing_roll) tilt - std.math.tau else tilt;
         const lift = if (g.action == .heavy) melee.window(t, 0.015, 0.29, 0.42, 0.62) else 0;
         const slash = if (g.action == .swing) melee.window(t, 0.03, 0.26, 0.32, 0.55) else 0;
@@ -155,11 +146,11 @@ pub const Rig = struct {
         };
         r.lamp.origin = r.torso(hook);
         if (climb.weight > 0) {
-            const carry = melee.blend(stroke, melee.heroPose(v(0.38, 0.91 - 0.035 * climb.beat, 0.19), 1.52, 0.92, 0), climb.weight);
+            const carry = melee.blend(stroke, melee.heroPose(v(0.38, 0.89 + 0.18 * climb.rungOffset(-1), 0.19), 1.52, 0.92, 0), climb.weight);
             r.grip = carry.grip();
             r.axis = carry.axis();
             r.edge = carry.edgeDirection();
-            r.hand = rl.math.vector3Lerp(r.hand, v(-0.25, 1.16 + 0.085 * climb.beat, 0.31), climb.weight);
+            r.hand = rl.math.vector3Lerp(r.hand, v(-0.25, 3 * arena.terrain.Ladder.rung_spacing + climb.rungOffset(1), 0.31), climb.weight);
         }
         if (g.action == .roll) {
             const bank = 0.46 * melee.window(t, 0, 0.19, 0.44, 0.79);
@@ -210,7 +201,8 @@ pub const Rig = struct {
                 const dy = (goal - r.point(ankle).y) * plant;
                 leg.ankle.y += dy * c;
                 leg.ankle.z -= dy * s;
-                leg.ankle = rl.math.vector3Lerp(leg.ankle, v(side * 0.15, sole_drop + 0.12 + side * 0.085 * climb.beat, 0.12), climb.weight);
+                leg.ankle = rl.math.vector3Lerp(leg.ankle, v(side * 0.15, sole_drop + climb.rungOffset(side), 0.12), climb.weight);
+                leg.pitch *= 1 - climb.weight;
                 const solved = paper.twoBone(hip, leg.ankle, thigh, shin_length, v(0, 0, 1));
                 leg.knee = solved.middle;
                 leg.ankle = solved.end;
@@ -256,7 +248,7 @@ pub const Rig = struct {
     }
 
     fn torso(r: *const Rig, a: V) V {
-        return along(a, difference(r.chest(a), a), std.math.clamp((a.y - 0.70) / 0.40, 0, 1));
+        return rl.math.vector3Lerp(a, r.chest(a), arena.ramp(a.y, 0.70, 1.10));
     }
 
     const hook = v(0.244, 0.946, 0.222);
@@ -276,7 +268,7 @@ pub const Rig = struct {
 };
 
 pub fn rollPitch(t: f32) f32 {
-    return std.math.degreesToRadians(RollFlip.tuck_degrees * (1 - std.math.pow(f32, 1 - @min(1, t / 0.32), 2)) + RollFlip.spin_degrees * melee.ease(t, 0.06, 0.48) + RollFlip.land_degrees * melee.ease(t, 0.37, RollFlip.end));
+    return std.math.degreesToRadians(RollFlip.tuck_degrees * (1 - std.math.pow(f32, 1 - @min(1, t / 0.32), 2)) + RollFlip.spin_degrees * arena.ease(t, 0.06, 0.48) + RollFlip.land_degrees * arena.ease(t, 0.37, RollFlip.end));
 }
 
 const Map = struct {
@@ -490,8 +482,8 @@ fn armAndGlove(p: Paper, hand: V, axis: V, side: f32) void {
     const top = section(4, arm.shoulder, arm.hinge, rl.math.vector3CrossProduct(upper, arm.hinge), 0.115, 0.122);
     const elbow = section(4, arm.elbow, arm.hinge, rl.math.vector3CrossProduct(bend, arm.hinge), 0.086, 0.092);
     const fore = rl.math.vector3CrossProduct(lower, arm.hinge);
-    const cuff = section(4, along(arm.elbow, difference(arm.wrist, arm.elbow), 0.56), arm.hinge, fore, 0.084, 0.080);
-    const seam = section(4, along(arm.elbow, difference(arm.wrist, arm.elbow), 0.63), arm.hinge, fore, 0.079, 0.076);
+    const cuff = section(4, rl.math.vector3Lerp(arm.elbow, arm.wrist, 0.56), arm.hinge, fore, 0.084, 0.080);
+    const seam = section(4, rl.math.vector3Lerp(arm.elbow, arm.wrist, 0.63), arm.hinge, fore, 0.079, 0.076);
     const wrist = section(4, arm.wrist, arm.hinge, fore, 0.057, 0.061);
     sleeve.fan(arm.shoulder, &top, plum);
     sleeve.join(&top, &elbow, plum);
@@ -612,13 +604,13 @@ fn beltLantern(body: Paper) void {
         const b = top[j];
         const c = bottom[j];
         const d = bottom[i];
-        const lx = along(d, difference(c, d), 0.13);
-        const rx = along(d, difference(c, d), 0.87);
-        const tl = along(a, difference(b, a), 0.13);
-        const tr = along(a, difference(b, a), 0.87);
-        const l = along(lx, difference(tl, lx), 0.82);
-        const r = along(rx, difference(tr, rx), 0.82);
-        const apex = along(tl, difference(tr, tl), 0.50);
+        const lx = rl.math.vector3Lerp(d, c, 0.13);
+        const rx = rl.math.vector3Lerp(d, c, 0.87);
+        const tl = rl.math.vector3Lerp(a, b, 0.13);
+        const tr = rl.math.vector3Lerp(a, b, 0.87);
+        const l = rl.math.vector3Lerp(lx, tl, 0.82);
+        const r = rl.math.vector3Lerp(rx, tr, 0.82);
+        const apex = rl.math.vector3Lerp(tl, tr, 0.50);
         p.quad(d, lx, tl, a, metal);
         p.quad(rx, c, b, tr, metal);
         p.tri(tl, apex, l, metal);
@@ -643,9 +635,11 @@ pub fn loadPaper() !rl.Texture2D {
 
 fn dress(rig: *const Rig, flash: bool, mesh: *paper.Mesh) void {
     emit(.{ .map = .{ .rig = rig }, .flash = flash, .mesh = mesh.start() });
+    const key = paper.Mesh.LayoutKey{ .shape = .hero, .flash = flash };
+    if (mesh.drapeCached(key)) return;
     const rest = rig.resting();
     emit(.{ .map = .{ .rig = &rest }, .flash = flash, .mesh = paper.restLayout() });
-    paper.drape(mesh);
+    mesh.cacheDrape(key);
 }
 
 pub fn build(rig: *const Rig, flash: bool, mesh: *paper.Mesh) !void {
@@ -686,8 +680,11 @@ test "texture rides with the hero's legs, arms, cape and sword instead of slidin
     for (0..40) |_| g.update(.{ .move = v(1, 0, 0.4), .aim = v(0, 0, 1) }, area);
     g.update(.{ .attack = true, .aim = v(0, 0, 1) }, area);
     for (0..12) |_| g.update(.{ .move = v(1, 0, 0.4) }, area);
-    dress(&art.Actors.init(&g, area).rig, false, &moving);
+    const pose = art.Actors.init(&g, area).rig;
+    dress(&pose, false, &moving);
     try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
+    dress(&pose, false, &still);
+    try std.testing.expectEqualSlices(paper.Vertex, moving.vertices.items, still.vertices.items);
 }
 
 test "hip lantern stays suspended at fixed length as the hero moves and guards" {

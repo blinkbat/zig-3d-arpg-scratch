@@ -45,11 +45,13 @@ const tiles = std.EnumArray(Pattern, [tile_side]*const [tile_side]u8).init(.{
 });
 
 pub const Model = enum {
-    hero, pib, slime, bloat, golem, tree, snag, grass, ruins, brazier, floor, bird,
+    hero, pib, slime, bloat, golem, tree, snag, grass, ruins, brazier, floor, bird, cracked_soul, chest,
 
     pub fn name(m: Model) [:0]const u8 {
         return switch (m) {
             .bird => "Bird",
+            .cracked_soul => "Cracked Soul",
+            .chest => "Chest",
             .bloat => "Caustic Bloat",
             .golem => "Mud Golem",
             .hero => "Hero", .pib => "Pib", .slime => "Mold Slime", .tree => "Tree", .snag => "Snag",
@@ -58,10 +60,10 @@ pub const Model = enum {
     }
 
     pub fn of(kind: world.Kind) Model {
-        return world.sameTag(Model, kind) orelse switch (kind.group()) {
+        return world.sameTag(Model, kind.base()) orelse switch (kind.group()) {
             .ruin, .fixture => .ruins,
             .landform => .floor,
-            .trunk, .tuft, .foe, .wildlife => unreachable,
+            .trunk, .tuft, .foe, .wildlife, .item, .container => unreachable,
         };
     }
 
@@ -69,6 +71,7 @@ pub const Model = enum {
         units,
         props,
         ground,
+        interactables,
     };
 
     pub fn group(m: Model) Group {
@@ -76,6 +79,7 @@ pub const Model = enum {
             .hero, .pib, .slime, .bloat, .golem, .bird => .units,
             .tree, .snag, .grass, .ruins, .brazier => .props,
             .floor => .ground,
+            .chest, .cracked_soul => .interactables,
         };
     }
 
@@ -85,11 +89,12 @@ pub const Model = enum {
 
     // The hero and the ground have one look each; every other placed object may wear its own.
     pub fn tailored(m: Model) bool {
-        return m != .hero and m != .floor;
+        return m.parts().len != 0 and m != .hero and m != .floor;
     }
 
     pub fn parts(m: Model) []const Part {
         return switch (m) {
+            .cracked_soul, .chest => &.{},
             .bird => &.{.plumage},
             .bloat => &.{ .sac, .tendrils, .bloat_eye },
             .golem => &.{ .mud, .drips },
@@ -101,14 +106,22 @@ pub const Model = enum {
             .grass => &.{.blades},
             .ruins => &.{.stone},
             .brazier => &.{.bowl},
-            .floor => &.{ .moss, .loam, .dirt, .dark_dirt, .light_grass, .cliff },
+            .floor => &floor_parts,
         };
     }
+};
+
+const floor_parts = blk: {
+    const covers = std.enums.values(terrain.Cover);
+    var parts: [covers.len]Part = undefined;
+    for (covers, &parts) |cover, *part| part.* = Part.ofCover(cover);
+    break :blk parts ++ [_]Part{.cliff};
 };
 
 pub const Part = enum {
     hat, coat, cape, hide, trousers, bark, leaves, wood, blades, stone, bowl, moss,
     sac, tendrils, gel, veins, bloat_eye, cliff, plumage, loam, dirt, dark_dirt, light_grass, mud, drips,
+    sand, river_gravel, red_clay, pine_duff, dry_grass, lichen,
 
     pub fn name(p: Part) [:0]const u8 {
         return switch (p) {
@@ -121,6 +134,7 @@ pub const Part = enum {
             .bark => "Bark", .leaves => "Leaves", .wood => "Wood", .blades => "Blades", .stone => "Stone",
             .bowl => "Bowl", .moss => "Moss", .cliff => "Cliff",
             .loam => "Loamy tufts", .dirt => "Dirt", .dark_dirt => "Dark dirt", .light_grass => "Light grass",
+            .sand => "Sand", .river_gravel => "River gravel", .red_clay => "Red clay", .pine_duff => "Pine duff", .dry_grass => "Dry grass", .lichen => "Lichen",
         };
     }
 
@@ -133,12 +147,10 @@ pub const Part = enum {
         return p.procedural() or p == .stone or p == .bowl;
     }
 
-    // Exposed soil, layered in bands the Strata panel shapes.
     pub fn layered(p: Part) bool {
         return p == .cliff;
     }
 
-    // The ground cover this part paints, named alike.
     pub fn cover(p: Part) ?terrain.Cover {
         return world.sameTag(terrain.Cover, p);
     }
@@ -152,6 +164,7 @@ pub const Part = enum {
         return switch (p) {
             .loam => 1.3,
             .light_grass => 2.1,
+            .dry_grass => 1.7,
             else => 0,
         };
     }
@@ -167,6 +180,7 @@ pub const Part = enum {
             .bark => 0x472e31, .leaves => 0x6ab86f, .wood => 0x655b55, .blades => 0x98b37f,
             .stone => 0x8b9286, .bowl => 0x505753, .moss => 0x474b3a, .cliff => 0x795237,
             .loam => 0x4f4a33, .dirt => 0x6a5541, .dark_dirt => 0x33291f, .light_grass => 0x66753f,
+            .sand => 0xc1aa7e, .river_gravel => 0x89857a, .red_clay => 0xa16b50, .pine_duff => 0x71583f, .dry_grass => 0xa29761, .lichen => 0x889176,
         };
     }
 
@@ -197,6 +211,42 @@ pub const Part = enum {
     fn defaults(p: Part) Material {
         var m = Material.fromPigment(p.pigment());
         switch (p) {
+            .sand => {
+                m.pattern = .ash;
+                m.variance = 35;
+                m.smoothness = 190;
+                m.size = 53;
+            },
+            .river_gravel => {
+                m.pattern = .pebbles;
+                m.variance = 87;
+                m.smoothness = 96;
+                m.size = 77;
+            },
+            .red_clay => {
+                m.pattern = .peat;
+                m.variance = 34;
+                m.smoothness = 220;
+                m.size = 145;
+            },
+            .pine_duff => {
+                m.pattern = .wood_grain;
+                m.variance = 62;
+                m.smoothness = 145;
+                m.size = 65;
+            },
+            .dry_grass => {
+                m.pattern = .rough_grass;
+                m.variance = 55;
+                m.smoothness = 160;
+                m.size = 83;
+            },
+            .lichen => {
+                m.pattern = .moss;
+                m.variance = 49;
+                m.smoothness = 202;
+                m.size = 145;
+            },
             .hat => m.pattern = .ash,
             .coat => m.pattern = .peat,
             .cape => m.pattern = .moss,
@@ -278,6 +328,12 @@ const stains = [_][3]f32{
     .{ 0.88, 0.83, 0.74 }, .{ 1.10, 1.05, 0.93 },
 };
 pub const ink_levels = stains.len;
+const ink_bits = std.math.log2_int_ceil(usize, ink_levels);
+const ink_mask = (1 << ink_bits) - 1;
+comptime {
+    std.debug.assert(std.math.isPowerOfTwo(tile_side));
+    std.debug.assert(tile_side * ink_bits <= @bitSizeOf(u16));
+}
 const ink_neutral: f32 = 0.82;
 const ink_variance: f32 = 1.38;
 
@@ -285,12 +341,12 @@ pub const shader_material_data = blk: {
     @setEvalBranchQuota(100_000);
     const fmt = std.fmt.comptimePrint;
     const source = fmt(
-        "const int clothStart = {d}, heroParts = {d}, partCount = {d}, propBandStart = {d}, steelBand = {d}, bandStride = {d}, tileSide = {d}, golemIrisBand = {d};\n" ++
+        "const int clothStart = {d}, heroParts = {d}, partCount = {d}, propBandStart = {d}, steelBand = {d}, bandStride = {d}, tileSide = {d}, golemIrisBand = {d}, inkBits = {d}, inkMask = {d};\n" ++
             "const int cutBandStart = {d}, maxCuts = {d}, uncutAlpha = {d};\n" ++
             "const int settingsRow = {d}, dyeRow = {d}, rangeRow = {d}, gradeRow = {d};\n" ++
             "const float inkNeutral = {d:.2}, inkVariance = {d:.2};\n",
         .{
-            first_cloth_band, hero_parts, part_count, prop_band_start, steel_band, band_stride, tile_side, golem_iris_band,
+            first_cloth_band, hero_parts, part_count, prop_band_start, steel_band, band_stride, tile_side, golem_iris_band, ink_bits, ink_mask,
             cut_band_start, max_cuts, uncut_alpha,
             @intFromEnum(MaterialRow.settings), @intFromEnum(MaterialRow.dye), @intFromEnum(MaterialRow.range), @intFromEnum(MaterialRow.grade),
             ink_neutral, ink_variance,
@@ -306,6 +362,7 @@ pub const shader_material_data = blk: {
         dye.* = fmt("vec3({d},{d},{d})", .{ c.red, c.green, c.blue });
         density.* = fmt("{d:.1}", .{part.density()});
         const uv: enum { paper, local, world } = switch (part_models.get(part)) {
+            .cracked_soul, .chest => unreachable,
             .hero, .pib, .golem => .paper,
             .bird, .bloat, .slime => .local,
             .tree, .snag, .grass, .ruins, .brazier, .floor => .world,
@@ -316,6 +373,20 @@ pub const shader_material_data = blk: {
     const covers = std.enums.values(terrain.Cover);
     var cover_parts: [covers.len][]const u8 = undefined;
     var cover_tufts: [covers.len][]const u8 = undefined;
+    var edge_scales: [covers.len][]const u8 = undefined;
+    for (covers, &edge_scales) |c, *scale| scale.* = switch (c) {
+        .moss, .lichen => "vec2(5, 5)",
+        .light_grass, .dry_grass, .loam => "vec2(12, 3)",
+        .sand => "vec2(2, 4)",
+        .river_gravel => "vec2(10, 10)",
+        .pine_duff => "vec2(4, 13)",
+        .red_clay, .dirt, .dark_dirt => "vec2(3, 3)",
+    };
+    const edge_scale_list = edge_scales;
+    var border_ids: []const u8 = "";
+    for (std.enums.values(terrain.Border)) |border| {
+        border_ids = border_ids ++ fmt("const int border_{s} = {d};\n", .{ @tagName(border), @intFromEnum(border) });
+    }
     for (covers, &cover_parts, &cover_tufts) |c, *part, *tuft| {
         part.* = fmt("{d}", .{@intFromEnum(Part.ofCover(c))});
         tuft.* = fmt("{d:.2}", .{Part.ofCover(c).tufts()});
@@ -327,7 +398,11 @@ pub const shader_material_data = blk: {
     for (patterns, 0..) |pattern, i| {
         for (0..tile_side) |y| {
             var bits: u16 = 0;
-            for (0..tile_side) |x| bits |= @as(u16, pattern.pixel(x, y)) << @intCast(2 * x);
+            for (0..tile_side) |x| {
+                const ink = pattern.pixel(x, y);
+                std.debug.assert(ink < ink_levels);
+                bits |= @as(u16, ink) << @intCast(ink_bits * x);
+            }
             rows[i * tile_side + y] = fmt("{d}", .{bits});
         }
     }
@@ -337,7 +412,7 @@ pub const shader_material_data = blk: {
     const trait_list = traits;
     const row_list = rows;
     const array = render_target.glslArray;
-    break :blk source ++
+    break :blk source ++ border_ids ++
         array("vec3", "stains", fmt("{d}", .{stains.len}), &ink_list) ++
         array("vec3", "baseDye", "partCount", &dye_list) ++
         array("float", "patternDensity", "partCount", &density_list) ++
@@ -345,6 +420,7 @@ pub const shader_material_data = blk: {
         fmt("const int sacPart = {d}, bloatEyePart = {d};\n", .{ @intFromEnum(Part.sac), @intFromEnum(Part.bloat_eye) }) ++
         fmt("const int coverCount = {d}, baseCover = {d};\n", .{ covers.len, @intFromEnum(terrain.Cover.base) }) ++
         array("int", "coverParts", "coverCount", &cover_part_list) ++
+        array("vec2", "coverEdgeScale", "coverCount", &edge_scale_list) ++
         array("float", "coverTufts", "coverCount", &cover_tuft_list) ++
         "struct PartTraits { bool plant; bool localUV; bool paper; bool varied; int cover; };\n" ++
         array("PartTraits", "partTraits", "partCount", &trait_list) ++
@@ -625,10 +701,15 @@ pub const Tailor = struct {
         inline for (comptime std.meta.fieldNames(Material)) |name| {
             if (t.set.contains(@field(Trait, name))) @field(m, name) = @field(t.values, name);
         }
+        for (range_pairs) |pair| {
+            const low = m.channel(pair[0]);
+            const high = m.channel(pair[1]);
+            if (low.* <= high.*) continue;
+            if (!t.owns(pair[1])) low.* = high.* else if (!t.owns(pair[0])) high.* = low.* else std.mem.swap(u8, low, high);
+        }
         return m;
     }
 
-    // Every trait where `after` departs from `before` becomes this part's own.
     pub fn adopt(t: *Tailor, before: Material, after: Material) void {
         inline for (comptime std.meta.fieldNames(Material)) |name| {
             if (@field(before, name) != @field(after, name)) {
@@ -647,7 +728,6 @@ pub fn traitOf(slider: Slider) ?Trait {
     return world.sameTag(Trait, slider);
 }
 
-// The models a placement can be, and the most parts any of them has.
 pub fn tailorable(kind: world.Kind) bool {
     return Model.of(kind).tailored();
 }
@@ -681,7 +761,6 @@ pub const Tailoring = struct {
         return true;
     }
 
-    // `looks` with `model`'s parts as this object wears them.
     pub fn over(t: Tailoring, looks: Looks, model: Model) Looks {
         var worn = looks;
         for (model.parts()) |part| {
@@ -721,7 +800,7 @@ pub const Fitting = struct {
 
 pub const Cut = struct { part: Part, tailor: Tailor };
 
-const uncut_alpha: u8 = std.math.maxInt(u8);
+pub const uncut_alpha: u8 = std.math.maxInt(u8);
 const cut_band_start: u8 = golem_iris_band + 1;
 pub const max_cuts = @as(usize, std.math.maxInt(u8)) + 1 - cut_band_start;
 
@@ -830,7 +909,7 @@ pub const Finishes = struct {
         }
         var texels: MaterialTexels = undefined;
         materialTexels(looks, cuts, &texels);
-        if (f.texture) |t| rl.updateTexture(t, &texels) else f.texture = try render_target.floatTexture(&texels, material_columns, material_rows);
+        try render_target.uploadFloat(&f.texture, &texels, material_columns, material_rows);
         rl.setShaderValue(shader, f.strata, &looks.strata.factors(), .vec4);
         f.uploaded = .{ .looks = looks, .cuts = cuts.* };
     }
@@ -852,7 +931,7 @@ const max_looks_bytes = 256 * 1024;
 const allocator = std.heap.page_allocator;
 
 fn saveTo(looks: Looks, dir: std.fs.Dir) !void {
-    try world.writeAtomic(dir, file_name, looks, writeLooks);
+    try world.writeAtomic(dir, file_name, looks, writeLooks, max_looks_bytes);
 }
 
 fn writeLooks(looks: Looks, out: anytype) !void {
@@ -1158,6 +1237,27 @@ test "a fixed dye varies only inside the authored plant ranges" {
     leaves.setChannel(.value_high, 0);
     try std.testing.expectEqual(leaves.hue_low, leaves.hue_high);
     try std.testing.expectEqual(leaves.value_low, leaves.value_high);
+}
+
+test "tailored variation ranges stay ordered when defaults or other selected objects differ" {
+    const base = Part.leaves.defaults();
+    var own = Tailor{};
+    var edit = base;
+    edit.hue_low = 215;
+    edit.value_high = 45;
+    own.adopt(base, edit);
+    var defaults = base;
+    defaults.hue_high = 180;
+    defaults.value_low = 90;
+    const worn = own.over(defaults);
+    try std.testing.expectEqual(defaults.hue_high, worn.hue_low);
+    try std.testing.expectEqual(defaults.value_low, worn.value_high);
+    var second = edit;
+    second.hue_high = 120;
+    own.adopt(edit, second);
+    const both = own.over(defaults);
+    try std.testing.expectEqual(second.hue_high, both.hue_low);
+    try std.testing.expectEqual(edit.hue_low, both.hue_high);
 }
 
 test "strata midpoints are neutral and old saves inherit the bundled strata" {

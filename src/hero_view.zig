@@ -19,6 +19,8 @@ pub fn framing(model: wardrobe.Model) Framing {
         .hero => .{ .target_y = 0.99, .height = 2.64, .width = 3.12 },
         .slime => .{ .target_y = 0.32, .height = 1.3, .width = 1.9 },
         .pib => .{ .target_y = 0.78, .height = 1.95, .width = 2.7 },
+        .cracked_soul => .{ .target_y = 0.55, .height = 1.8, .width = 2.1 },
+        .chest => .{ .target_y = 0.42, .height = 1.5, .width = 1.9, .pitch = 0.32 },
         .bird => .{ .target_y = 0.34, .height = 1.22, .width = 1.65 },
         .bloat => .{ .target_y = 1.26, .height = 2.1, .width = 2.3 },
         .golem => .{ .target_y = 1.2 * golem_model.scale, .height = 2.8 * golem_model.scale, .width = 3.3 * golem_model.scale },
@@ -66,7 +68,7 @@ const Material = struct {
         errdefer rl.unloadTexture(texture);
         const cloth = try render_target.loadShader(render_target.glsl(@embedFile("hero.vert")), render_target.glsl(wardrobe.material_glsl ++ @embedFile("hero.frag")), error.ModelShader);
         errdefer rl.unloadShader(cloth);
-        (try render_target.requireLocations(ClothSampler, cloth)).put(cloth, .materialData, @intFromEnum(ClothSampler.materialData));
+        try render_target.bindSamplers(ClothSampler, cloth);
         return .{ .texture = texture, .cloth = cloth, .finishes = try .require(cloth), .uniforms = render_target.locations(ClothUniform, cloth) };
     }
 };
@@ -122,7 +124,7 @@ pub const Viewer = struct {
     ruin: ?paper.VertexArray = null,
     figure: paper.Mesh = .{},
     shell: paper.Mesh = .{},
-    static_foe: ?wardrobe.Model = null,
+    figure_model: ?wardrobe.Model = null,
     game: sim.Game = mannequin(),
     clip: Clip = .idle,
     ticks: usize = 0,
@@ -242,34 +244,46 @@ pub const Viewer = struct {
         const facing = V(0, 0, 1);
         switch (model) {
             .hero => {
-                viewer.static_foe = null;
+                viewer.figure_model = null;
                 const actors = art.Actors.init(&viewer.game, previewArena());
                 m.uniforms.put(m.cloth, .lanternPos, actors.lantern());
                 try hero.build(&actors.rig, false, &viewer.figure);
                 viewer.drawFigure(m, false);
             },
+            .cracked_soul => {},
+            .chest => {
+                viewer.figure_model = null;
+                const swing: f32 = @floatCast(0.5 - 0.5 * @cos(rl.getTime() * 1.6));
+                const pose = @import("chest.zig").Pose{ .pos = preview_origin, .turn = .of(-30), .open = swing };
+                pose.append(viewer.figure.start());
+                try viewer.figure.upload();
+                viewer.drawFigure(m, false);
+            },
             .bird => {
-                viewer.static_foe = null;
-                const mesh = viewer.figure.start();
-                const pose = @import("bird.zig").Pose{ .pos = preview_origin, .yaw = 0.8 };
-                pose.append(mesh);
-                try mesh.upload();
+                if (viewer.figure_model != model) {
+                    viewer.figure_model = null;
+                    const mesh = viewer.figure.start();
+                    const pose = @import("bird.zig").Pose{ .pos = preview_origin, .yaw = 0.8 };
+                    pose.append(mesh);
+                    try mesh.upload();
+                    viewer.figure_model = model;
+                }
                 viewer.drawFigure(m, false);
             },
             .slime, .pib, .bloat, .golem => {
-                if (viewer.static_foe != model or model == .golem) {
-                    viewer.static_foe = null;
-                    const pose: art.FoePose = switch (model) {
-                        .slime => .{ .slime = .{ .pos = preview_origin, .face = facing } },
-                        .pib => .{ .pib = .{ .pos = preview_origin, .face = facing } },
-                        .bloat => .{ .bloat = .{ .pos = preview_origin, .face = facing } },
-                        .golem => .{ .golem = .{ .pos = preview_origin, .face = facing, .wave = viewer.golem_time * golem_model.wave_rate } },
-                        else => unreachable,
-                    };
+                const pose: art.FoePose = switch (model) {
+                    .slime => .{ .slime = .{ .pos = preview_origin, .face = facing } },
+                    .pib => .{ .pib = .{ .pos = preview_origin, .face = facing } },
+                    .bloat => .{ .bloat = .{ .pos = preview_origin, .face = facing } },
+                    .golem => .{ .golem = .{ .pos = preview_origin, .face = facing, .wave = viewer.golem_time * golem_model.wave_rate } },
+                    else => unreachable,
+                };
+                if (viewer.figure_model != model or model == .golem) {
+                    viewer.figure_model = null;
                     try pose.build(false, false, &viewer.figure, &viewer.shell);
-                    viewer.static_foe = model;
+                    viewer.figure_model = model;
                 }
-                viewer.drawFigure(m, model == .slime or model == .bloat);
+                viewer.drawFigure(m, pose.hasMembrane());
             },
             .tree, .snag, .grass => viewer.plant.?.draw(m.cloth, inspecting),
             .ruins => viewer.ruin.?.drawRange(m.cloth, rl.gl.rlGetTextureIdDefault(), 0, viewer.ruin.?.count),
@@ -277,6 +291,7 @@ pub const Viewer = struct {
             .floor => art.previewFloor(),
         }
         rl.endShaderMode();
+        if (model == .cracked_soul) paper.translucent(art.drawCrackedSoul, .{ art.crackedSoulCenter(preview_origin), @as(f32, @floatCast(rl.getTime())) });
         if (model == .hero) paper.translucent(art.previewSwoosh, .{ &viewer.game, camera });
         rl.gl.rlEnableBackfaceCulling();
         rl.endMode3D();
@@ -309,7 +324,7 @@ pub const Viewer = struct {
                 seen.insert(study.clip);
             }
         }
-        const square = squareView();
+        const square = capture_image.squareView();
         const side: i32 = @intFromFloat(square.width);
         const tile = 288;
         const frames = 28;
@@ -345,7 +360,7 @@ pub const Viewer = struct {
             .{ "Above", .{ .yaw = 0, .pitch = half_pi } },
             .{ "Below", .{ .yaw = 0, .pitch = -half_pi } },
         };
-        const square = squareView();
+        const square = capture_image.squareView();
         const side: i32 = @intFromFloat(square.width);
         var sheet = capture_image.Sheet.init(views.len, 3, side, side);
         defer sheet.deinit();
@@ -360,14 +375,8 @@ pub const Viewer = struct {
     }
 };
 
-fn squareView() rl.Rectangle {
-    const side = rl.getScreenHeight();
-    const span: f32 = @floatFromInt(side);
-    return .{ .x = @floatFromInt(@divTrunc(rl.getScreenWidth() - side, 2)), .y = 0, .width = span, .height = span };
-}
-
 fn captionSquare(font: rl.Font, text: [:0]const u8, square: rl.Rectangle, size: f32) void {
-    rl.drawTextEx(font, text, rl.Vector2.init(square.x + 20, square.height - 48), size, 0.4, rl.Color.init(74, 61, 54, 255));
+    rl.drawTextEx(font, text, rl.Vector2.init(square.x + 20, square.y + square.height - 48), size, 0.4, rl.Color.init(74, 61, 54, 255));
 }
 
 test "viewer plays live game actions and advances cloth independently of render rate" {

@@ -1,6 +1,8 @@
 const std = @import("std");
 const V = @import("raylib").Vector3;
-const approach = @import("melee.zig").approach;
+const melee = @import("melee.zig");
+const arena = @import("arena.zig");
+const approach = melee.approach;
 pub const walk_speed: f32 = 3.6;
 pub const sprint_speed: f32 = 6.0;
 pub const guard_speed: f32 = 2.15;
@@ -34,10 +36,9 @@ pub fn strafeFoot(phase: f32) StrafeFoot {
     const w3 = w2 * w;
     const launch = -2 * strafe_reach * swing_length / strafe_stance;
     const offset = -strafe_reach * (2 * w3 - 3 * w2 + 1) + launch * (w3 - 2 * w2 + w) + strafe_reach * (3 * w2 - 2 * w3);
-    return .{ .offset = offset, .arc = @sin(std.math.pi * w), .swing = true, .travel = w };
+    return .{ .offset = offset, .arc = melee.arch(w), .swing = true, .travel = w };
 }
 
-// Hip flex the grapevine adds: the crossing leg swings through in front and settles back while planted, its partner passes behind.
 pub fn strafeFlex(foot: StrafeFoot, crossing: bool) f32 {
     if (!crossing) return -strafe_behind * foot.arc;
     if (!foot.swing) return strafe_land * (1 - 2 * foot.travel);
@@ -101,7 +102,7 @@ pub const Motion = struct {
     pub const leg_length = thigh_length + shin_length;
 
     pub fn run(m: *const Motion) f32 {
-        return std.math.clamp((m.speed - jog_speed) / (sprint_speed - jog_speed), 0, 1) * @max(0, m.forward);
+        return arena.ramp(m.speed, jog_speed, sprint_speed) * @max(0, m.forward);
     }
 
     pub fn runLean(m: *const Motion) f32 {
@@ -133,11 +134,11 @@ pub const Motion = struct {
         m.breath = @sin(clock * 2.35);
         m.guard = std.math.lerp(m.guard, @as(f32, @floatFromInt(@intFromBool(guarding))), @min(1, dt * 21));
         const dx = -(delta.x * face.z - delta.z * face.x);
-        const dz = delta.x * face.x + delta.z * face.z;
-        const distance = @sqrt(dx * dx + dz * dz);
+        const dz = arena.dotXZ(delta, face);
+        const distance = arena.lengthXZ(delta);
         const vx = std.math.clamp(dx / dt, -10, 10);
         const vz = std.math.clamp(dz / dt, -10, 10);
-        const turn = std.math.clamp(@import("arena.zig").angleXZ(old_face, face) / dt, -16, 16);
+        const turn = std.math.clamp(arena.angleXZ(old_face, face) / dt, -16, 16);
         const stepping = walk and distance > dt * 0.05;
         const speed = if (stepping) distance / dt else 0;
         m.speed = approach(m.speed, speed, 80 * dt, 80 * dt);

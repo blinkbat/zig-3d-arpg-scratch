@@ -26,7 +26,9 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Play Wanderer").dependOn(&run.step);
-    b.step("test", "Run gameplay and engine tests").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root, .filters = filters })).step);
+    const tests = b.addTest(.{ .root_module = root, .filters = filters });
+    tests.stack_size = exe.stack_size;
+    b.step("test", "Run gameplay and engine tests").dependOn(&b.addRunArtifact(tests).step);
     // Artifacts whose binary nothing asks for compile with -fno-emit-bin: analysis without LLVM.
     const check = b.step("check", "Type-check the demo and tests");
     check.dependOn(&addGame(b, root).step);
@@ -37,11 +39,10 @@ fn addGame(b: *std.Build, root: *std.Build.Module) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{ .name = "wanderer", .root_module = root });
     if (root.resolved_target.?.result.os.tag == .windows) exe.subsystem = .Windows;
     // Each Game carries its fog grid by value, and the capture harness keeps several alive.
-    exe.stack_size = 64 * 1024 * 1024;
+    exe.stack_size = 512 * 1024 * 1024;
     return exe;
 }
 
-// Every worlds/*.world ships embedded, like looks.json: shipping maps as `maps`, test_ fixtures as `fixtures`.
 fn bundledWorlds(b: *std.Build) *std.Build.Module {
     const files = b.addWriteFiles();
     var names = std.ArrayList([]const u8).init(b.allocator);

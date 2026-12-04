@@ -42,9 +42,14 @@ const drip = Part.drips.pigment();
 const sclera = 0xf1ebdd;
 const pupil = 0x1b1512;
 const ink = 0x2a201a;
+const maw = 0x24130f;
+const tooth = 0xe6dcc4;
+const mouth_rest: f32 = 0.05;
+const mouth_bared: f32 = 0.08;
+const mouth_agape: f32 = 0.22;
+const fang_share: f32 = 0.6;
 const tell_glow = paper.tell_glow;
 
-// A foot bears weight while its thigh sweeps back.
 fn planted(phase: f32) bool {
     return motion.stride(phase + 0.001, 0).hip < motion.stride(phase, 0).hip;
 }
@@ -74,7 +79,6 @@ const stance: struct { start: f32, span: f32 } = blk: {
 // Ground covered per gait cycle: the planted foot's backward sweep over the stance.
 const cycle_length = (reachAhead(stance.start) - reachAhead(stance.start + stance.span)) / stance.span;
 
-// Where a planted foot stands at `phase`: sliding back at the body's own pace so it holds still on the ground.
 fn plantedAhead(phase: f32) f32 {
     const into = @mod(phase - stance.start, 1);
     return reachAhead(stance.start) - cycle_length * into;
@@ -85,7 +89,7 @@ const step_clearance: f32 = 0.14;
 fn swingLift(phase: f32) f32 {
     const into = @mod(phase - stance.start, 1);
     if (into <= stance.span) return 0;
-    return step_clearance * @sin(std.math.pi * (into - stance.span) / (1 - stance.span));
+    return step_clearance * melee.arch((into - stance.span) / (1 - stance.span));
 }
 
 const weak_side: f32 = 1;
@@ -94,7 +98,6 @@ const hobble_dip: f32 = 0.07;
 const hobble_lean: f32 = 0.1;
 const weak_stance_mid = stance.start + stance.span / 2 + (if (weak_side > 0) 0 else 0.5);
 
-// The gait hurries through the weak leg's stance and lingers on the strong one.
 fn hobbled(cycle: f32) f32 {
     return cycle + hobble / tau * @sin(tau * (cycle - weak_stance_mid));
 }
@@ -124,7 +127,14 @@ pub const Pose = struct {
     // The short arm's hand, in torso space.
     hand: V = rest_hand,
     wave: f32 = 0,
+    // 1 with teeth bared through a blow; 1 with the jaw dropped and eye shut when hit.
+    grit: f32 = 0,
+    wince: f32 = 0,
     fitting: @import("wardrobe.zig").Fitting = .{},
+
+    fn gape(p: Pose) f32 {
+        return std.math.lerp(std.math.lerp(mouth_rest, mouth_bared, p.grit), mouth_agape, p.wince);
+    }
 
     fn cycle(p: Pose) f32 {
         return p.stride / tau;
@@ -139,7 +149,6 @@ pub const Pose = struct {
         return p.pace * cycle_length * (p.gait() - p.cycle());
     }
 
-    // 1 at the middle of the weak leg's stance, 0 while the strong leg carries the weight.
     fn favor(p: Pose) f32 {
         return p.pace * @max(0, @cos(tau * (p.gait() - weak_stance_mid)));
     }
@@ -149,17 +158,7 @@ pub const Pose = struct {
     }
 
     fn torso(p: Pose, a: V) V {
-        const band = a.y - hip_y;
-        const weight = std.math.clamp(band / 0.95, 0, 1);
-        const ripple = @sin(p.wave - band * 3.4);
-        const swell = 1 + 0.055 * ripple * weight;
-        var soft = v(a.x * swell + 0.048 * ripple * weight, a.y, a.z / swell);
-        soft.y += 0.038 * @cos(p.wave - band * 3.4) * weight;
-        var q = Rotation.of(p.roll - weak_side * hobble_lean * p.favor()).rollAbout(Rotation.of(p.tilt).pitchAbout(Rotation.of(p.twist).yaw(soft), hip_y), hip_y);
-        q.x += p.roll * 0.42;
-        q.z += p.tilt * 0.48;
-        q.y += p.bob();
-        return q;
+        return Map.init(&p).torso(a);
     }
 
     fn shoulder(p: Pose) V {
@@ -185,11 +184,11 @@ pub const Pose = struct {
         const r = vm.vector3Subtract(target, p.shoulder());
         p.length = vm.vector3Length(r);
         p.swing = p.pivot + std.math.atan2(r.x, r.z);
-        p.rise = std.math.atan2(r.y, @sqrt(r.x * r.x + r.z * r.z));
+        p.rise = std.math.atan2(r.y, arena.lengthXZ(r));
     }
 
     fn world(p: Pose, a: V) V {
-        return melee.bodyPoint(p.pos, p.face, 0, 0, vm.vector3Scale(Rotation.of(p.pivot).yaw(v(a.x, a.y + p.hop, a.z + p.surge())), scale));
+        return Map.init(&p).world(a);
     }
 
     pub fn bounds(p: Pose) paper.Bounds {
@@ -207,10 +206,6 @@ fn mix(a: Pose, b: Pose, u: f32) Pose {
     return out;
 }
 
-fn plunge(t: f32, from: f32) f32 {
-    const u = std.math.clamp((t - from) / (1 - from), 0, 1);
-    return u * u;
-}
 
 const Blow = game.GolemBlow;
 
@@ -250,7 +245,7 @@ fn cocked(base: Pose, blow: Blow) Pose {
 
 // Where the slam's fist comes down: its lane's far end, short of an opponent standing at the reach.
 pub fn slamLanding() V {
-    return v(0, knuckle, (game.tuning(.golem).blows[@intFromEnum(Blow.slam)].reach - fist_radius - arena.actor_radius) / scale);
+    return v(0, knuckle, (game.golem_blows.get(.slam).reach - fist_radius - arena.actor_radius) / scale);
 }
 
 fn struck(base: Pose, blow: Blow) Pose {
@@ -294,25 +289,27 @@ pub fn of(foe: game.Foe, time: f32) Pose {
     base.rise += 0.14 * swing;
     base.hand.z -= 0.16 * swing;
     base.twist = 0.05 * @sin(tau * base.gait()) * foe.pace;
-    const blow: Blow = @enumFromInt(foe.blow);
+    const blow = foe.golemBlow().?;
     var pose = switch (foe.state) {
         .windup => blk: {
             const t = foe.attackProgress();
             const hold = game.golemCommit(blow);
-            const set = if (foe.return_sweep) struck(base, blow) else mix(base, cocked(base, blow), melee.ease(t, 0, hold - 0.1));
+            const cock: f32 = if (foe.return_sweep) 1 else arena.ease(t, 0, hold - 0.1);
+            const set = if (foe.return_sweep) struck(base, blow) else mix(base, cocked(base, blow), cock);
             const end = if (foe.return_sweep) cocked(base, blow) else struck(base, blow);
-            var impact = mix(set, end, plunge(t, hold));
+            var impact = mix(set, end, melee.plunge(t, hold));
             const flight = game.golemFlight(blow, t);
-            const jump_height: f32 = switch (blow) { .whack => 0.09, .sweep => 0.16, .slam => 0.22 };
-            impact.hop = jump_height * 4 * flight * (1 - flight);
+            impact.hop = game.golem_moves.get(blow).hop * 4 * flight * (1 - flight);
+            impact.grit = cock;
             break :blk impact;
         },
         .recover => blk: {
             const u = 1 - foe.recoverProgress();
             const end = if (foe.return_sweep) cocked(base, blow) else struck(base, blow);
-            if (blow != .slam) break :blk mix(end, base, melee.ease(u, 0.15, 1));
-            var p = mix(end, base, melee.ease(u, 0.3, 1));
-            p.aim(vm.vector3Lerp(slamLanding(), base.fist(), melee.ease(u, 0.4, 1)));
+            const settle = arena.ease(u, if (blow == .slam) 0.3 else 0.15, 1);
+            var p = mix(end, base, settle);
+            p.grit = 1 - settle;
+            if (blow == .slam) p.aim(vm.vector3Lerp(slamLanding(), base.fist(), arena.ease(u, 0.4, 1)));
             break :blk p;
         },
         .stagger, .parried => blk: {
@@ -325,6 +322,7 @@ pub fn of(foe: game.Foe, time: f32) Pose {
         },
         .idle, .chase, .crouch, .dash, .fallen => base,
     };
+    pose.wince = foe.wince();
     if (pose.fist().y < knuckle + 0.035 and blow != .slam and (foe.state == .windup or foe.state == .recover))
         pose.rise = std.math.asin(std.math.clamp((knuckle + 0.035 - pose.shoulder().y) / pose.length, -1, 1));
     return pose;
@@ -335,11 +333,44 @@ const Space = enum { body, torso };
 const Map = struct {
     pose: *const Pose,
     space: Space = .torso,
+    pivot: Rotation,
+    twist: Rotation,
+    tilt: Rotation,
+    roll: Rotation,
+    surge: f32,
+    bob: f32,
 
     pub const rod_sides = 6;
 
+    fn init(p: *const Pose) Map {
+        return .{
+            .pose = p, .pivot = .of(p.pivot), .twist = .of(p.twist), .tilt = .of(p.tilt),
+            .roll = .of(p.roll - weak_side * hobble_lean * p.favor()), .surge = p.surge(), .bob = p.bob(),
+        };
+    }
+
+    fn torso(m: Map, a: V) V {
+        const p = m.pose;
+        const band = a.y - hip_y;
+        const weight = std.math.clamp(band / 0.95, 0, 1);
+        const ripple = @sin(p.wave - band * 3.4);
+        const swell = 1 + 0.055 * ripple * weight;
+        var soft = v(a.x * swell + 0.048 * ripple * weight, a.y, a.z / swell);
+        soft.y += 0.038 * @cos(p.wave - band * 3.4) * weight;
+        var q = m.roll.rollAbout(m.tilt.pitchAbout(m.twist.yaw(soft), hip_y), hip_y);
+        q.x += p.roll * 0.42;
+        q.z += p.tilt * 0.48;
+        q.y += m.bob;
+        return q;
+    }
+
+    fn world(m: Map, a: V) V {
+        const p = m.pose;
+        return melee.bodyPoint(p.pos, p.face, 0, 0, vm.vector3Scale(m.pivot.yaw(v(a.x, a.y + p.hop, a.z + m.surge)), scale));
+    }
+
     pub fn point(m: Map, a: V) V {
-        return m.pose.world(if (m.space == .torso) m.pose.torso(a) else a);
+        return m.world(if (m.space == .torso) m.torso(a) else a);
     }
 };
 
@@ -356,15 +387,7 @@ fn lump(d: V, seed: f32) f32 {
     return 1 + 0.075 * @sin(5.1 * d.x + seed) * @cos(4.3 * d.y - 1.7 * seed) + 0.055 * @sin(6.7 * d.z + 2.3 * seed);
 }
 
-const Frame = struct {
-    x: V,
-    y: V,
-    z: V,
-
-    fn point(f: Frame, center: V, d: V) V {
-        return along(along(along(center, f.x, d.x), f.y, d.y), f.z, d.z);
-    }
-};
+const Frame = paper.Frame;
 
 fn frameAlong(axis: V) Frame {
     const z = vm.vector3Normalize(axis);
@@ -386,7 +409,7 @@ fn blob(p: Paper, center: V, f: Frame, radii: V, seed: f32, color: u24, shade: u
             const a = (@as(f32, @floatFromInt(i)) + 0.5 * @as(f32, @floatFromInt(row % 2))) * tau / sides;
             const d = v(@sin(phi) * @cos(a), -@cos(phi), @sin(phi) * @sin(a));
             const k = lump(d, seed);
-            point.* = f.point(center, vm.vector3Scale(vm.vector3Multiply(radii, d), k));
+            point.* = f.at(center).point(vm.vector3Scale(vm.vector3Multiply(radii, d), k));
         }
         if (row == 1) p.fan(bottom, &ring, shade) else p.join(&previous, &ring, if (row == 2) shade else color);
         previous = ring;
@@ -398,10 +421,12 @@ fn blob(p: Paper, center: V, f: Frame, radii: V, seed: f32, color: u24, shade: u
 fn onBlob(center: V, f: Frame, radii: V, seed: f32, d: V) V {
     const n = vm.vector3Normalize(d);
     const k = 1.07 * lump(n, seed);
-    return f.point(center, vm.vector3Scale(vm.vector3Multiply(radii, n), k));
+    return f.at(center).point(vm.vector3Scale(vm.vector3Multiply(radii, n), k));
 }
 
-fn limb(p: Paper, points: []const V, radii: []const f32, seed: f32, color: u24) void {
+const LimbDrip = struct { station: usize, vertex: usize, length: f32, width: f32 };
+
+fn limb(p: Paper, points: []const V, radii: []const f32, seed: f32, color: u24, drop: LimbDrip) void {
     const sides = 7;
     var previous: [sides]V = undefined;
     for (points, radii, 0..) |center, radius, j| {
@@ -414,14 +439,16 @@ fn limb(p: Paper, points: []const V, radii: []const f32, seed: f32, color: u24) 
             const k = radius * lump(v(@cos(a), @sin(a), @as(f32, @floatFromInt(j)) * 0.7), seed);
             point.* = along(along(center, f.x, k * @cos(a)), f.y, k * @sin(a));
         }
+        if (j == drop.station) dribble(p, vm.vector3Lerp(ring[drop.vertex], center, 0.12), drop.length, drop.width);
         if (j == 0) p.fan(center, &ring, color) else p.join(&previous, &ring, color);
         previous = ring;
     }
     p.fan(points[points.len - 1], &previous, color);
 }
 
-fn dribble(p: Paper, at: V, length: f32, width: f32) void {
-    const wet = p.painted(.drips);
+fn dribble(p: Paper, root: V, length: f32, width: f32) void {
+    const at = if (p.map.space == .torso) p.map.pose.torso(root) else root;
+    const wet = in(p, .body).painted(.drips);
     const pulse = @sin(p.map.pose.wave + at.y * 3 + at.x * 4);
     const hang = length * (1.65 + 0.16 * pulse);
     const neck = paper.ring(5, v(at.x, at.y - hang * 0.53, at.z), width * 0.64, width * 0.72);
@@ -438,17 +465,6 @@ fn stroke(p: Paper, points: []const V, width: f32) void {
         const d = vm.vector3Normalize(v(b.y - a.y, a.x - b.x, 0));
         pen.quad(along(a, d, width), along(b, d, width), along(b, d, -width), along(a, d, -width), ink);
     }
-}
-
-// The little ω the sketch puts on the shoulder and the fist.
-fn omega(p: Paper, center: V, right: V, up: V, size: f32) void {
-    var points: [9]V = undefined;
-    for (&points, 0..) |*point, i| {
-        const u = -1 + 2 * @as(f32, @floatFromInt(i)) / (points.len - 1);
-        const dip = -0.5 * (1 - @cos(tau * u)) / 2;
-        point.* = along(along(center, right, u * size), up, dip * size);
-    }
-    stroke(p, &points, 0.011);
 }
 
 const Leg = struct {
@@ -490,13 +506,10 @@ fn legs(p: Paper) void {
     for ([_]f32{ -1, 1 }) |side| {
         const l = leg(p.map.pose.*, side);
         const frame = if (side == weak_side) scrawny_leg else strong_leg;
-        limb(skin, &l.stations(), &frame.radii, 3 + side, mud);
+        limb(skin, &l.stations(), &frame.radii, 3 + side, mud, .{ .station = 2, .vertex = if (side < 0) 3 else 0, .length = 0.11, .width = 0.029 });
         const turn = Rotation.of(-l.pitch);
         const foot = Frame{ .x = v(1, 0, 0), .y = turn.pitchAbout(v(0, 1, 0), 0), .z = turn.pitchAbout(v(0, 0, 1), 0) };
         blob(skin, along(along(l.ankle, foot.y, -0.033), foot.z, 0.08), foot, frame.foot, 5 + side, mud, mud_dark);
-        const out = v(side, 0, 0);
-        dribble(body, along(along(vm.vector3Lerp(l.knee, l.ankle, 0.15), out, frame.radii[3] - 0.01), v(0, 0, 1), 0.04), 0.12, 0.035);
-        if (side > 0) dribble(body, along(vm.vector3Lerp(l.knee, l.ankle, 0.55), v(0.3, 0, 0.95), 0.16), 0.09, 0.028);
     }
 }
 
@@ -538,11 +551,8 @@ fn trunk(p: Paper) void {
     skin.join(&ledge, &under, mud);
     skin.fan(mound_center, &under, mud_dark);
     blob(skin, v(0.58, 1.56, 0.03), level_frame, v(0.22, 0.2, 0.22), 4.1, mud, mud_dark);
-    omega(p, v(-0.65, 1.96, 0.31), v(1, 0, 0), v(0, 1, 0), 0.07);
-    dribble(p, v(0.56, 1.62, 0.17), 0.09, 0.032);
-    dribble(p, v(0.46, 1.36, 0.3), 0.11, 0.032);
-    dribble(p, v(-0.3, 1.6, 0.36), 0.09, 0.032);
-    dribble(p, v(-0.42, 1.98, 0.3), 0.11, 0.032);
+    dribble(p, vm.vector3Lerp(under[2], mound_center, 0.12), 0.13, 0.036);
+    dribble(p, vm.vector3Lerp(under[5], mound_center, 0.12), 0.09, 0.028);
 }
 
 fn face(p: Paper, glare: bool) void {
@@ -563,11 +573,59 @@ fn face(p: Paper, glare: bool) void {
     flat.banded(@import("wardrobe.zig").golem_iris_band).fan(along(iris, normal, 0.006), &ring, if (glare) tell_glow else pupil);
     const shine = paper.section(6, along(along(along(iris, normal, 0.01), across, 0.02), up, 0.025), across, up, 0.016, 0.016);
     flat.fan(along(along(along(iris, normal, 0.012), across, 0.02), up, 0.025), &shine, 0xffffff);
-    var frown: [7]V = undefined;
-    for (&frown, [_][2]f32{ .{ 0.0, 1.71 }, .{ 0.02, 1.75 }, .{ 0.08, 1.78 }, .{ 0.15, 1.785 }, .{ 0.23, 1.74 }, .{ 0.3, 1.66 }, .{ 0.33, 1.58 } }) |*point, xy| {
-        point.* = v(xy[0], xy[1], torsoFront(xy[0], xy[1]));
+    const lid = paper.lid(10, along(center, normal, 0.016), across, up, 0.105, 0.099, p.map.pose.wince);
+    flat.fan(lid.center, &lid.edge, mud_light);
+    mouth(p);
+}
+
+const frown = [_][2]f32{ .{ 0.0, 1.71 }, .{ 0.02, 1.75 }, .{ 0.08, 1.78 }, .{ 0.15, 1.785 }, .{ 0.23, 1.74 }, .{ 0.3, 1.66 }, .{ 0.33, 1.58 } };
+
+fn sag(i: f32) f32 {
+    return melee.arch(i / (frown.len - 1));
+}
+
+const tooth_lift: f32 = 0.006;
+const lip_lift: f32 = 0.012;
+
+fn onTorso(a: V, lift: f32) V {
+    return v(a.x, a.y, torsoFront(a.x, a.y) + lift);
+}
+
+const Mouth = struct { upper: [frown.len]V, lower: [frown.len]V };
+
+fn mouthOf(pose: Pose) Mouth {
+    var m: Mouth = undefined;
+    for (&m.upper, &m.lower, frown, 0..) |*top, *bottom, xy, i| {
+        top.* = v(xy[0], xy[1], 0);
+        bottom.* = v(xy[0], xy[1] - pose.gape() * sag(@floatFromInt(i)), 0);
     }
-    stroke(p, &frown, 0.017);
+    return m;
+}
+
+fn mouth(p: Paper) void {
+    const flat = p.plain();
+    const m = mouthOf(p.map.pose.*);
+    const bite = fang_share * p.map.pose.gape() * p.map.pose.grit;
+    for (0..frown.len - 1) |i| {
+        flat.quad(onTorso(m.lower[i], 0), onTorso(m.lower[i + 1], 0), onTorso(m.upper[i + 1], 0), onTorso(m.upper[i], 0), maw);
+        const mid = vm.vector3Lerp(m.upper[i], m.upper[i + 1], 0.5);
+        const fang = v(mid.x, mid.y - bite * sag(@as(f32, @floatFromInt(i)) + 0.5), 0);
+        flat.tri(onTorso(m.upper[i], tooth_lift), onTorso(fang, tooth_lift), onTorso(m.upper[i + 1], tooth_lift), tooth);
+    }
+    for (1..frown.len - 1) |i| {
+        const left = vm.vector3Lerp(m.lower[i - 1], m.lower[i], 0.5);
+        const right = vm.vector3Lerp(m.lower[i], m.lower[i + 1], 0.5);
+        const fang = v(m.lower[i].x, m.lower[i].y + bite * sag(@floatFromInt(i)), 0);
+        flat.tri(onTorso(left, tooth_lift), onTorso(right, tooth_lift), onTorso(fang, tooth_lift), tooth);
+    }
+    var upper: [frown.len]V = undefined;
+    var lower: [frown.len]V = undefined;
+    for (&upper, &lower, m.upper, m.lower) |*top, *bottom, a, b| {
+        top.* = onTorso(a, lip_lift);
+        bottom.* = onTorso(b, lip_lift);
+    }
+    stroke(p, &upper, 0.017);
+    stroke(p, &lower, 0.017);
 }
 
 // The torso's front surface at (x, y), lifted so ink rides over its facets.
@@ -576,7 +634,7 @@ fn torsoFront(x: f32, y: f32) f32 {
     while (i + 2 < torso_levels.len and torso_levels[i + 1][0] < y) i += 1;
     const a = torso_levels[i];
     const b = torso_levels[i + 1];
-    const t = std.math.clamp((y - a[0]) / (b[0] - a[0]), 0, 1);
+    const t = arena.ramp(y, a[0], b[0]);
     const rx = std.math.lerp(a[1], b[1], t);
     const rz = std.math.lerp(a[2], b[2], t);
     const cx = std.math.lerp(a[3], b[3], t);
@@ -594,11 +652,10 @@ fn shortArm(p: Paper) void {
     const hand = solved.end;
     const elbow = solved.middle;
     const wrist = along(elbow, vm.vector3Normalize(vm.vector3Subtract(hand, elbow)), forearm - 0.08);
-    limb(skin, &.{ shoulder, elbow, wrist }, &.{ 0.15, 0.13, 0.11 }, 6.2, mud);
+    limb(skin, &.{ shoulder, elbow, wrist }, &.{ 0.15, 0.13, 0.11 }, 6.2, mud, .{ .station = 1, .vertex = 4, .length = 0.08, .width = 0.026 });
     const grip = frameAlong(vm.vector3Subtract(hand, elbow));
     blob(skin, hand, grip, v(0.15, 0.15, 0.17), 7.4, mud, mud_dark);
     blob(skin, along(along(hand, grip.y, 0.1), grip.x, -0.08), grip, v(0.06, 0.06, 0.07), 8.1, mud, mud);
-    dribble(body, along(vm.vector3Lerp(elbow, wrist, 0.6), v(0, 0, 1), 0.06), 0.08, 0.026);
 }
 
 const Pillar = struct {
@@ -659,15 +716,13 @@ fn pillar(p: Paper) void {
     const arm = pillarShape(p.map.pose.*);
     const f = arm.frame;
     const palm = arm.palm;
-    limb(skin, &arm.points, &arm.radii, 9.3, mud);
+    limb(skin, &arm.points, &arm.radii, 9.3, mud, .{ .station = 4, .vertex = 0, .length = 0.16, .width = 0.042 });
     const cuff = paper.section(7, along(palm, f.z, -0.27), f.x, f.y, 0.32, 0.27);
     const knuckles = paper.section(7, along(palm, f.z, 0.12), f.x, f.y, knuckle * 1.07, knuckle * 0.88);
     const end = paper.section(7, along(along(palm, f.z, 0.32), f.x, -0.05), f.x, f.y, knuckle * 0.83, knuckle * 0.67);
     skin.join(&cuff, &knuckles, mud);
     skin.join(&knuckles, &end, mud_light);
     skin.fan(along(palm, f.z, 0.37), &end, mud_dark);
-    const front = vm.vector3Negate(f.y);
-    dribble(body, along(along(arm.points[4], f.x, arm.radii[4] * 0.9), front, 0.07), 0.16, 0.042);
 }
 
 fn emit(p: Paper, glare: bool) void {
@@ -681,9 +736,11 @@ fn emit(p: Paper, glare: bool) void {
 const rest_pose = Pose{ .pos = v(0, 0, 0) };
 
 fn dress(pose: Pose, flash: bool, glare: bool, mesh: *paper.Mesh) void {
-    emit(.{ .map = .{ .pose = &pose }, .flash = flash, .mesh = mesh.start(), .fitting = pose.fitting }, glare);
-    emit(.{ .map = .{ .pose = &rest_pose }, .flash = flash, .mesh = paper.restLayout(), .fitting = pose.fitting }, glare);
-    paper.drape(mesh);
+    emit(.{ .map = .init(&pose), .flash = flash, .mesh = mesh.start(), .fitting = pose.fitting }, glare);
+    const key = paper.Mesh.LayoutKey{ .shape = .golem, .flash = flash, .fitting = pose.fitting };
+    if (mesh.drapeCached(key)) return;
+    emit(.{ .map = .init(&rest_pose), .flash = flash, .mesh = paper.restLayout(), .fitting = pose.fitting }, glare);
+    mesh.cacheDrape(key);
 }
 
 pub fn build(pose: Pose, flash: bool, glare: bool, mesh: *paper.Mesh) !void {
@@ -694,6 +751,26 @@ pub fn build(pose: Pose, flash: bool, glare: bool, mesh: *paper.Mesh) !void {
 fn vertices(pose: Pose, mesh: *paper.Mesh) []const paper.Vertex {
     dress(pose, false, false, mesh);
     return mesh.vertices.items;
+}
+
+test "rest UV reuse matches fresh emission across motion, cuts and flash" {
+    var reused = paper.Mesh{};
+    defer reused.deinit();
+    var pose = rest_pose;
+    for (0..6) |i| {
+        pose.wave += 0.4;
+        if (i == 2) pose.fitting.cuts[0] = 3;
+        const flash = i == 3;
+        const glare = i % 2 == 1;
+        var fresh = paper.Mesh{};
+        defer fresh.deinit();
+        dress(pose, flash, glare, &fresh);
+        const scratch = paper.restLayout();
+        dress(pose, flash, glare, &reused);
+        try std.testing.expectEqual(i == 1 or i == 5, scratch.vertices.items.len == 0);
+        try std.testing.expect(!reused.drapeCached(.{ .shape = .bloat_core, .fitting = pose.fitting, .flash = flash }));
+        try std.testing.expectEqualSlices(paper.Vertex, fresh.vertices.items, reused.vertices.items);
+    }
 }
 
 fn golemAt(state: game.FoeState, blow: Blow, progress: f32) game.Foe {
@@ -784,7 +861,7 @@ test "every vertex stays inside the bounds and above the ground through each blo
 }
 
 test "the slam's fist comes down on the ground at the far end of its lane" {
-    const slam = game.tuning(.golem).blows[@intFromEnum(Blow.slam)];
+    const slam = game.golem_blows.get(.slam);
     const pose = of(golemAt(.windup, .slam, 1), 0);
     const fist = pose.world(pose.fist());
     const airborne = of(golemAt(.windup, .slam, game.golemCommit(.slam)), 0);
@@ -847,4 +924,24 @@ test "the sweeping forearm clears the torso through both passes" {
             }
         }
     }
+}
+
+test "the golem's jaw hangs open, grits through a blow and drops agape with the eye shut when hit" {
+    const rest = of(game.Foe.spawn(.golem, v(0, 0, 0)), 0);
+    try std.testing.expect(rest.grit == 0 and rest.wince == 0 and rest.gape() > 0);
+    for (std.enums.values(Blow)) |blow| {
+        try std.testing.expectEqual(@as(f32, 1), of(golemAt(.windup, blow, game.golemCommit(blow)), 0).grit);
+        try std.testing.expectEqual(@as(f32, 1), of(golemAt(.recover, blow, 0), 0).grit);
+        try std.testing.expectEqual(@as(f32, 0), of(golemAt(.recover, blow, 1), 0).grit);
+    }
+    const hit = of(golemAt(.stagger, .whack, 0), 0);
+    try std.testing.expectEqual(@as(f32, 1), hit.wince);
+    const open = mouthOf(rest);
+    const agape = mouthOf(hit);
+    try std.testing.expect(agape.lower[3].y < open.lower[3].y - 0.1);
+    try std.testing.expectEqual(open.upper, agape.upper);
+    try std.testing.expect(2 * fang_share > 1);
+    const shut = paper.lid(10, v(0, 0, 0), v(1, 0, 0), v(0, 1, 0), 0.105, 0.099, 1);
+    try std.testing.expectEqual(paper.section(10, v(0, 0, 0), v(1, 0, 0), v(0, 1, 0), 0.105, 0.099), shut.edge);
+    for (paper.lid(10, v(0, 0, 0), v(1, 0, 0), v(0, 1, 0), 0.105, 0.099, 0).edge) |point| try std.testing.expectEqual(@as(f32, 0.099), point.y);
 }

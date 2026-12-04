@@ -3,6 +3,7 @@ const rl = @import("raylib");
 const wardrobe = @import("wardrobe.zig");
 const paper = @import("paper.zig");
 const melee = @import("melee.zig");
+const Ladder = @import("terrain.zig").Ladder;
 const V = rl.Vector3;
 const v = V.init;
 const vm = rl.math;
@@ -80,7 +81,7 @@ pub const Pose = struct {
         const chopped = v(0, 0.6, 0.48);
         const thrust = v(0.1, 0.7, 0.5);
         const hand = vm.vector3Lerp(vm.vector3Lerp(vm.vector3Lerp(rest, raised, p.raise), chopped, p.chop), thrust, p.lunge);
-        return vm.vector3Lerp(hand, v(0.32, 0.70 - 0.025 * p.climb.beat, 0.21), p.climb.weight);
+        return vm.vector3Lerp(hand, v(0.32, 0.68 + 0.15 * p.climb.rungOffset(-1), 0.21), p.climb.weight);
     }
 
     fn swordAxis(p: Pose) V {
@@ -130,7 +131,7 @@ fn legs(p: Paper) void {
         const lift = 0.04 * @max(0, @cos(phase));
         const hip = v(side * 0.16, hip_y, 0);
         const climb = p.map.pose.climb;
-        const foot = vm.vector3Lerp(v(side * 0.17, lift, 0.2 * @sin(swing)), v(side * 0.17, 0.075 + side * 0.055 * climb.beat, 0.14), climb.weight);
+        const foot = vm.vector3Lerp(v(side * 0.17, lift, 0.2 * @sin(swing)), v(side * 0.17, climb.rungOffset(side) - Ladder.rung_spacing, 0.21), climb.weight);
         const ankle = vm.vector3Add(foot, v(0, 0.08, 0));
         cloth.rod(hip, vm.vector3Add(ankle, v(0, 0.03, 0)), 0.135, 0.125, trousers);
         const hem = ring(leg_sides, vm.vector3Add(ankle, v(0, 0.035, 0)), 0.13, 0.13);
@@ -152,17 +153,16 @@ fn body(p: Paper) void {
     cloth.fan(v(0, 0.2, -0.01), &seat, cuff);
     cloth.join(&seat, &waist, trousers);
     const levels = [_][4]f32{
-        .{ 0.46, 0.335, 0.28, 0.01 },
         .{ 0.66, 0.345, 0.3, 0.03 },
         .{ 0.88, 0.33, 0.285, 0.035 },
         .{ 1.06, 0.31, 0.27, 0.045 },
         .{ 1.18, 0.27, 0.24, 0.04 },
         .{ 1.25, 0.19, 0.17, 0.03 },
     };
-    var below = ring(column_sides, v(0, levels[0][0], levels[0][3]), levels[0][1], levels[0][2]);
-    for (levels[1..], 1..) |level, i| {
+    var below = waist;
+    for (levels, 0..) |level, i| {
         const above = ring(column_sides, v(0, level[0], level[3]), level[1], level[2]);
-        skin.join(&below, &above, if (i == 1) shade else hide);
+        skin.join(&below, &above, if (i == 0) shade else hide);
         below = above;
     }
     skin.fan(crown, &below, hide);
@@ -212,7 +212,7 @@ fn arms(p: Paper, glint: bool) void {
     const pose = p.map.pose;
     const g = pose.grip();
     const axis = pose.swordAxis();
-    const free = vm.vector3Lerp(along(g, axis, -0.07), v(-0.23, 0.97 + 0.07 * pose.climb.beat, 0.31), pose.climb.weight);
+    const free = vm.vector3Lerp(along(g, axis, -0.07), v(-0.23, 3 * Ladder.rung_spacing + pose.climb.rungOffset(1), 0.31), pose.climb.weight);
     const hands = [_]V{ along(g, axis, 0.045), free };
     for ([_]f32{ 1, -1 }, hands) |side, hand| {
         const shoulder = v(side * 0.3, 0.84, 0.05);
@@ -276,9 +276,11 @@ fn tail(p: Paper) void {
 
 fn dress(pose: Pose, flash: bool, glint: bool, mesh: *paper.Mesh) void {
     emit(.{ .map = .{ .pose = &pose, .lean = pose.lean() }, .flash = flash, .mesh = mesh.start(), .fitting = pose.fitting }, glint);
+    const key = paper.Mesh.LayoutKey{ .shape = .pib, .flash = flash, .fitting = pose.fitting };
+    if (mesh.drapeCached(key)) return;
     const rest = Pose{ .pos = pose.pos, .face = pose.face };
     emit(.{ .map = .{ .pose = &rest, .lean = rest.lean() }, .flash = flash, .mesh = paper.restLayout(), .fitting = pose.fitting }, glint);
-    paper.drape(mesh);
+    mesh.cacheDrape(key);
 }
 
 pub fn build(pose: Pose, flash: bool, glint: bool, mesh: *paper.Mesh) !void {
@@ -293,8 +295,11 @@ test "texture rides with the pib's legs, arms and sword instead of sliding over 
     defer moving.deinit();
     const rest = Pose{ .pos = v(0, 0, 0), .face = v(0, 0, 1) };
     dress(rest, false, false, &still);
-    dress(.{ .pos = rest.pos, .face = rest.face, .stride = 1.3, .raise = 0.6, .chop = 0.3, .tilt = 0.2 }, false, false, &moving);
+    const pose = Pose{ .pos = rest.pos, .face = rest.face, .stride = 1.3, .raise = 0.6, .chop = 0.3, .tilt = 0.2 };
+    dress(pose, false, true, &moving);
     try paper.expectPaintedOn(still.vertices.items, moving.vertices.items);
+    dress(pose, false, true, &still);
+    try std.testing.expectEqualSlices(paper.Vertex, moving.vertices.items, still.vertices.items);
 }
 
 fn emit(p: Paper, glint: bool) void {
