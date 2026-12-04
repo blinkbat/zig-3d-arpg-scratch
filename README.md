@@ -91,7 +91,11 @@ The LTTP sibling supplied the Zig/raylib build, fixed-step approach, camera orie
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.zig` | Game loop, camera, ten-minute day/night clock, the editor and its F5 playtest, and the hidden `--shot`, `--bench` and `--ground-examples` modes |
+| `src/main.zig` | Arguments and the game loop |
+| `src/driver.zig` | Fixed-step input buffering and the ten-minute day/night clock |
+| `src/play_view.zig` | Play camera, scene and menu drawing, and frozen menu frames |
+| `src/editor_session.zig` | The editor session: save, discard, leave and the F5 playtest |
+| `src/shot.zig`, `src/bench.zig` | The hidden `--shot`, `--ground-examples` and `--bench` modes |
 | `src/controls.zig`, `src/xinput.zig` | Keyboard, mouse, analog input, controller discovery, and dual-motor rumble |
 | `src/game.zig` | 120 Hz combat, attack timing, stagger, stamina, enemy behavior, impulses, and contact resolution |
 | `src/world.zig`, `src/map_files.zig` | The `.world` map format, shipping and test maps, and map saves |
