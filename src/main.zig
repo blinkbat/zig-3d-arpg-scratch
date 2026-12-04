@@ -233,7 +233,6 @@ pub fn main() !void {
             try captureTorches(&renderer, looks, area);
             try captureGolem(&renderer, looks, area);
             try captureBirds(&renderer, font, looks, area);
-            if (true) return;
             try captureTerrain(&renderer, font, looks, area);
             try captures(&renderer, font, looks, area);
             try captureEditors(&viewer, font, looks);
@@ -1106,17 +1105,6 @@ fn captureBirds(renderer: *lighting.Renderer, font: rl.Font, looks: Looks, area:
     g.pos.z = -2;
     for (0..59) |_| g.update(.{}, area);
     try capture(renderer, font, &g, editor_view.day_phase, play, "birds-takeoff.png", area);
-    var probe = sim.Game.fresh(area);
-    var seed: u32 = 1;
-    while (true) : (seed +%= 0x9e3779b9) {
-        probe.weather = .{ .phase = .birds, .age = 5, .duration = 10, .seed = seed, .anchor = probe.pos };
-        const poses = @import("weather.zig").flyover(probe.weather);
-        if (poses[2] != null) break;
-    }
-    inline for (.{ 0.3, 0.45, 0.6 }, .{ "tmp-flyover-a.png", "tmp-flyover-b.png", "tmp-flyover-c.png" }) |t, name| {
-        probe.weather.age = t * 10;
-        try capture(renderer, font, &probe, shot_morning, play, name, area);
-    }
 }
 
 // Every cover in turn, in blocks of 1.5 by 1 m, so each borders the others and the fixture's steps.

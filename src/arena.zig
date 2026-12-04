@@ -39,7 +39,7 @@ pub const touch_eps: f32 = 0.00001;
 pub const body_clearance = actor_radius - touch_eps;
 
 pub const max_gates = 32;
-pub const max_braziers = 8;
+pub const max_braziers = 32;
 pub const max_drawn_gates = PlacementCap.gates.drawn();
 pub const max_drawn_braziers = PlacementCap.braziers.drawn();
 pub const max_ruins = 128;

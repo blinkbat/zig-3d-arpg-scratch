@@ -56,6 +56,7 @@ const flock_bounds = [2]Flock{
     .{ .height = 6.5, .flap = 9, .crossing = 30, .drift = 0.8 },
     .{ .height = 10, .flap = 15, .crossing = 50, .drift = 3 },
 };
+const flyer_scale = [2]f32{ 0.38, 0.68 };
 
 fn vary(comptime T: type, bounds: [2]T, seed: u32) T {
     var out: T = undefined;
@@ -252,10 +253,12 @@ pub fn flyover(w: Weather) [flyover_slots]?BirdPose {
         const height = f.height + 0.2 * n;
         const z = w.anchor.z + height * 0.9 - 3.4 + f.drift * t + 0.48 * n;
         const y = w.anchor.y + height;
+        const slot: u32 = @intCast(i);
         poses[i] = .{
             .pos = v(x, y, z),
             .yaw = std.math.atan2(direction * f.crossing, f.drift),
-            .shade = bird.brightness(unit(w.seed +% 31 +% @as(u32, @intCast(i)))),
+            .scale = std.math.lerp(flyer_scale[0], flyer_scale[1], unit(w.seed +% 37 +% slot)),
+            .shade = bird.brightness(unit(w.seed +% 31 +% slot)),
             .spread = 1,
             .flap = @sin(w.age * f.flap + n) * @max(0, @sin(w.age * f.flap * 0.14 + n)),
         };
@@ -306,6 +309,23 @@ test "spells draw every trait of their rain, beams and flock across its whole ra
     for (std.enums.values(Phase)) |phase| if (showerBounds(phase)) |bounds| try expectSpread(Shower, bounds);
     try expectSpread(Beams, beam_bounds);
     try expectSpread(Flock, flock_bounds);
+}
+
+test "flyover birds vary in size within a flock" {
+    var least: f32 = 1;
+    var most: f32 = 0;
+    var mixed = false;
+    for (0..64) |s| {
+        const w = Weather{ .phase = .birds, .age = 5, .duration = 10, .seed = @as(u32, @intCast(s)) *% seed_step };
+        var first: ?f32 = null;
+        for (flyover(w)) |optional| if (optional) |pose| {
+            try std.testing.expect(pose.scale >= flyer_scale[0] and pose.scale <= flyer_scale[1]);
+            least = @min(least, pose.scale);
+            most = @max(most, pose.scale);
+            if (first) |scale| mixed = mixed or @abs(scale - pose.scale) > 0.05 else first = pose.scale;
+        };
+    }
+    try std.testing.expect(mixed and most - least >= 0.75 * (flyer_scale[1] - flyer_scale[0]));
 }
 
 test "a full cycle of weather takes several minutes" {

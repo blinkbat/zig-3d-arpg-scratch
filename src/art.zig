@@ -1137,13 +1137,13 @@ pub fn solidShadows(shader: rl.Shader, uniforms: ShadowUniforms) void {
     uniforms.put(shader, .opacity, @as(f32, 1));
 }
 
-const BirdPose = @import("bird.zig").Pose;
+const bird = @import("bird.zig");
+const BirdPose = bird.Pose;
 const ChestPose = @import("chest.zig").Pose;
-const placed_bird_slots = game.flock_capacity;
-const bird_slots = placed_bird_slots + @import("weather.zig").flyover_slots;
+const weather = @import("weather.zig");
 
 pub const Actors = struct {
-    birds: [bird_slots]?BirdPose = @splat(null),
+    birds: [game.flock_capacity]?BirdPose = @splat(null),
     chests: [game.chest_capacity]?ChestPose = @splat(null),
     hero: Pose,
     rig: hero_model.Rig,
@@ -1167,11 +1167,10 @@ pub const Actors = struct {
                 .golem => .{ .golem = golem.of(foe, g.time) },
             };
         }
-        for (g.birds.constSlice(), 0..) |bird, i| {
-            const pose = bird.pose(g.time) orelse continue;
+        for (g.birds.constSlice(), 0..) |perched, i| {
+            const pose = perched.pose(g.time) orelse continue;
             if (g.vision.everything or g.vision.canSee(g.pos, pose.pos, area)) result.birds[i] = pose;
         }
-        result.birds[placed_bird_slots..].* = @import("weather.zig").flyover(g.weather);
         for (g.chests.constSlice(), 0..) |c, i| result.chests[i] = .{ .pos = v(c.at.x, arena.floor_y + c.at.y, c.at.z), .turn = c.at.turn, .open = c.lid(g.time) };
         return result;
     }
@@ -1182,7 +1181,7 @@ pub const Actors = struct {
 
     pub fn castShadows(a: *const Actors, figures: *const Figures, face: ?LampFace, shader: rl.Shader, uniforms: ShadowUniforms) void {
         solidShadows(shader, uniforms);
-        figures.birds.draw(shader, rl.gl.rlGetTextureIdDefault());
+        figures.birds.mesh.draw(shader, rl.gl.rlGetTextureIdDefault());
         figures.chests.draw(shader, rl.gl.rlGetTextureIdDefault());
         if (face == null or a.hero.inView(face.?)) figures.hero.draw(shader, rl.gl.rlGetTextureIdDefault());
         for (a.foes, 0..) |optional, i| {
@@ -1226,9 +1225,25 @@ pub const Actors = struct {
     }
 };
 
+fn Flock(comptime slots: usize) type {
+    return struct {
+        mesh: paper.Mesh = .{},
+        poses: ?[slots]?BirdPose = null,
+
+        fn build(flock: *@This(), poses: *const [slots]?BirdPose) !void {
+            if (flock.poses) |prior| if (std.meta.eql(prior, poses.*)) return;
+            errdefer flock.poses = null;
+            const mesh = flock.mesh.start();
+            bird.appendFlock(poses, if (flock.poses) |*prior| prior else null, mesh);
+            try mesh.upload();
+            flock.poses = poses.*;
+        }
+    };
+}
+
 pub const Figures = struct {
-    birds: paper.Mesh = .{},
-    bird_poses: ?[bird_slots]?BirdPose = null,
+    birds: Flock(game.flock_capacity) = .{},
+    flyers: Flock(weather.flyover_slots) = .{},
     chests: paper.Mesh = .{},
     chest_poses: ?[game.chest_capacity]?ChestPose = null,
     hero: paper.Mesh = .{},
@@ -1262,13 +1277,8 @@ pub const Figures = struct {
     };
 
     pub fn build(figures: *Figures, a: *const Actors, g: *const game.Game) !void {
-        if (figures.bird_poses == null or !std.meta.eql(figures.bird_poses.?, a.birds)) {
-            errdefer figures.bird_poses = null;
-            const mesh = figures.birds.start();
-            @import("bird.zig").appendFlock(&a.birds, if (figures.bird_poses) |*prior| prior else null, mesh);
-            try mesh.upload();
-            figures.bird_poses = a.birds;
-        }
+        try figures.birds.build(&a.birds);
+        try figures.flyers.build(&weather.flyover(g.weather));
         if (figures.chest_poses == null or !std.meta.eql(figures.chest_poses.?, a.chests)) {
             errdefer figures.chest_poses = null;
             const mesh = figures.chests.start();
@@ -1288,13 +1298,25 @@ pub const Figures = struct {
     }
 
     pub fn deinit(figures: *Figures) void {
-        figures.birds.deinit();
+        figures.birds.mesh.deinit();
+        figures.flyers.mesh.deinit();
         figures.chests.deinit();
         figures.hero.deinit();
         for (&figures.foes) |*mesh| mesh.deinit();
         for (&figures.membranes) |*mesh| mesh.deinit();
     }
 };
+
+test "a passing flock leaves the shadow casters untouched" {
+    const area = try arena.testArena();
+    defer area.destroy();
+    var g = game.Game.with(.{}, area);
+    g.vision.revealAll();
+    const clear = Actors.init(&g, area);
+    g.weather = .{ .phase = .birds, .age = 5, .duration = 10, .anchor = g.pos };
+    try std.testing.expect(weather.flyover(g.weather)[0] != null);
+    try std.testing.expect(std.meta.eql(clear, Actors.init(&g, area)));
+}
 
 test "figure uploads follow individual poses and retry only unfinished meshes" {
     const area = try arena.testArena();

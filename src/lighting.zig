@@ -924,7 +924,8 @@ pub const Renderer = struct {
         r.set(.solidFoe, true);
         r.figures.hero.draw(r.surface, r.paper.id);
         r.set(.solidFoe, false);
-        r.figures.birds.draw(r.surface, r.paper.id);
+        r.figures.birds.mesh.draw(r.surface, r.paper.id);
+        r.figures.flyers.mesh.draw(r.surface, r.paper.id);
         const braziers = r.props(area).braziers;
         art.drawCoals(g.time, braziers);
         gl.rlDrawRenderBatchActive();
