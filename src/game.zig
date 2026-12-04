@@ -2,6 +2,7 @@ const std = @import("std");
 const rl = @import("raylib");
 const fx = @import("fx.zig");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const melee = @import("melee.zig");
 const hero_motion = @import("hero_motion.zig");
 const bloat_scale = @import("bloat.zig").scale;
@@ -83,8 +84,8 @@ pub const light_strike = Weight{ .time = attack_time, .cost = 16, .contact = 0.4
 pub const heavy_strike = Weight{ .time = heavy_time, .cost = 29, .contact = 0.58, .advance = 0.74, .rumble = 0.30, .damage = 3, .knockback = 8.8, .stagger = 0.54, .spray = 4, .spray_power = 0.8, .stain = 0.09 };
 pub const light_reach: f32 = 1.85;
 
-pub const distXZ = arena.distXZ;
-pub const lengthXZ = arena.lengthXZ;
+const distXZ = calc.distXZ;
+const lengthXZ = calc.lengthXZ;
 
 pub fn dirXZ(from: V, to: V) V {
     const d = distXZ(from, to);
@@ -104,10 +105,10 @@ fn travel(p: V, dir: V, amount: f32, area: *arena.Arena) V {
     return area.move(p, offset(p, dir, amount));
 }
 
-const dot = arena.dotXZ;
+const dot = calc.dotXZ;
 
 fn turnToward(from: V, to: V, max_turn: f32) V {
-    const turn = std.math.clamp(arena.angleXZ(from, to), -max_turn, max_turn);
+    const turn = std.math.clamp(calc.angleXZ(from, to), -max_turn, max_turn);
     const turned = melee.Rotation.of(-turn).yaw(from);
     return v(turned.x, 0, turned.z);
 }
@@ -264,7 +265,7 @@ pub fn golemCommit(blow: GolemBlow) f32 {
 }
 pub fn golemFlight(blow: GolemBlow, progress: f32) f32 {
     const takeoff = golemCommit(blow) - 0.08;
-    return arena.ramp(progress, takeoff, 1);
+    return calc.ramp(progress, takeoff, 1);
 }
 
 pub const golem_blows = std.EnumArray(GolemBlow, Blow).init(.{
@@ -467,7 +468,7 @@ pub const Foe = struct {
     pub fn fallProgress(f: Foe) f32 {
         if (f.state != .fallen) return 0;
         const total = f.tune().dash.?.fallen_time;
-        return @min(arena.ease(total - f.timer, 0, 0.22), arena.ease(f.timer, 0, 0.4));
+        return @min(calc.ease(total - f.timer, 0, 0.22), calc.ease(f.timer, 0, 0.4));
     }
 };
 
@@ -732,7 +733,7 @@ pub const Game = struct {
     }
 
     pub fn slump(g: *const Game) f32 {
-        return arena.ease(g.fallProgress(), 0, 0.5);
+        return calc.ease(g.fallProgress(), 0, 0.5);
     }
 
     pub fn staggerArc(g: *const Game) f32 {
@@ -943,7 +944,7 @@ pub const Game = struct {
             for (g.foes[0..i]) |*other| {
                 if (other.hp > 0) separate(&f.pos, &other.pos, foe_spacing + girth + other.tune().girth - 2 * arena.actor_radius, 0.5, f.tune().sac, other.tune().sac, area);
             }
-            const solid = if (g.action == .roll) arena.ease(g.actionProgress(), roll_recovery_start, 0.97) else 1;
+            const solid = if (g.action == .roll) calc.ease(g.actionProgress(), roll_recovery_start, 0.97) else 1;
             separate(&f.pos, &g.pos, (arena.actor_radius + girth) * solid, 0.78, f.tune().sac, false, area);
         }
     }
@@ -983,13 +984,13 @@ pub const Game = struct {
         const progress = g.actionProgress();
         switch (g.action) {
             .roll => {
-                const exit = arena.ease(progress, 0.27, roll_exit_end);
+                const exit = calc.ease(progress, 0.27, roll_exit_end);
                 const stride = input.moveVelocity(input.guard, !g.sprint_exhausted and g.stamina > 0);
                 const forward = rl.math.vector3Scale(g.roll_heading, 11.8);
                 if (progress >= roll_turn_start) {
                     const desired = if (g.target) |i| dirXZ(g.pos, g.foes[i].pos) else input.facingDirection();
                     const aim = directionOrFacing(desired, g.roll_heading);
-                    const turn = @abs(arena.angleXZ(g.roll_heading, aim)) * arena.ease(progress, roll_turn_start, 0.98);
+                    const turn = @abs(calc.angleXZ(g.roll_heading, aim)) * calc.ease(progress, roll_turn_start, 0.98);
                     g.face = turnToward(g.roll_heading, aim, turn);
                 }
                 const velocity = rl.math.vector3Lerp(forward, stride, exit);
@@ -999,7 +1000,7 @@ pub const Game = struct {
             .swing, .heavy => {
                 const heavy = g.action == .heavy;
                 const w = g.action.strike().?;
-                const push = arena.ease(progress, w.contact - 0.19, w.contact + 0.11) - arena.ease(before, w.contact - 0.19, w.contact + 0.11);
+                const push = calc.ease(progress, w.contact - 0.19, w.contact + 0.11) - calc.ease(before, w.contact - 0.19, w.contact + 0.11);
                 if (push > 0) g.pos = travel(g.pos, g.face, w.advance * push, area);
                 const crossing = before < w.contact and progress >= w.contact;
                 if (crossing) g.motor_high = @max(g.motor_high, w.rumble);
@@ -1177,10 +1178,10 @@ pub const Game = struct {
         f.flight_choice = @max(0, f.flight_choice - tick);
         if (distance < 3 and f.flight_choice == 0) {
             const random = g.luck.random();
-            f.flight_lift = if (f.flight_lift == 0 and random.float(f32) < 0.35) arena.between(random, 2.2, 3.7) else 0;
+            f.flight_lift = if (f.flight_lift == 0 and random.float(f32) < 0.35) calc.between(random, 2.2, 3.7) else 0;
             f.flight_choice = if (f.flight_lift > 0) 1.8 else 3;
         }
-        const approach = arena.ease(distance, 1.5, 3.5);
+        const approach = calc.ease(distance, 1.5, 3.5);
         const cruise = @max(f.flight_anchor, g.pos.y) + cruise_height;
         const desired = std.math.lerp(g.pos.y, cruise, approach) + f.flight_lift;
         const next = offset(f.pos, f.face, @min(distance, t.speed * tick));
@@ -1237,7 +1238,7 @@ pub const Game = struct {
                     if (f.kind == .golem and f.dripDue(traveled)) {
                         const fist = golem_model.of(f.*, g.time).worldFist();
                         g.fx.drip(fist, -golem_model.fist_radius * 0.65, .mud);
-                        f.drip_distance = arena.between(g.fx.prng.random(), 0.78, 1.43);
+                        f.drip_distance = calc.between(g.fx.prng.random(), 0.78, 1.43);
                     }
                     if (t.ladders and f.fall == 0) f.climb = area.ladderStart(f.pos, f.face);
                     f.stride += tick * t.cadence;

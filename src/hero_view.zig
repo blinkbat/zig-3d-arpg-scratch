@@ -7,6 +7,7 @@ const wardrobe = @import("wardrobe.zig");
 const grove = @import("grove.zig");
 const arena = @import("arena.zig");
 const art = @import("art.zig");
+const ground_art = @import("ground_art.zig");
 const paper = @import("paper.zig");
 const capture_image = @import("capture.zig");
 const render_target = @import("render_target.zig");
@@ -288,7 +289,7 @@ pub const Viewer = struct {
             .tree, .snag, .grass => viewer.plant.?.draw(m.cloth, inspecting),
             .ruins => viewer.ruin.?.drawRange(m.cloth, rl.gl.rlGetTextureIdDefault(), 0, viewer.ruin.?.count),
             .brazier => art.brazier(V(0, arena.brazier_y, 0)),
-            .floor => art.previewFloor(),
+            .floor => ground_art.previewFloor(),
         }
         rl.endShaderMode();
         if (model == .cracked_soul) paper.translucent(art.drawCrackedSoul, .{ art.crackedSoulCenter(preview_origin), @as(f32, @floatCast(rl.getTime())) });

@@ -100,21 +100,27 @@ The LTTP sibling supplied the Zig/raylib build, fixed-step approach, camera orie
 | `src/game.zig` | 120 Hz combat, attack timing, stagger, stamina, enemy behavior, impulses, and contact resolution |
 | `src/world.zig`, `src/map_files.zig` | The `.world` map format, shipping and test maps, and map saves |
 | `src/arena.zig` | Arena ownership, staged map loads, collision, floor bounds and strike obstruction |
+| `src/calc.zig` | Easing ramps, unit-to-byte and random-range helpers, and ground-plane (XZ) distances and angles |
 | `src/arena_navigation.zig` | Waypoints, pursuit routes and terrain path caches |
 | `src/arena_sight.zig`, `src/arena_bits.zig` | Sight blocker selection and transmission over loaded geometry, and the word bitsets they share with navigation |
 | `src/terrain.zig` | Ground levels, water, ramps and ladders, the stride and drop rules, and the route field across levels |
-| `src/grove.zig`, `src/wardrobe.zig` | Seeded vegetation meshes, editable model parts, and saved materials |
+| `src/grove.zig`, `src/wardrobe.zig` | Seeded vegetation meshes, editable model parts, and materials |
+| `src/looks_store.zig` | Finding the checkout, and loading and saving `looks.json` over the bundled defaults |
 | `src/melee.zig` | Shared sword pose and heavy-strike contact geometry |
 | `src/fx.zig` | Bounded particle and decal pools, ballistic blood, and bouncing sparks |
 | `src/hero.zig`, `src/hero_motion.zig`, `src/hero_view.zig` | Paper hero geometry with its shield and belt lantern, posed joints, cape springs, and 3D model viewer |
 | `src/pib.zig` | Paper Pib geometry, waddle, overhead chop, lunge, and trip |
 | `src/slime.zig` | Mold slime gel shell, veins and eye, hop, swell, and splat |
-| `src/art.zig` | Procedural ground, gates, braziers and figures, hero poses, smoke, and sword trails |
+| `src/art.zig` | Procedural gates, ruins, braziers and figures, hero poses, smoke, and sword trails |
+| `src/ground_art.zig` | The baked ground mesh: tops, cliff walls, ponds and ladders, and the surface shader's land tags |
+| `src/canvas.zig` | The pen that draws triangles immediately or bakes them into a vertex list |
 | `src/lighting.zig`, `src/surface.vert`, `src/surface.frag` | Sun and moon shadows, point-light attenuation, shadowed lantern, braziers, and depth fog |
 | `src/hud.zig` | Health, stamina, healing flasks, souls, controls, and the death screen |
 | `src/hud_art.zig` | HUD frame textures, pixel icons, engraved text, and the shared font loader |
 | `src/menu.zig`, `src/retro.zig`, `src/retro.frag` | Title and pause menus, filter selection, and scene post-processing |
-| `src/editor.zig` | Editor state, per-gesture undo, selection, placement, drags and wheel edits |
+| `src/editor.zig` | Editor state, per-gesture undo, selection and placement |
+| `src/editor_tool.zig` | The editor's mouse tool: picking, ground hits, drags, box selection, brush strokes and wheel edits |
+| `src/editor_input.zig` | The editor's per-frame mouse and keyboard sample and its key chords |
 | `src/editor_ui.zig` | Shared editor colors, panel layout and widgets |
 | `src/editor_view.zig` | The editor's live tier: per-object local meshes, the background bake, overlays |
 | `src/editor_panel.zig`, `src/editor_look.zig` | Palette, Object tab gauges, prompts, and the Look tab's material and generator panels |

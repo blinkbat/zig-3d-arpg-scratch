@@ -10,11 +10,14 @@ const capture_image = @import("capture.zig");
 const world = @import("world.zig");
 const arena = @import("arena.zig");
 const editor = @import("editor.zig");
+const editor_tool = @import("editor_tool.zig");
+const editor_input = @import("editor_input.zig");
 const editor_view = @import("editor_view.zig");
 const editor_panel = @import("editor_panel.zig");
 const editor_look = @import("editor_look.zig");
 const editor_ui = @import("editor_ui.zig");
 const wardrobe = @import("wardrobe.zig");
+const looks_store = @import("looks_store.zig");
 const Looks = wardrobe.Looks;
 const driver = @import("driver.zig");
 const Driver = driver.Driver;
@@ -24,8 +27,8 @@ const cameraFor = @import("play_view.zig").cameraFor;
 test "saving only looks preserves the on-disk map, and discard restores the last map and name" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makePath(wardrobe.asset_dir);
-    var store = wardrobe.Store{ .root = tmp.dir };
+    try tmp.dir.makePath(looks_store.asset_dir);
+    var store = looks_store.Store{ .root = tmp.dir };
     var session = Session{ .editor = editor.Editor.init(tmp.dir) };
     defer session.deinit();
     var saved = Looks{};
@@ -112,7 +115,7 @@ test "open and new protect pending map edits while keeping look edits in the dra
     defer area.destroy();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var store = wardrobe.Store{ .root = tmp.dir };
+    var store = looks_store.Store{ .root = tmp.dir };
     var saved = Looks{};
     var session = Session{ .editor = editor.Editor.init(tmp.dir) };
     defer session.deinit();
@@ -148,7 +151,7 @@ test "open and new protect pending map edits while keeping look edits in the dra
 
 pub const Session = struct {
     editor: editor.Editor,
-    tool: editor.Tool = .{},
+    tool: editor_tool.Tool = .{},
     panel: editor_panel.Panel = .{},
     view: editor_view.View = .{},
     look: editor_look.Look = .{},
@@ -229,7 +232,7 @@ pub const Session = struct {
         s.draft = saved;
     }
 
-    fn save(s: *Session, store: *wardrobe.Store, saved: *Looks, request: editor_panel.Save) !bool {
+    fn save(s: *Session, store: *looks_store.Store, saved: *Looks, request: editor_panel.Save) !bool {
         try s.editor.bankLooks();
         const looks_dirty = (request.then == null or request.then == .leave) and !std.meta.eql(s.draft, saved.*);
         // The map saves even when the looks can't, since each file has its own location.
@@ -317,7 +320,7 @@ pub const Session = struct {
         s.look.selectModel(.of(p.kind));
     }
 
-    pub fn update(s: *Session, renderer: *lighting.Renderer, store: *wardrobe.Store, saved: *Looks, viewer: *Viewer, size: rl.Vector2, dt: f32, phase: f32, frame: controls.Frame, filter: *const retro.Settings, play_map: *world.World, area: *arena.Arena) !bool {
+    pub fn update(s: *Session, renderer: *lighting.Renderer, store: *looks_store.Store, saved: *Looks, viewer: *Viewer, size: rl.Vector2, dt: f32, phase: f32, frame: controls.Frame, filter: *const retro.Settings, play_map: *world.World, area: *arena.Arena) !bool {
         if (s.playtest) |*g| {
             if (frame.menu.pause) {
                 try s.endPlaytest(renderer, dt, area);
@@ -345,7 +348,7 @@ pub const Session = struct {
         const modal = prompt_was_open or s.panel.prompt != null;
         if (!modal) {
             const arrows_taken = s.panel.tab == .look and s.look.tuning;
-            const in = editor.Input.sample(s.editor.orbit.camera(), if (s.view.preview) filter.* else .{}, s.panel.overUi(view, rl.getMousePosition()), arrows_taken, dt);
+            const in = editor_input.Input.sample(s.editor.orbit.camera(), if (s.view.preview) filter.* else .{}, s.panel.overUi(view, rl.getMousePosition()), arrows_taken, dt);
             if (s.look.isolated) {
                 if (in.escape or in.isolate) {
                     s.look.setIsolated(false);
@@ -388,7 +391,7 @@ pub const Session = struct {
         viewer.reset(s.look.clip);
     }
 
-    const Context = struct { renderer: *lighting.Renderer, store: *wardrobe.Store, saved: *Looks, phase: f32, play_map: *world.World, viewer: *Viewer };
+    const Context = struct { renderer: *lighting.Renderer, store: *looks_store.Store, saved: *Looks, phase: f32, play_map: *world.World, viewer: *Viewer };
 
     fn handle(s: *Session, request: editor_panel.Request, c: Context, area: *arena.Arena) !bool {
         if (request != .none and request != .opened) {

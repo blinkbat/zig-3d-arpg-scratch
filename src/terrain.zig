@@ -226,7 +226,7 @@ pub const Ramp = struct {
     }
 
     pub fn rise(r: Ramp, at: [2]f32) f32 {
-        return std.math.lerp(r.from, r.to, @import("arena.zig").ramp(r.along(at), r.lo, r.hi));
+        return std.math.lerp(r.from, r.to, @import("calc.zig").ramp(r.along(at), r.lo, r.hi));
     }
 
     pub fn cells(r: Ramp) Cells {

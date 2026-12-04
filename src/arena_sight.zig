@@ -1,5 +1,6 @@
 const std = @import("std");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const wood = @import("trunks.zig");
 const Bits = @import("arena_bits.zig");
 const V = @import("raylib").Vector3;
@@ -9,7 +10,7 @@ const Tree = wood.Tree;
 const floor_y = arena.floor_y;
 const max_blocks = arena.max_sight_blocks;
 const max_trees = arena.max_trees;
-const ease = arena.ease;
+const ease = calc.ease;
 
 pub const ground_feather: f32 = 0.13;
 pub const sight_source_radius: f32 = 1.55;

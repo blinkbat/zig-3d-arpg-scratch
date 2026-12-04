@@ -47,7 +47,7 @@ Prefer no code comments. Reuse existing helpers. Ask before making product or de
 - Editor bakes refresh shader map data through `arena.loadEditor`. F5 uses `Arena.loadPlaytest` to validate the start before activation. Leaving uses `Arena.load`.
 - Stone UVs pack the fog point in their fraction and the variation sample in whole steps of 2 (`art.stoneUV`); the surface shader unpacks both.
 
-## Look data (`wardrobe.zig`, `generation.zig`)
+## Look data (`wardrobe.zig`, `looks_store.zig`, `generation.zig`)
 
 - **Save location:** Save writes `src/assets/looks.json` when it is run from a checkout. A checkout is found by walking up from the cwd, then from the exe dir, until a folder holds both `build.zig.zon` and `src/wardrobe.zig`. Outside a checkout, Save writes to the app-data folder `Wanderer`.
 - **Bundled defaults:** `looks.json` is `@embedFile`d as the build's defaults. Editing it changes the shipped models. It stays LF (`.gitattributes`).

@@ -267,7 +267,7 @@ test "every slime size keeps its eye and veins inside the gel at rest" {
             }
         }.inner;
         const eye_rim = surfaceAt(pose, eye_phi, eye_theta, eye_inset);
-        const bulge = @import("arena.zig").lengthXZ(eye_rim) + iris_lift * size;
+        const bulge = @import("calc.zig").lengthXZ(eye_rim) + iris_lift * size;
         try std.testing.expect(bulge < shell(pose, eye_phi));
         for (0..vein_steps) |i| {
             const phi = veinPhi(i);

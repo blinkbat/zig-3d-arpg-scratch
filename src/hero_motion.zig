@@ -1,7 +1,7 @@
 const std = @import("std");
 const V = @import("raylib").Vector3;
 const melee = @import("melee.zig");
-const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const approach = melee.approach;
 pub const walk_speed: f32 = 3.6;
 pub const sprint_speed: f32 = 6.0;
@@ -102,7 +102,7 @@ pub const Motion = struct {
     pub const leg_length = thigh_length + shin_length;
 
     pub fn run(m: *const Motion) f32 {
-        return arena.ramp(m.speed, jog_speed, sprint_speed) * @max(0, m.forward);
+        return calc.ramp(m.speed, jog_speed, sprint_speed) * @max(0, m.forward);
     }
 
     pub fn runLean(m: *const Motion) f32 {
@@ -134,11 +134,11 @@ pub const Motion = struct {
         m.breath = @sin(clock * 2.35);
         m.guard = std.math.lerp(m.guard, @as(f32, @floatFromInt(@intFromBool(guarding))), @min(1, dt * 21));
         const dx = -(delta.x * face.z - delta.z * face.x);
-        const dz = arena.dotXZ(delta, face);
-        const distance = arena.lengthXZ(delta);
+        const dz = calc.dotXZ(delta, face);
+        const distance = calc.lengthXZ(delta);
         const vx = std.math.clamp(dx / dt, -10, 10);
         const vz = std.math.clamp(dz / dt, -10, 10);
-        const turn = std.math.clamp(arena.angleXZ(old_face, face) / dt, -16, 16);
+        const turn = std.math.clamp(calc.angleXZ(old_face, face) / dt, -16, 16);
         const stepping = walk and distance > dt * 0.05;
         const speed = if (stepping) distance / dt else 0;
         m.speed = approach(m.speed, speed, 80 * dt, 80 * dt);

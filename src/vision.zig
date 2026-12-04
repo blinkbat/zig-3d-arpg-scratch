@@ -1,6 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const terrain = arena.terrain;
 const V = rl.Vector3;
 
@@ -156,8 +157,8 @@ pub fn daylight(elevation: f32) f32 {
 }
 
 pub fn sightReach(phase: f32) f32 {
-    const climb = arena.ramp(sunElevation(phase), dusk_elevation, 1);
-    return std.math.lerp(lantern_radius, day_radius, arena.ease(climb, 0, 1));
+    const climb = calc.ramp(sunElevation(phase), dusk_elevation, 1);
+    return std.math.lerp(lantern_radius, day_radius, calc.ease(climb, 0, 1));
 }
 
 pub const noon: f32 = 0.25;
@@ -173,7 +174,7 @@ pub fn sunElevation(phase: f32) f32 {
 }
 
 fn falloff(distance: f32, reach: f32) f32 {
-    return arena.ease(reach - distance, 0, reach * falloff_fraction);
+    return calc.ease(reach - distance, 0, reach * falloff_fraction);
 }
 
 pub const Channels = struct { explored: []const u8, live: []const u8 };
@@ -280,7 +281,7 @@ fn sampleCliffRange(origin: [2]f32, height: f32, index: i32, distance: f32, area
             break;
         }
     }
-    return 1 - arena.ease(distance - range.*, 0, terrain.cell);
+    return 1 - calc.ease(distance - range.*, 0, terrain.cell);
 }
 
 fn terrainCoverage(origin: V, at: V, height: f32, area: *arena.Arena) f32 {
@@ -292,7 +293,7 @@ fn terrainCoverage(origin: V, at: V, height: f32, area: *arena.Arena) f32 {
         overlooked_map = area.groundMap().serial;
     }
     if (!nearby_cliffs) return 1;
-    const distance = arena.distXZ(at, origin);
+    const distance = calc.distXZ(at, origin);
     const ray = std.math.atan2(at.z - origin.z, at.x - origin.x) * angular_scale;
     const base: i32 = @intFromFloat(@floor(ray));
     const fraction = ray - @floor(ray);
@@ -307,13 +308,13 @@ fn terrainCoverage(origin: V, at: V, height: f32, area: *arena.Arena) f32 {
 }
 
 fn sight(origin: V, at: V, reach: f32, grid: ?Grid, area: *arena.Arena) Sight {
-    const d2 = arena.distSquaredXZ(origin, at);
+    const d2 = calc.distSquaredXZ(origin, at);
     if (d2 >= day_radius * day_radius) return .{};
     const eye = if (grid) |g| g.terrain_eye else area.groundMap().occludableEye(origin.x, origin.z);
     const exposure: f32 = if (eye) |height| exposure: {
         if (d2 >= reach * reach) {
             for (area.braziers()) |brazier| {
-                if (arena.distSquaredXZ(brazier.pos, at) < fire_reach * fire_reach) break;
+                if (calc.distSquaredXZ(brazier.pos, at) < fire_reach * fire_reach) break;
             } else return .{};
         }
         const coverage = terrainCoverage(origin, at, height, area);
@@ -329,7 +330,7 @@ fn sight(origin: V, at: V, reach: f32, grid: ?Grid, area: *arena.Arena) Sight {
         const limit = falloff(@sqrt(d2), day_radius);
         for (area.braziers(), 0..) |brazier, i| {
             const fire = brazier.pos;
-            const fire_d2 = arena.distSquaredXZ(fire, at);
+            const fire_d2 = calc.distSquaredXZ(fire, at);
             if (fire_d2 >= fire_reach * fire_reach) continue;
             const power = limit * falloff(@sqrt(fire_d2), fire_reach);
             const lamp = if (grid) |g| g.fires.coverage(i, fire, at, g.column) else area.sight().sightTransmissionFrom(fire, at, .{ .brazier = i });
@@ -340,8 +341,8 @@ fn sight(origin: V, at: V, reach: f32, grid: ?Grid, area: *arena.Arena) Sight {
     if (object_light <= 0 and ground_light <= 0) return .{};
     const cover = if (grid) |g| g.coverage(origin, at) else area.sight().sightTransmission(origin, at);
     return .{
-        .ground = arena.toByte(ground_light * cover.ground * exposure),
-        .object = arena.toByte(object_light * cover.object * exposure),
+        .ground = calc.toByte(ground_light * cover.ground * exposure),
+        .object = calc.toByte(object_light * cover.object * exposure),
     };
 }
 
@@ -376,7 +377,7 @@ pub const Vision = struct {
     // Record intermediate positions when several simulation ticks precede one draw.
     pub fn track(self: *Vision, pos: V, area: *arena.Arena) void {
         if (self.observer) |last| {
-            if (arena.distSquaredXZ(last, pos) < cell_size * cell_size and @abs(self.revealed_reach - self.reach) < reach_tolerance) return;
+            if (calc.distSquaredXZ(last, pos) < cell_size * cell_size and @abs(self.revealed_reach - self.reach) < reach_tolerance) return;
         }
         self.reveal(pos, area);
     }
@@ -390,7 +391,7 @@ pub const Vision = struct {
         if (radius < day_radius) {
             const limit = day_radius + fire_reach;
             for (area.braziers()) |b| {
-                if (arena.distSquaredXZ(b.pos, pos) <= limit * limit) {
+                if (calc.distSquaredXZ(b.pos, pos) <= limit * limit) {
                     radius = day_radius;
                     break;
                 }
@@ -710,7 +711,7 @@ test "night brazier pools revealed with per-column masks match the unmasked sigh
         fog.reveal(pos, area);
         for (&reference, 0..) |*pixel, i| {
             const at = V.init(cellCenter(i % side), 0, cellCenter(i / side));
-            if (arena.distSquaredXZ(fire, at) < fire_reach * fire_reach and arena.distSquaredXZ(pos, at) > fog.reach * fog.reach) lit += @intFromBool(sight(pos, at, fog.reach, null, area).ground > 0);
+            if (calc.distSquaredXZ(fire, at) < fire_reach * fire_reach and calc.distSquaredXZ(pos, at) > fog.reach * fog.reach) lit += @intFromBool(sight(pos, at, fog.reach, null, area).ground > 0);
             sight(pos, at, fog.reach, null, area).record(pixel);
         }
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&reference), std.mem.asBytes(&fog.pixels));

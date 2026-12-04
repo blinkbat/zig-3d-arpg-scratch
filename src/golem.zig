@@ -1,4 +1,5 @@
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const paper = @import("paper.zig");
@@ -184,7 +185,7 @@ pub const Pose = struct {
         const r = vm.vector3Subtract(target, p.shoulder());
         p.length = vm.vector3Length(r);
         p.swing = p.pivot + std.math.atan2(r.x, r.z);
-        p.rise = std.math.atan2(r.y, arena.lengthXZ(r));
+        p.rise = std.math.atan2(r.y, calc.lengthXZ(r));
     }
 
     fn world(p: Pose, a: V) V {
@@ -294,7 +295,7 @@ pub fn of(foe: game.Foe, time: f32) Pose {
         .windup => blk: {
             const t = foe.attackProgress();
             const hold = game.golemCommit(blow);
-            const cock: f32 = if (foe.return_sweep) 1 else arena.ease(t, 0, hold - 0.1);
+            const cock: f32 = if (foe.return_sweep) 1 else calc.ease(t, 0, hold - 0.1);
             const set = if (foe.return_sweep) struck(base, blow) else mix(base, cocked(base, blow), cock);
             const end = if (foe.return_sweep) cocked(base, blow) else struck(base, blow);
             var impact = mix(set, end, melee.plunge(t, hold));
@@ -306,10 +307,10 @@ pub fn of(foe: game.Foe, time: f32) Pose {
         .recover => blk: {
             const u = 1 - foe.recoverProgress();
             const end = if (foe.return_sweep) cocked(base, blow) else struck(base, blow);
-            const settle = arena.ease(u, if (blow == .slam) 0.3 else 0.15, 1);
+            const settle = calc.ease(u, if (blow == .slam) 0.3 else 0.15, 1);
             var p = mix(end, base, settle);
             p.grit = 1 - settle;
-            if (blow == .slam) p.aim(vm.vector3Lerp(slamLanding(), base.fist(), arena.ease(u, 0.4, 1)));
+            if (blow == .slam) p.aim(vm.vector3Lerp(slamLanding(), base.fist(), calc.ease(u, 0.4, 1)));
             break :blk p;
         },
         .stagger, .parried => blk: {
@@ -634,7 +635,7 @@ fn torsoFront(x: f32, y: f32) f32 {
     while (i + 2 < torso_levels.len and torso_levels[i + 1][0] < y) i += 1;
     const a = torso_levels[i];
     const b = torso_levels[i + 1];
-    const t = arena.ramp(y, a[0], b[0]);
+    const t = calc.ramp(y, a[0], b[0]);
     const rx = std.math.lerp(a[1], b[1], t);
     const rz = std.math.lerp(a[2], b[2], t);
     const cx = std.math.lerp(a[3], b[3], t);
@@ -695,8 +696,8 @@ pub fn slamImpact(foe: game.Foe, time: f32, target: V, effects: *@import("fx.zig
     for (arm.points[1..], 1..) |point, i| {
         const at = pose.world(point);
         const radius = arena.actor_radius + slam_margin + scale * @max(arm.radii[i - 1], arm.radii[i]) * 1.1;
-        const nearest = arena.closestPointXZ(previous, at, target, 0, 1);
-        hit = hit or arena.distSquaredXZ(nearest, target) <= radius * radius;
+        const nearest = calc.closestPointXZ(previous, at, target, 0, 1);
+        hit = hit or calc.distSquaredXZ(nearest, target) <= radius * radius;
         const side: f32 = if (i % 2 == 0) 1 else -1;
         const outward = v(foe.face.z * side, 0, -foe.face.x * side);
         effects.burstScaled(.dust, v(at.x, area.rise(at.x, at.z), at.z), outward, 11, 1.2, 2.4);
@@ -707,7 +708,7 @@ pub fn slamImpact(foe: game.Foe, time: f32, target: V, effects: *@import("fx.zig
     effects.burstScaled(.dust, ground, v(0, 0, 0), 48, 1.8, 3.2);
     effects.burst(.mud, ground, foe.face, 18, 1.25);
     effects.stain(ground, foe.face, fist_radius * 1.6, .mud, area);
-    return hit or arena.distXZ(fist, target) <= fist_radius + arena.actor_radius + slam_margin;
+    return hit or calc.distXZ(fist, target) <= fist_radius + arena.actor_radius + slam_margin;
 }
 
 fn pillar(p: Paper) void {
@@ -920,7 +921,7 @@ test "the sweeping forearm clears the torso through both passes" {
             const arm = pillarShape(pose);
             for (arm.points[3..], arm.radii[3..]) |point, radius| {
                 const center = pose.torso(v(0, point.y, 0));
-                try std.testing.expect(game.distXZ(point, center) > 0.6 + radius);
+                try std.testing.expect(calc.distXZ(point, center) > 0.6 + radius);
             }
         }
     }

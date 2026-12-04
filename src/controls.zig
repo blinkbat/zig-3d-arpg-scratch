@@ -1,5 +1,6 @@
 const arena = @import("arena.zig");
 const std = @import("std");
+const calc = @import("calc.zig");
 const rl = @import("raylib");
 const sim = @import("game.zig");
 const xi = @import("xinput.zig");
@@ -261,7 +262,7 @@ fn desktopDirections(m: *MenuInput, editing: bool, pressed: anytype, down: anyty
 fn desktopMenuPresses(menu: *MenuInput, editing: bool, ctrl: bool, pressed: anytype) void {
     inline for (menu_presses) |name| {
         const key = @field(bindings, name).key;
-        const copying = editing and ctrl and key == @import("editor.zig").keys.copy.key;
+        const copying = editing and ctrl and key == @import("editor_input.zig").keys.copy.key;
         @field(menu, name) = !copying and pressed(key);
     }
 }
@@ -335,7 +336,7 @@ pub const Controls = struct {
     }
 
     fn targetFlick(c: *Controls, pad: *Frame, locked: bool) void {
-        const strength = sim.lengthXZ(pad.input.aim);
+        const strength = calc.lengthXZ(pad.input.aim);
         if (strength < 0.32) {
             c.flick_ready = true;
         } else if (strength >= 0.72) {
@@ -349,7 +350,7 @@ pub const Controls = struct {
         if (active(pad)) c.using_pad = true else if (active(desktop)) c.using_pad = false;
         if (c.previous == null and c.generic == null) c.using_pad = false;
         if (pad.input.moving()) frame.input.move = pad.input.move;
-        if (sim.lengthXZ(pad.input.aim) != 0) frame.input.aim = pad.input.aim;
+        if (calc.lengthXZ(pad.input.aim) != 0) frame.input.aim = pad.input.aim;
         inline for (merged_fields) |field|
             @field(frame.input, field) = @field(frame.input, field) or @field(pad.input, field);
         frame.input.flick_target = pad.input.flick_target;
@@ -441,7 +442,7 @@ fn active(f: Frame) bool {
     const i = f.input;
     inline for (std.meta.fields(MenuInput)) |field| if (@field(f.menu, field.name)) return true;
     inline for (action_fields) |field| if (@field(i, field)) return true;
-    return i.cycle_target != 0 or i.moving() or sim.lengthXZ(i.aim) > 0 or f.advance or f.restart;
+    return i.cycle_target != 0 or i.moving() or calc.lengthXZ(i.aim) > 0 or f.advance or f.restart;
 }
 fn navStep(previous: *i8, value: f32) i8 {
     const held = (previous.* == 1 and value >= 0.3) or (previous.* == -1 and value <= -0.3);

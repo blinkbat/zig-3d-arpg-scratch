@@ -1,4 +1,5 @@
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const hud = @import("hud.zig");
@@ -7,6 +8,7 @@ const hero_view = @import("hero_view.zig");
 const wardrobe = @import("wardrobe.zig");
 const gen = @import("generation.zig");
 const editor = @import("editor.zig");
+const editor_input = @import("editor_input.zig");
 const MenuInput = controls.MenuInput;
 const bindings = controls.bindings;
 const Pattern = wardrobe.Pattern;
@@ -14,7 +16,7 @@ const Part = wardrobe.Part;
 const Slider = wardrobe.Slider;
 const Model = wardrobe.Model;
 const Looks = wardrobe.Looks;
-const toByte = arena.toByte;
+const toByte = calc.toByte;
 const patterns = std.enums.values(Pattern);
 const v2 = rl.Vector2.init;
 const ui = @import("editor_ui.zig");
@@ -464,14 +466,14 @@ pub const Look = struct {
     }
 
     fn drawBackFooter(font: rl.Font, view: hud.View) void {
-        drawFooter(font, view, "Back to the map", comptime editor.keys.isolate.keyName() ++ " or Esc also returns");
+        drawFooter(font, view, "Back to the map", comptime editor_input.keys.isolate.keyName() ++ " or Esc also returns");
     }
 
     pub fn drawObject(l: *const Look, e: *const editor.Editor, defaults: Looks, font: rl.Font, view: hud.View) void {
         const ix = inspectorX(view);
         if (l.model.parts().len == 0) return heading(font, ix, "Item", l.model.name());
         var label_buf: [64]u8 = undefined;
-        drawFooter(font, view, std.fmt.bufPrintZ(&label_buf, "Edit {s} defaults", .{l.model.name()}) catch unreachable, comptime editor.keys.isolate.keyName() ++ " also opens the defaults");
+        drawFooter(font, view, std.fmt.bufPrintZ(&label_buf, "Edit {s} defaults", .{l.model.name()}) catch unreachable, comptime editor_input.keys.isolate.keyName() ++ " also opens the defaults");
         const p = l.wearer(e) orelse {
             heading(font, ix, "Own look", l.model.name());
             const hint: [2][:0]const u8 = if (l.model.tailored())

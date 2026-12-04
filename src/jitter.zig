@@ -1,6 +1,7 @@
 const std = @import("std");
 const world = @import("world.zig");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const masonry = @import("masonry.zig");
 const sim = @import("game.zig");
 const Kind = world.Kind;
@@ -11,7 +12,7 @@ pub const Range = struct {
     hi: f32,
 
     fn pick(r: Range, random: std.Random) f32 {
-        return if (r.lo == r.hi) r.lo else arena.between(random, r.lo, r.hi);
+        return if (r.lo == r.hi) r.lo else calc.between(random, r.lo, r.hi);
     }
 };
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const V = rl.Vector3;
 const v = V.init;
 pub const light_start: f32 = 0.28;
@@ -61,8 +62,8 @@ pub fn blend(a: Stroke, b: Stroke, u: f32) Stroke {
     return heroPose(rl.math.vector3Lerp(a.grip(), b.grip(), u), std.math.lerp(a.yaw, b.yaw, u), std.math.lerp(a.pitch, b.pitch, u), std.math.lerp(a.roll, b.roll, u));
 }
 
-const ease = arena.ease;
-const ramp = arena.ramp;
+const ease = calc.ease;
+const ramp = calc.ramp;
 
 pub fn plunge(t: f32, from: f32) f32 {
     const u = ramp(t, from, 1);
@@ -154,7 +155,7 @@ const SwordArm = struct {
         const rest_axis = transform(carry.axis(), inverse_rest);
         const dir = rl.math.vector3Normalize(transform(rl.math.vector3Lerp(rest_axis, blade_axis, weight), held));
         const yaw = std.math.atan2(dir.x, dir.z);
-        const pitch = std.math.atan2(dir.y, arena.lengthXZ(dir));
+        const pitch = std.math.atan2(dir.y, calc.lengthXZ(dir));
         var s = heroPose(rl.math.vector3Lerp(carry.grip(), hand, weight), yaw, pitch, 0);
         const rest_edge = transform(carry.edgeDirection(), inverse_rest);
         const across = transform(rl.math.vector3Lerp(rest_edge, blade_edge, weight), held);
@@ -262,9 +263,9 @@ pub const CuttingEdge = struct {
             hi = @min(1, @max(t0, t1));
             if (lo > hi) return false;
         } else if (s.from.y < low or s.from.y > high) return false;
-        const edge = arena.closestPointXZ(s.from, s.to, target, lo, hi);
+        const edge = calc.closestPointXZ(s.from, s.to, target, lo, hi);
         const reach = girth + edge_slop;
-        if (arena.distSquaredXZ(edge, target) > reach * reach) return false;
+        if (calc.distSquaredXZ(edge, target) > reach * reach) return false;
         return area.clearStrike(s.shoulder, s.hand) and area.clearStrike(s.hand, edge) and
             area.clearStrike(edge, v(target.x, edge.y, target.z));
     }

@@ -7,8 +7,8 @@ const v = V.init;
 const vec = rl.math;
 const Random = std.Random;
 const tau: f32 = std.math.tau;
-const toByte = @import("arena.zig").toByte;
-const between = @import("arena.zig").between;
+const toByte = @import("calc.zig").toByte;
+const between = @import("calc.zig").between;
 
 // A tilt of `angle` radians toward the compass bearing `toward`, about a foot on the floor.
 pub const bush_scale: f32 = 0.42;

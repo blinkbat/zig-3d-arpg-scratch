@@ -1,4 +1,5 @@
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const std = @import("std");
 const rl = @import("raylib");
 const V = rl.Vector3;
@@ -94,15 +95,15 @@ pub const Rig = struct {
         const guard = @max(m.guard, parry);
         const impact = m.reaction_age;
         const u = std.math.clamp(impact / motion.reaction_time, 0, 1);
-        const w = arena.ramp(u, 0.33, 1);
-        const recoil = arena.ease(u, 0, 0.33) * (1 - w) * (1 - w) * @cos(std.math.tau * 0.75 * w) * guard;
+        const w = calc.ramp(u, 0.33, 1);
+        const recoil = calc.ease(u, 0, 0.33) * (1 - w) * (1 - w) * @cos(std.math.tau * 0.75 * w) * guard;
         const block = if (m.reaction == .block) recoil else 0;
-        const sweep = if (parrying) (2 * arena.ease(t, sim.parry_open, sim.parry_close) - arena.ease(t, 0, sim.parry_open)) * parry else 0;
+        const sweep = if (parrying) (2 * calc.ease(t, sim.parry_open, sim.parry_close) - calc.ease(t, 0, sim.parry_open)) * parry else 0;
         const hurt = g.staggerArc();
         const fall = g.slump();
         const bend = if (striking) stroke.bend else 0.76 * tuck + std.math.lerp(0.052 * m.forward, 0.419, run) * m.moving + 0.07 * guard - 0.15 * block - 0.22 * hurt + 0.977 * fall;
         const landing_roll = g.action == .roll and t >= RollFlip.end;
-        const gait_blend: f32 = if (landing_roll) arena.ease(t, RollFlip.end, sim.roll_exit_end) else if (g.action == .idle and g.state == .playing and !g.guard) 1 else 0;
+        const gait_blend: f32 = if (landing_roll) calc.ease(t, RollFlip.end, sim.roll_exit_end) else if (g.action == .idle and g.state == .playing and !g.guard) 1 else 0;
         const upright_tilt = if (landing_roll) tilt - std.math.tau else tilt;
         const lift = if (g.action == .heavy) melee.window(t, 0.015, 0.29, 0.42, 0.62) else 0;
         const slash = if (g.action == .swing) melee.window(t, 0.03, 0.26, 0.32, 0.55) else 0;
@@ -248,7 +249,7 @@ pub const Rig = struct {
     }
 
     fn torso(r: *const Rig, a: V) V {
-        return rl.math.vector3Lerp(a, r.chest(a), arena.ramp(a.y, 0.70, 1.10));
+        return rl.math.vector3Lerp(a, r.chest(a), calc.ramp(a.y, 0.70, 1.10));
     }
 
     const hook = v(0.244, 0.946, 0.222);
@@ -268,7 +269,7 @@ pub const Rig = struct {
 };
 
 pub fn rollPitch(t: f32) f32 {
-    return std.math.degreesToRadians(RollFlip.tuck_degrees * (1 - std.math.pow(f32, 1 - @min(1, t / 0.32), 2)) + RollFlip.spin_degrees * arena.ease(t, 0.06, 0.48) + RollFlip.land_degrees * arena.ease(t, 0.37, RollFlip.end));
+    return std.math.degreesToRadians(RollFlip.tuck_degrees * (1 - std.math.pow(f32, 1 - @min(1, t / 0.32), 2)) + RollFlip.spin_degrees * calc.ease(t, 0.06, 0.48) + RollFlip.land_degrees * calc.ease(t, 0.37, RollFlip.end));
 }
 
 const Map = struct {

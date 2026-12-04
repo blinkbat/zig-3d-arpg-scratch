@@ -1,6 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const vision = @import("vision.zig");
 const bird = @import("bird.zig");
 const fx = @import("fx.zig");
@@ -109,7 +110,7 @@ pub const Weather = struct {
     }
 
     fn envelope(w: Weather) f32 {
-        return arena.ease(@min(w.age, w.duration - w.age), 0, spell_ramp);
+        return calc.ease(@min(w.age, w.duration - w.age), 0, spell_ramp);
     }
 
     pub fn rain(w: Weather) f32 {

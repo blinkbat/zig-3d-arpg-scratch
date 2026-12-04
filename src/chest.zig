@@ -22,7 +22,7 @@ const seam_half: f32 = 0.017;
 const dome_facets = 4;
 
 pub fn lidAt(since: f32) f32 {
-    return @import("arena.zig").ease(since, 0, open_time);
+    return @import("calc.zig").ease(since, 0, open_time);
 }
 
 pub const Pose = struct {
@@ -41,7 +41,7 @@ pub const Pose = struct {
 
         // Every vertex carries the ground-fixture tag, so the terrain pass shades the chest by its own colors.
         pub fn uv(_: Map, _: u8, _: V) rl.Vector2 {
-            return .{ .x = 0, .y = @import("art.zig").plain_tag };
+            return .{ .x = 0, .y = @import("ground_art.zig").plain_tag };
         }
     };
     const Pen = paper.Figure(Map);
@@ -134,7 +134,7 @@ test "a chest's mesh is turned and placed by its pose" {
     for (mesh.vertices.items) |vertex| {
         lo = rl.math.vector3Min(lo, vertex.p);
         hi = rl.math.vector3Max(hi, vertex.p);
-        try std.testing.expectEqual(@as(f32, @import("art.zig").plain_tag), vertex.uv.y);
+        try std.testing.expectEqual(@as(f32, @import("ground_art.zig").plain_tag), vertex.uv.y);
     }
     try std.testing.expectApproxEqAbs(@as(f32, 1), lo.y, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1 + height), hi.y, 1e-5);

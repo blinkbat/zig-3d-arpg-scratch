@@ -1,7 +1,9 @@
 const std = @import("std");
 const rl = @import("raylib");
 const art = @import("art.zig");
+const ground_art = @import("ground_art.zig");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const terrain = arena.terrain;
 const retro = @import("retro.zig");
 const game = @import("game.zig");
@@ -243,7 +245,7 @@ const surface_fragment = blk: {
             arena.visibility.sight_source_radius, arena.visibility.ground_feather, arena.visibility.feather_ratio, arena.visibility.feather_cap, vision.day_radius, vision.fire_reach, vision.falloff_fraction, vision.murk_reach,
         });
     const layout = std.fmt.comptimePrint("#define ATLAS_COLUMNS {d}\nconst float floorY = {d}, groundTag = {d}, cliffTag = {d}, waterTag = {d}, landTagTolerance = {d};\n", .{
-        atlas_columns, arena.floor_y, art.ground_tag, art.cliff_tag, art.water_tag, art.land_tag_tolerance,
+        atlas_columns, arena.floor_y, ground_art.ground_tag, ground_art.cliff_tag, ground_art.water_tag, ground_art.land_tag_tolerance,
     }) ++ art.stone_uv_glsl ++ cube_glsl;
     const golden = paper.golden_angle;
     const shapes = std.fmt.comptimePrint("const float trunkCorner = {d}, diagonalScale = {d};\nconst mat2 goldenTurn = mat2({d}, {d}, {d}, {d});\n", .{
@@ -521,7 +523,7 @@ pub const Renderer = struct {
 
     // The drawn ground is the editor's while it is open, so this follows its build serial, not the map version.
     fn uploadGround(r: *Renderer, area: *arena.Arena) !void {
-        try art.bakeGround(r.props(area));
+        try ground_art.bakeGround(r.props(area).ground);
         const ground = r.props(area).ground;
         const shape = &ground_texels[@intFromEnum(GroundPlane.shape)];
         const cover = &ground_texels[@intFromEnum(GroundPlane.cover)];
@@ -565,7 +567,7 @@ pub const Renderer = struct {
         rl.unloadShader(r.surface);
         r.grove.deinit();
         r.figures.deinit();
-        art.releaseGround();
+        ground_art.releaseGround();
     }
 
     // Ground and vegetation depth is cached; each actor change starts from a copy of it.
@@ -890,7 +892,7 @@ pub const Renderer = struct {
         r.set(.lantern, held);
         var lights: std.BoundedArray(V, game.item_capacity) = .{};
         for (g.items.constSlice()) |p| {
-            if (!g.vision.everything and (arena.distSquaredXZ(g.pos, p) > vision.day_radius * vision.day_radius or area.sight().sightCoverage(g.pos, p) <= 0)) continue;
+            if (!g.vision.everything and (calc.distSquaredXZ(g.pos, p) > vision.day_radius * vision.day_radius or area.sight().sightCoverage(g.pos, p) <= 0)) continue;
             lights.appendAssumeCapacity(art.crackedSoulCenter(p));
         }
         r.set(.itemCount, @as(i32, @intCast(lights.len)));
@@ -919,7 +921,7 @@ pub const Renderer = struct {
         r.figures.chests.draw(r.surface, r.paper.id);
         if (r.scene) |scene| if (scene.live) |live| live.draw(live.ctx, r.surface, .view, r.uniforms.get(.model));
         gl.rlColorMask(true, true, true, false);
-        art.water(r.props(area), r.surface);
+        ground_art.water(r.props(area).ground, r.surface);
         r.set(.terrainPass, false);
         r.set(.solidFoe, true);
         r.figures.hero.draw(r.surface, r.paper.id);

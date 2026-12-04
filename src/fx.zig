@@ -1,6 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const V = rl.Vector3;
 const v = V.init;
 const zero = v(0, 0, 0);
@@ -15,7 +16,7 @@ pub fn particleColor(base: rl.Color, remaining: f32) rl.Color {
         const lit = std.math.lerp(value * cool, value, life);
         @field(color, channel) = @intFromFloat(std.math.lerp(lit, @as(f32, light), 0.36 * life * life));
     }
-    color.a = @intFromFloat(@as(f32, @floatFromInt(base.a)) * arena.ease(life, 0, 0.48));
+    color.a = @intFromFloat(@as(f32, @floatFromInt(base.a)) * calc.ease(life, 0, 0.48));
     return color;
 }
 
@@ -108,7 +109,7 @@ pub const Stain = struct {
     shade: f32 = 0,
 
     pub fn opacity(s: Stain) f32 {
-        return 0.72 * arena.ease(s.life / lifetime, 0, 1);
+        return 0.72 * calc.ease(s.life / lifetime, 0, 1);
     }
 };
 
@@ -120,7 +121,7 @@ pub const Effects = struct {
     prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0xC1D3),
 
     fn between(e: *Effects, lo: f32, hi: f32) f32 {
-        return arena.between(e.prng.random(), lo, hi);
+        return calc.between(e.prng.random(), lo, hi);
     }
 
     fn push(e: *Effects, particle: Particle) void {

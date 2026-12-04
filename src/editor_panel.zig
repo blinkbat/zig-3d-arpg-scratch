@@ -5,6 +5,8 @@ const hud = @import("hud.zig");
 const world = @import("world.zig");
 const wardrobe = @import("wardrobe.zig");
 const editor = @import("editor.zig");
+const editor_tool = @import("editor_tool.zig");
+const editor_input = @import("editor_input.zig");
 const editor_look = @import("editor_look.zig");
 const controls = @import("controls.zig");
 const Placement = world.Placement;
@@ -407,7 +409,7 @@ pub const Panel = struct {
         const mouse = view.toView(pointer);
         const click = menu.mouse_pressed;
         if (click) try look.settle(e);
-        if (p.prompt != null) return p.updatePrompt(e, view, editor.Input.sample(e.orbit.camera(), .{}, true, false, dt), area);
+        if (p.prompt != null) return p.updatePrompt(e, view, editor_input.Input.sample(e.orbit.camera(), .{}, true, false, dt), area);
         if (p.gauge) |*g| {
             if (menu.mouse_down) {
                 const gauges = gaugesFor(e);
@@ -417,7 +419,7 @@ pub const Panel = struct {
                     return .none;
                 };
                 const track = gaugeTrack(view, i);
-                if (!g.started and editor.dragged(mouse.x - g.press_x, 0)) g.started = true;
+                if (!g.started and editor_tool.dragged(mouse.x - g.press_x, 0)) g.started = true;
                 if (g.started) setGauge(e, g.gauge, ui.valueAt(g.gauge.range(e.leadKind()), track, mouse.x));
             } else {
                 p.gauge = null;
@@ -543,7 +545,7 @@ pub const Panel = struct {
         return .none;
     }
 
-    fn updatePrompt(p: *Panel, e: *editor.Editor, view: hud.View, in: editor.Input, area: *arena.Arena) !Request {
+    fn updatePrompt(p: *Panel, e: *editor.Editor, view: hud.View, in: editor_input.Input, area: *arena.Arena) !Request {
         if (in.escape or (p.prompt.? == .menu and in.look_pressed)) {
             p.closePrompt();
             return .none;
@@ -618,7 +620,7 @@ pub const Panel = struct {
         return .none;
     }
 
-    pub fn draw(p: *const Panel, e: *const editor.Editor, tool: *const editor.Tool, look: *const editor_look.Look, draft: wardrobe.Looks, font: rl.Font, pad: bool) void {
+    pub fn draw(p: *const Panel, e: *const editor.Editor, tool: *const editor_tool.Tool, look: *const editor_look.Look, draft: wardrobe.Looks, font: rl.Font, pad: bool) void {
         const view = ui.begin();
         defer rl.endMode2D();
         hud.rect(0, 0, rail, view.h, forest);
@@ -803,7 +805,7 @@ fn inside(view: hud.View, box: rl.Rectangle) rl.Vector2 {
     return pixels(view, box.x + 1, box.y + 1);
 }
 
-fn clickAt(view: hud.View, box: rl.Rectangle) editor.Input {
+fn clickAt(view: hud.View, box: rl.Rectangle) editor_input.Input {
     const camera = (editor.Orbit{}).camera();
     return .{ .camera = camera, .ray = .{ .position = camera.position, .direction = .{ .x = 0, .y = -1, .z = 0 } }, .mouse = inside(view, box), .pressed = true };
 }
@@ -869,7 +871,7 @@ test "cancel and a failed replacement leave the current map intact" {
 }
 
 const key_hints = blk: {
-    const k = editor.keys;
+    const k = editor_input.keys;
     break :blk [2][:0]const u8{
         "Click place   Shift+click add   " ++ k.delete.hint() ++ " delete   " ++ k.copy.hint() ++ " copy   " ++ k.paste.hint() ++ " paste   " ++ k.duplicate.hint() ++ " duplicate   " ++ k.reroll.hint() ++ " re-roll   " ++
             k.undo.hint() ++ " undo   " ++ k.redo.hint() ++ " redo   " ++ k.playtest.hint() ++ " playtest   " ++ k.preview.hint() ++ " preview",

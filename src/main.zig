@@ -10,6 +10,7 @@ const world = @import("world.zig");
 const arena = @import("arena.zig");
 const editor = @import("editor.zig");
 const wardrobe = @import("wardrobe.zig");
+const looks_store = @import("looks_store.zig");
 const render_target = @import("render_target.zig");
 const EditorSession = @import("editor_session.zig").Session;
 const step = @import("driver.zig");
@@ -51,7 +52,7 @@ pub fn main() !void {
     }
     const hidden = run != .play;
     if (hidden and map_path != null) return error.MapRequiresPlayMode;
-    var store = try wardrobe.Store.init();
+    var store = try looks_store.Store.init();
     defer store.deinit();
     var map = if (map_path) |path|
         try world.readFile(std.fs.cwd(), path)
@@ -163,6 +164,7 @@ pub fn main() !void {
 
 test {
     _ = @import("art.zig");
+    _ = @import("ground_art.zig");
     _ = @import("bird.zig");
     _ = @import("bloat.zig");
     _ = @import("chest.zig");
@@ -181,6 +183,7 @@ test {
     _ = @import("trunks.zig");
     _ = @import("vision.zig");
     _ = @import("wardrobe.zig");
+    _ = @import("looks_store.zig");
     _ = @import("weather.zig");
     _ = @import("arena.zig");
     _ = @import("arena_navigation.zig");
@@ -189,6 +192,7 @@ test {
     _ = @import("terrain.zig");
     _ = @import("jitter.zig");
     _ = @import("editor.zig");
+    _ = @import("editor_tool.zig");
     _ = @import("editor_look.zig");
     _ = @import("editor_view.zig");
     _ = @import("editor_panel.zig");

@@ -2,6 +2,7 @@ const std = @import("std");
 const gpa = std.heap.page_allocator;
 const rl = @import("raylib");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const art = @import("art.zig");
 const LampFace = art.LampFace;
 const V = rl.Vector3;
@@ -500,7 +501,7 @@ fn anchor(run: []Vertex, ground: *const terrain.Ground, x: f32, z: f32) !Footing
             }
             break :distance @sqrt(squared);
         };
-        vertex.anchor = .{ x, z, 1 - arena.ease(nearest, anchor_margin, reach) };
+        vertex.anchor = .{ x, z, 1 - calc.ease(nearest, anchor_margin, reach) };
     }
     return footing;
 }
@@ -547,7 +548,7 @@ fn mix(a: Color, b: Color, t: f32) Color {
 
 const shade = paper.tint;
 
-const between = arena.between;
+const between = calc.between;
 const heading = trunk_mesh.heading;
 
 fn elevationOf(d: V) f32 {
@@ -1135,7 +1136,7 @@ test "every tree and snag has geometry around its trunk and every tuft stands wh
         const item = mesh.trees.items[index];
         index += 1;
         try std.testing.expect(item.count > 0 and item.count % 3 == 0);
-        try std.testing.expect(arena.distXZ(item.center, v(t.x, 0, t.z)) < item.radius);
+        try std.testing.expect(calc.distXZ(item.center, v(t.x, 0, t.z)) < item.radius);
         var top: f32 = 0;
         for (mesh.trees.vertices[item.first..][0..item.count]) |vertex| top = @max(top, vertex.p.y);
         try std.testing.expect(top > (if (t.snag) @as(f32, 2.6) else 2.5) * t.scale);
@@ -1145,7 +1146,7 @@ test "every tree and snag has geometry around its trunk and every tuft stands wh
         try std.testing.expect(item.count % 3 == 0);
         for (mesh.grass.vertices[item.first..][0..item.count]) |vertex| {
             try std.testing.expect(vertex.p.y < 0.7 * p.scale + arena.floor_y + 0.01);
-            try std.testing.expect(arena.distXZ(vertex.p, v(p.x, 0, p.z)) < 0.6 * p.scale);
+            try std.testing.expect(calc.distXZ(vertex.p, v(p.x, 0, p.z)) < 0.6 * p.scale);
         }
     }
 }
@@ -1232,7 +1233,7 @@ test "a fog anchor saturates at the near and far cliff margins" {
     for ([_]f32{ 0, anchor_margin, anchor_margin + anchor_blend * 0.5, reach, reach + 0.25 }) |distance| {
         var vertices = [_]Vertex{.{ .p = v(terrain.cell + distance, arena.floor_y, 0.25), .c = .white, .uv = .{ .x = 0, .y = 0 } }};
         _ = try anchor(&vertices, ground, 1, 0.25);
-        try std.testing.expectEqual(1 - arena.ease(distance, anchor_margin, reach), vertices[0].anchor[2]);
+        try std.testing.expectEqual(1 - calc.ease(distance, anchor_margin, reach), vertices[0].anchor[2]);
     }
 }
 

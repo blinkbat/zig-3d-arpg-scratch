@@ -11,6 +11,7 @@ const retro = @import("retro.zig");
 const gen = @import("generation.zig");
 const wardrobe = @import("wardrobe.zig");
 const editor = @import("editor.zig");
+const editor_tool = @import("editor_tool.zig");
 const ui = @import("editor_ui.zig");
 const jitter = @import("jitter.zig");
 const Placement = world.Placement;
@@ -493,7 +494,7 @@ fn drawLive(ctx: *const anyopaque, shader: rl.Shader, pass: art.Pass, model: i32
     if (model >= 0) gl.rlSetUniformMatrix(model, rl.math.matrixIdentity());
 }
 
-pub fn drawOverlays(view: *const View, e: *const editor.Editor, tool: *const editor.Tool) void {
+pub fn drawOverlays(view: *const View, e: *const editor.Editor, tool: *const editor_tool.Tool) void {
     for (e.selection.items) |id| {
         const p = e.map.at(id) orelse continue;
         outline(e, p, ui.chosen);

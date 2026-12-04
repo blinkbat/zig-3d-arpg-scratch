@@ -3,6 +3,7 @@ const rl = @import("raylib");
 const paper = @import("paper.zig");
 const world = @import("world.zig");
 const arena = @import("arena.zig");
+const calc = @import("calc.zig");
 const wardrobe = @import("wardrobe.zig");
 const melee = @import("melee.zig");
 const V = rl.Vector3;
@@ -27,7 +28,7 @@ pub const Bird = struct {
 
     pub fn spawn(p: world.Placement, fitting: wardrobe.Fitting) Bird {
         var random = std.Random.DefaultPrng.init(p.seed ^ @as(u64, @bitCast([2]f32{ p.x, p.z })));
-        const phase = arena.between(random.random(), 0, 24);
+        const phase = calc.between(random.random(), 0, 24);
         return .{ .pos = v(p.x, arena.floor_y + p.lift, p.z), .yaw = std.math.degreesToRadians(@rem(p.yaw, 360)), .scale = p.scale, .phase = phase, .shade = brightness(random.random().float(f32)), .fitting = fitting };
     }
 
@@ -35,7 +36,7 @@ pub const Bird = struct {
         if (b.flight == null) {
             const delta = b.pos.subtract(player);
             if (delta.lengthSqr() > 3.2 * 3.2) return;
-            b.departure_yaw = if (arena.distSquaredXZ(b.pos, player) > 0.001)
+            b.departure_yaw = if (calc.distSquaredXZ(b.pos, player) > 0.001)
                 std.math.atan2(delta.x, delta.z)
             else
                 b.yaw;
